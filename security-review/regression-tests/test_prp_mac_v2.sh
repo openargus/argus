@@ -159,6 +159,8 @@ main.append((1, 230000, ethernet(ordinary, OTHER_SRC_MAC, OTHER_DST_MAC), None))
 lookalike = ipv4_udp(OTHER_SRC_IP, OTHER_DST_IP, 3000, 4000, bytes.fromhex('0001a020'))
 assert len(lookalike) == 32
 main.append((1, 231000, ethernet(lookalike, OTHER_SRC_MAC, OTHER_DST_MAC), None))
+# A PRP-1 suffix with an invalid LAN ID must not promote this window to MAC-v2.
+main.append((1, 232000, prp(902, 0xC, ordinary, src=OTHER_SRC_MAC, dst=OTHER_DST_MAC), None))
 
 def prp0(seq, lan, payload, **kw):
     trailer = struct.pack('!HH', seq, lan << 12 | (len(payload) + 4))

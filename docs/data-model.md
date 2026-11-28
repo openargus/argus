@@ -356,7 +356,10 @@ normal-tail and RCT-before-FCS placements. For Linux cooked (SLL) captures, Argu
 header only to locate the trailer; the original SLL payload remains the physical metric length. A truncated
 candidate, or a frame for which both placements are valid, is **unknown** and does not increment
 any PRP total. A recognized suffix with an invalid LAN ID or LSDU size sets the malformed-RCT flag only in the
-packet's canonical flow direction.
+packet's canonical flow direction. The sensor emits MAC-v2 only if at least one LAN A or B
+packet was counted in either direction in this report window. A malformed candidate alone
+therefore emits the legacy MAC DSR; in a window with a valid RCT, the directional malformed
+flags remain available.
 
 PRP-0 uses a four-byte sequence and LAN/size trailer without the PRP-1 suffix.
 By default Argus checks a known payload boundary (IPv4, non-jumbo IPv6, IEEE 802.3 length,
@@ -374,7 +377,7 @@ are nonzero; opposite signs can cancel. Across complete windows, `2 * matched_pa
 is observed match coverage when the denominator is nonzero. Interleaving can overwrite a pending copy,
 so low coverage does not establish packet loss. Capture timestamps must be comparable across LANs.
 The PRP flags, counts, and skew sum are report-window values. A FAR status reset clears them and returns the MAC DSR
-to the five-word v0 form until another PRP observation arrives. Metric DSR packet and byte totals are not
+to the five-word v0 output form until another valid RCT is counted. Metric DSR packet and byte totals are not
 deduplicated or trailer-adjusted: they continue to describe observed physical packets and bytes.
 
 PRP trailers are parsed for every processed Ethernet packet regardless of configuration. Their data is emitted

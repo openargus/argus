@@ -5103,7 +5103,20 @@ ArgusGenerateListRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruc
                      case ARGUS_METRIC_INDEX:      retn->dsrs[i] = &retn->canon.metric.hdr; break;
                      case ARGUS_PSIZE_INDEX:       retn->dsrs[i] = &retn->canon.psize.hdr; break;
                      case ARGUS_IPATTR_INDEX:      retn->dsrs[i] = &retn->canon.attr.hdr; break;
-                     case ARGUS_MAC_INDEX:         retn->dsrs[i] = &retn->canon.mac.hdr; break;
+                     case ARGUS_MAC_INDEX: {
+                        struct ArgusMacStruct *mac = &retn->canon.mac;
+
+                        /* A malformed suffix alone is not evidence of PRP traffic. */
+                        if (mac->hdr.subtype == ARGUS_MAC_DSR_V2 &&
+                            !mac->src_prp.lan_a.packets && !mac->src_prp.lan_b.packets &&
+                            !mac->dst_prp.lan_a.packets && !mac->dst_prp.lan_b.packets) {
+                           mac->hdr.subtype = ARGUS_MAC_DSR_BASE;
+                           mac->hdr.argus_dsrvl8.len = ARGUS_MAC_DSR_BASE_LEN;
+                           mac->hdr.argus_dsrvl8.qual &= ~(ARGUS_MAC_SRC_PRP | ARGUS_MAC_DST_PRP);
+                        }
+                        retn->dsrs[i] = &mac->hdr;
+                        break;
+                     }
                      case ARGUS_ICMP_INDEX:        retn->dsrs[i] = &retn->canon.icmp.hdr; break;
 
 /* pass the user data buffer into the list record */
