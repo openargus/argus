@@ -3122,17 +3122,14 @@ ArgusTallyStats (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow)
             tpsize->psizemin = bytes;
 
          if (getArgusGeneratePacketSizeHisto(model)) {
-            double value = log2(bytes - 40);
-            double integral;
+            int bin = 0;
+            /* Bin 1 starts at 40 + 32 bytes; subsequent thresholds double
+             * the size above the 40-byte baseline. Short packets use bin 0. */
+            while (bin < 7 && bytes >= 40 + (32 << bin))
+               bin++;
+            tpsize->psize[bin]++;
 
-            modf(value, &integral);
-            integral -= 4;
-
-            if (integral < 0) integral = 0;
-            if (integral > 7) integral = 7;
-            tpsize->psize[(int)integral]++;
-
-            if (tpsize->psize[(int)integral] >= 254) {
+            if (tpsize->psize[bin] >= 254) {
                for (int i = 0; i < 8; i++) {
                   if (tpsize->psize[i] > 1)
                      tpsize->psize[i] <<= 1;
