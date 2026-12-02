@@ -4235,6 +4235,7 @@ ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
                         switch (i) {
                            case ARGUS_TRANSPORT_INDEX: retn->dsrs[i] = &retn->canon.trans.hdr; break;
                            case ARGUS_TIME_INDEX:      retn->dsrs[i] = &retn->canon.time.hdr; break;
+                           case ARGUS_CONTEXT_INDEX:   retn->dsrs[i] = &retn->canon.context.hdr; break;
                            case ARGUS_FLOW_INDEX:      retn->dsrs[i] = &retn->canon.flow.hdr; break;
                            case ARGUS_FLOW_HASH_INDEX: retn->dsrs[i] = &retn->canon.hash.hdr; break;
                            case ARGUS_METRIC_INDEX:    retn->dsrs[i] = &retn->canon.metric.hdr; break;

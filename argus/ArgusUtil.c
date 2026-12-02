@@ -1098,7 +1098,7 @@ ArgusZeroRecord (struct ArgusFlowStruct *flow)
          switch (i) {
             default:
                flow->dsrs[i] = NULL;
-               flow->dsrindex &= ~(1U << ARGUS_BEHAVIOR_INDEX);
+               flow->dsrindex &= ~(1U << i);
                break;
 
             case ARGUS_FLOW_INDEX: {
@@ -1108,7 +1108,7 @@ ArgusZeroRecord (struct ArgusFlowStruct *flow)
             }
 
             case ARGUS_TRANSPORT_INDEX:
-            case ARGUS_CONTEXT_INDEX: 
+            case ARGUS_CONTEXT_INDEX:
             case ARGUS_MAC_INDEX:
                break;
 
