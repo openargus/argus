@@ -6469,11 +6469,11 @@ setArgusHashflag(struct ArgusModelerStruct *model, int value)
 int
 getArgusCreationTime(struct ArgusModelerStruct *model) {
    return (model->ArgusCreationTime);
-}     
+}
 
 void
 setArgusCreationTime(struct ArgusModelerStruct *model, int value)
-{  
+{
    model->ArgusCreationTime = value;
 }
 

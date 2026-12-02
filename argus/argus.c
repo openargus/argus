@@ -386,7 +386,7 @@ main (int argc, char *argv[])
                         if (argv[i + 1] != NULL) {
                            if (isdigit((int)*argv[i + 1]))
                               setArgusdflag (ArgusModel, atoi (argv[++i]));
-                        }   
+                        }
                      }
                      break;
 #if defined(ARGUS_FLEXLM)
