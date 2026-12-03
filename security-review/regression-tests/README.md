@@ -72,9 +72,10 @@ Each fix falls into one of two categories:
   job runs this test.
 
 - **sFlow exporter registry bounds**: `test_sflow_exporter_registry.sh` configures a two-exporter
-  offline source limit, retains IPv4 and full IPv6 identities, drops a third identity before source
-  allocation, verifies realtime offline replay, and verifies independent capacity for two offline
-  sFlow inputs. The ASan/UBSan CI job runs this test, and the
+  source limit across both offline `sflow:<pcap>` and live `sflow://` inputs, retains IPv4 and full
+  IPv6 identities with per-exporter `"sfl0"` transport source IDs, drops a third identity before
+  source allocation, verifies realtime offline replay, and verifies independent capacity across
+  multiple offline and live sFlow inputs. The ASan/UBSan CI job runs this test, and the
   `sflow-no-threads-regression` CI job repeats it after `./configure --without-threads`.
 
 - **Cisco NetFlow datagram bounds**: `test_netflow_datagram_bounds.sh` sends malformed Ethernet,

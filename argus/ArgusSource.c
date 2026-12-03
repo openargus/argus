@@ -1231,6 +1231,22 @@ ArgusCloseSource(struct ArgusSourceStruct *stask)
       if (src == NULL)
           break;
 
+#if defined(ARGUS_THREADS)
+      if (src->thread) {
+         pthread_join(src->thread, NULL);
+         src->thread = 0;
+      }
+#endif
+      /*
+       * Flush this child source's flows while keeping ArgusOutputProcess open
+       * for any remaining child sources; ArgusCloseModeler(ArgusModel) sends
+       * the process-wide ARGUS_STOP record after ArgusCloseSource() finishes.
+       */
+      if (src->ArgusModel != NULL) {
+         ArgusModelerCleanUp(src->ArgusModel);
+         src->ArgusModel->ArgusOutputList = NULL;
+      }
+
       err = ArgusCloseOneSource(src);
       if (err < 0)
          ret = -1;
@@ -1334,6 +1350,7 @@ setArgusID(struct ArgusSourceStruct *src, void *ptr, int len, unsigned int type)
             if (cplen > sizeof(trans->srcid.a_un.str))
                cplen = sizeof(trans->srcid.a_un.str);
             bcopy((char *)ptr, &trans->srcid.a_un.str, cplen);
+            offset = cplen;
             break;
          }
          case ARGUS_TYPE_INT:    trans->srcid.a_un.value = *(unsigned int *)ptr; offset = sizeof(unsigned int); break;
@@ -1345,11 +1362,10 @@ setArgusID(struct ArgusSourceStruct *src, void *ptr, int len, unsigned int type)
       trans->hdr.argus_dsrvl8.len  = (offset + 3)/4 + 1;
 
       if (type & ARGUS_TYPE_INTERFACE) {
-         char *iptr = NULL, *buf = NULL;
+         char *iptr = NULL;
          trans->hdr.subtype |= ARGUS_TYPE_INTERFACE;
          iptr = (char *)ptr + offset;
-         buf = (char *)&trans->srcid + offset;
-         bcopy(iptr, (char *)buf, 4);
+         bcopy(iptr, trans->srcid.inf, sizeof(trans->srcid.inf));
          trans->hdr.argus_dsrvl8.len  += 1;
       }
    }
@@ -5809,43 +5825,55 @@ ArgusGetPackets (void *arg)
          }
       } else
       if (src->ArgusInterface[0].fd > 0) {
-         inf = &src->ArgusInterface[0];
-
-	 while (!inf->ArgusReadDone && !ArgusShutDownFlag) {
-            int width = -1, retn = 0;
+         while (!ArgusShutDownFlag) {
+            int active = 0, width = -1, retn = 0;
             fd_set readmask;
+
             FD_ZERO(&readmask);
-            FD_SET(inf->fd, &readmask);
-            width = (width < inf->fd) ? inf->fd : width;
+            for (i = 0; i < src->ArgusInterfaces; i++) {
+               inf = &src->ArgusInterface[i];
+               if ((inf->fd > 0) && !inf->ArgusReadDone) {
+                  FD_SET(inf->fd, &readmask);
+                  width = (width < inf->fd) ? inf->fd : width;
+                  active++;
+               }
+            }
 
-            if (width >= 0) {
-               width++;
-               wait.tv_sec = 0;
-               wait.tv_usec = 500000;
+            if (!active || width < 0)
+               break;
 
-               /*
-                * Only call ArgusReadSflowDatagramSocket() (which calls a
-                * blocking recvfrom()) when select() reports the socket is
-                * actually readable (retn > 0). select() returning 0 means
-                * the 500ms wait timed out with nothing ready -- that must
-                * fall through to the top of the loop so
-                * "!inf->ArgusReadDone && !ArgusShutDownFlag" gets
-                * re-evaluated on every iteration, rather than proceeding
-                * into a recvfrom() call that has no data to return.
-                * Previously this checked "retn >= 0", which is true for
-                * both the ready case (retn > 0) and the timeout case
-                * (retn == 0), so a source with no incoming sFlow traffic
-                * called recvfrom() on every 500ms tick regardless of
-                * readiness; the socket is now also set non-blocking
-                * (see ArgusGetServerSocket()'s ARGUS_SFLOW_DATA_SOURCE
-                * case) as defense-in-depth against any remaining
-                * spurious-wakeup/race window between select() and
-                * recvfrom(), so a call reached with nothing ready returns
-                * -1/EAGAIN immediately instead of blocking either way.
-                */
-               if ((retn = select (width, &readmask, NULL, NULL, &wait)) > 0) {
-                  if ((ArgusReadSflowDatagramSocket(src, inf) < 0)) {
-                     inf->ArgusReadDone = 1;
+            width++;
+            wait.tv_sec = 0;
+            wait.tv_usec = 500000;
+
+            /*
+             * Only call ArgusReadSflowDatagramSocket() (which calls recvfrom())
+             * when select() reports a socket is actually readable (retn > 0).
+             * select() returning 0 means the 500ms wait timed out with nothing
+             * ready -- that must fall through to the top of the loop so
+             * !ArgusShutDownFlag and per-interface ArgusReadDone are
+             * re-evaluated on every iteration, rather than proceeding into a
+             * recvfrom() call that has no data to return. Previously this
+             * checked "retn >= 0", which is true for both the ready case
+             * (retn > 0) and the timeout case (retn == 0), so a source with no
+             * incoming sFlow traffic called recvfrom() on every 500ms tick
+             * regardless of readiness; the socket is now also set non-blocking
+             * (see ArgusGetServerSocket()'s ARGUS_SFLOW_DATA_SOURCE case) as
+             * defense-in-depth against any remaining spurious-wakeup/race
+             * window between select() and recvfrom(), so a call reached with
+             * nothing ready returns -1/EAGAIN immediately instead of blocking
+             * either way.
+             */
+            if ((retn = select (width, &readmask, NULL, NULL, &wait)) > 0) {
+               for (i = 0; i < src->ArgusInterfaces; i++) {
+                  inf = &src->ArgusInterface[i];
+                  if ((inf->fd > 0) && !inf->ArgusReadDone && FD_ISSET(inf->fd, &readmask)) {
+                     if ((ArgusReadSflowDatagramSocket(src, inf) < 0)) {
+                        inf->ArgusReadDone = 1;
+                     }
+#if !defined(ARGUS_THREADS)
+                     ArgusOutputProcess(ArgusOutputTask);
+#endif
                   }
                }
             }

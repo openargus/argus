@@ -838,7 +838,7 @@ struct ArgusSourceStruct {
      int ArgusInterfaceIndex, ArgusThisIndex, ArgusInterfaces;
      struct ArgusInterfaceStruct ArgusInterface[ARGUS_MAXINTERFACE];
      struct ArgusSourceStruct *srcs[ARGUS_MAXINTERFACE];
-     /* This cap applies independently to each offline sFlow input. */
+     /* This cap applies independently to each sFlow input. */
      unsigned int ArgusSflowExporterLimit;
 
 #if defined(ARGUS_TILERA)

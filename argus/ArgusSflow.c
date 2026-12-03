@@ -352,6 +352,11 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
    src->ArgusInterface[0].ArgusDevice = ArgusCloneDevice(input_device);
    device = src->ArgusInterface[0].ArgusDevice;
    device->src = src;
+   /*
+    * Keep src->mode cleared so sampled inner UDP packets are modeled normally
+    * rather than re-entering ArgusParseSflowRecord() via ArgusApp.c.
+    */
+   src->mode = 0;
 
    ArgusSetSflowExporterID(src, address, address_len);
    device->trans = src->trans;
@@ -367,23 +372,20 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
 
 static struct ArgusSourceStruct *
 ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
-                      struct ArgusModelerStruct *model,
+                      unsigned int input_index,
                       const SFLAddress *address)
 {
    struct ArgusSourceStruct *src = NULL;
    struct ArgusSflowExporterStruct *exporter;
    const void *address_ptr;
    size_t address_len;
-   unsigned int i, input_index, limit;
+   unsigned int i, limit;
    struct ArgusSflowExporterRegistry *registry;
 
-   if (stask == NULL || model == NULL || address == NULL ||
+   if (stask == NULL || address == NULL ||
+       input_index >= stask->ArgusInterfaces ||
        (address_len = ArgusSflowAddressLength(address)) == 0 ||
        (address_ptr = ArgusSflowAddressPointer(address)) == NULL)
-      return NULL;
-
-   input_index = model->ArgusThisInterface;
-   if (input_index >= stask->ArgusInterfaces)
       return NULL;
 
 #if defined(ARGUS_THREADS)
@@ -414,8 +416,8 @@ ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
          if (registry->count >= limit) {
             if (!registry->limitLogged) {
                ArgusLog(LOG_WARNING,
-                        "ArgusParseSflowRecord: sFlow exporter limit %u reached; dropping unregistered exporter\n",
-                        limit);
+                        "%s: sFlow exporter limit %u reached; dropping unregistered exporter\n",
+                        __func__, limit);
                registry->limitLogged = 1;
             }
          } else if ((src = ArgusCreateSflowExporter(stask, input_index, address,
@@ -535,7 +537,7 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
          break;
       default: {
 #ifdef ARGUSDEBUG
-         ArgusDebug (5, "ArgusParseSflowRecord (%p, %p) bad version  %d\n", model, ptr);
+         ArgusDebug (5, "ArgusParseSflowRecord (%p, %p) bad version %u\n", model, ptr, sptr->datagramVersion);
 #endif
 
          return;
@@ -547,7 +549,7 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
       sptr->agentSubId = SFGetData32 (sptr);
    }
 
-   src = ArgusGetSflowExporter(stask, model, &sptr->agent_addr);
+   src = ArgusGetSflowExporter(stask, model->ArgusThisInterface, &sptr->agent_addr);
    if (src == NULL)
       return;
 
@@ -592,21 +594,27 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
    }
 
 #ifdef ARGUSDEBUG
-   ArgusDebug (5, "ArgusProcessSflowDatagram (%p, %p) returning\n", model, ptr);
+   ArgusDebug (5, "ArgusParseSflowRecord (%p, %p) returning\n", model, ptr);
 #endif
 
    return;
 }
 
 int
-ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceStruct *inf, int cnt)
+ArgusProcessSflowDatagram (struct ArgusSourceStruct *stask, struct ArgusInterfaceStruct *inf, int cnt)
 {
+   struct ArgusSourceStruct *src = NULL;
    SFSample sample, *sptr = &sample;
+   unsigned int input_index;
    uint32_t count;
    int retn = 0, i;
 
-   if ((inf == NULL) || (inf->ArgusReadPtr == NULL) || (cnt <= 0))
+   if ((stask == NULL) || (inf == NULL) || (inf->ArgusReadPtr == NULL) || (cnt <= 0) ||
+       (inf < stask->ArgusInterface) ||
+       (inf >= &stask->ArgusInterface[stask->ArgusInterfaces]))
       return (retn);
+
+   input_index = (unsigned int)(inf - stask->ArgusInterface);
 
    bzero(sptr, sizeof (sample));
    sptr->rawSample = inf->ArgusReadPtr;
@@ -628,7 +636,7 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceS
          break;
       default: {
 #ifdef ARGUSDEBUG
-         ArgusDebug (5, "ArgusReadSflowStreamSocket (%p, %p) bad version  %d\n", src, inf, sptr->datagramVersion);
+         ArgusDebug (5, "ArgusProcessSflowDatagram (%p, %p, %d) bad version %u\n", stask, inf, cnt, sptr->datagramVersion);
 #endif
 
          return (1);
@@ -639,6 +647,10 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceS
    if (sptr->datagramVersion >= 5) {
       sptr->agentSubId = SFGetData32 (sptr);
    }
+
+   src = ArgusGetSflowExporter(stask, input_index, &sptr->agent_addr);
+   if (src == NULL)
+      return (retn);
 
    sptr->sequenceNo = SFGetData32 (sptr);
    sptr->sysUpTime = SFGetData32 (sptr);
@@ -681,7 +693,7 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceS
    }
 
 #ifdef ARGUSDEBUG
-   ArgusDebug (5, "ArgusProcessSflowDatagram (%p, %p, %d) returning %d\n", src, inf, cnt, retn);
+   ArgusDebug (5, "ArgusProcessSflowDatagram (%p, %p, %d) returning %d\n", stask, inf, cnt, retn);
 #endif
 
    return (retn);
@@ -723,7 +735,7 @@ ArgusReadSflowDatagramSocket (struct ArgusSourceStruct *src, struct ArgusInterfa
 
 #ifdef ARGUSDEBUG
       ArgusDebug (8, "ArgusReadSflowDatagramSocket (%p) read %d bytes, capacity %d\n",
-                      inf, cnt, inf->ArgusReadSocketCnt, inf->ArgusReadSocketSize);
+                      inf, cnt, inf->ArgusReadSocketSize);
 #endif
 
       if (ArgusProcessSflowDatagram(src, inf, cnt))
