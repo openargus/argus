@@ -2428,6 +2428,15 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
 
    model->ArgusTotalPacket++;
    ArgusResetPrpPacketState(model);
+   model->ArgusThisInterface = model->ArgusSrc->ArgusThisIndex;
+   model->ArgusThisStats = NULL;
+   model->ArgusThisEpHdr = NULL;
+   model->ArgusThisIpHdr = NULL;
+   model->ArgusThisUpHdr = (unsigned char *)ip;
+   model->ArgusThisMplsLabelIndex = 0;
+   model->ArgusThisNetworkFlowType = 0;
+   model->ArgusThisPacket8021QEncaps = 0;
+   model->ArgusInProtocol = 1;
 
    while (type > 0)
       if ((type = ArgusProcessPacketHdrs (model, ptr, model->ArgusThisLength, type)) >= 0)
@@ -3121,14 +3130,14 @@ ArgusUpdateBasicFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
                bcopy ((char *)&model->ArgusThisEpHdr->ether_dhost, 
                       (char *)&mac->mac.mac_union.ether.ehdr.ether_shost, sizeof(struct ether_addr));
                bcopy ((char *)&model->ArgusThisEpHdr->ether_shost, 
-                      (char *)&mac->mac.mac_union.ether.ehdr.ether_dhost, sizeof(struct ether_header));
+                      (char *)&mac->mac.mac_union.ether.ehdr.ether_dhost, sizeof(struct ether_addr));
             }
             mac->mac.mac_union.ether.ehdr.ether_type = ntohs(model->ArgusThisEpHdr->ether_type); 
 
             flow->dsrindex |= 1 << ARGUS_MAC_INDEX;
          }
 
-      } else {
+      } else if (model->ArgusThisEpHdr != NULL) {
          if (model->ArgusThisDir) {
             if (bcmp ((char *)&model->ArgusThisEpHdr->ether_shost,
                       (char *)&mac->mac.mac_union.ether.ehdr.ether_shost, sizeof(struct ether_addr)) ||

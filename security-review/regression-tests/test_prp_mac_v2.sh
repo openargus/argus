@@ -181,7 +181,7 @@ write_pcap(f"{workdir}/main.pcap", main)
 # Its PRP observation belongs only to the window that tallies that packet.
 tcp_frames = []
 for i, (rev, flags) in enumerate([(False, 0x10), (True, 0x04), (False, 0x18),
-                                  (False, 0x02), (True, 0x12), (False, 0x10)]):
+                                  (True, 0x02), (False, 0x12), (True, 0x10)]):
     src, dst = (DST_IP, SRC_IP) if rev else (SRC_IP, DST_IP)
     sport, dport = (830, 12345) if rev else (12345, 830)
     tcp = struct.pack('!HHIIBBHHH', sport, dport, 100+i, 101, 0x50, flags, 4096, 0, 0)
@@ -208,6 +208,28 @@ write_pcap(f"{workdir}/reset.pcap", [
 sll_rct = struct.pack("!HHH", 333, 0xA000 | (len(forward) + 6), 0x88FB)
 sll_header = struct.pack("!HHH8sH", 0, 1, len(SRC_MAC), SRC_MAC + b"\0\0", 0x0800)
 write_pcap(f"{workdir}/sll.pcap", [(4, 0, sll_header + forward + sll_rct, None)], 113)
+
+# DLT_RAW mixed L3 / GRE Transparent Ethernet Bridging (0x6558) capture:
+#   1. Forward plain IPv4 packet creates the flow with ArgusThisEpHdr == NULL,
+#      leaving flow->dsrs[ARGUS_MAC_INDEX] == NULL.
+#   2. Reverse GRE-TEB packet carries an inner Ethernet header on the same
+#      5-tuple, directly hitting the !ArgusThisDir initial MAC DSR branch.
+#   3. Forward plain IPv4 packet on the same flow hits the existing-MAC branch
+#      with ArgusThisEpHdr == NULL (must not dereference NULL or reuse packet 2's
+#      inner Ethernet pointer).
+#   4. Plain IPv4 packet on a fresh flow verifies ArgusProcessIpPacket() resets
+#      ArgusThisEpHdr so no stale MAC DSR leaks across raw IP packets.
+gre_outer = struct.pack("!BBHHHBBH4s4s", 0x45, 0,
+                        20 + 4 + 14 + len(reverse), 0, 0, 64, 47, 0,
+                        bytes((172, 16, 0, 2)), bytes((172, 16, 0, 1)))
+gre_teb_reverse = (gre_outer + struct.pack("!HH", 0, 0x6558) +
+                   ethernet(reverse, src=DST_MAC, dst=SRC_MAC))
+write_pcap(f"{workdir}/raw-gre-teb.pcap", [
+    (8, 0, forward, None),
+    (8, 1000, gre_teb_reverse, None),
+    (8, 2000, forward, None),
+    (8, 3000, ordinary, None),
+], 101)
 
 with open(f"{workdir}/expected.json", "w", encoding="utf-8") as output:
     json.dump({
@@ -260,6 +282,7 @@ run_sensor "PRP config-MAC replay" "$WORKDIR/main.pcap" "$WORKDIR/main-config.ar
 run_sensor "PRP no-MAC replay" "$WORKDIR/main.pcap" "$WORKDIR/main-nomac.argus"
 run_sensor "PRP report-window replay" "$WORKDIR/reset.pcap" "$WORKDIR/reset.argus" -m -S 1
 run_sensor "PRP Linux-SLL replay" "$WORKDIR/sll.pcap" "$WORKDIR/sll.argus" -m
+run_sensor "DLT_RAW mixed GRE-TEB MAC replay" "$WORKDIR/raw-gre-teb.pcap" "$WORKDIR/raw-gre-teb.argus" -m
 run_sensor "TCP restart replay" "$WORKDIR/tcp.pcap" "$WORKDIR/tcp.argus" -m
 run_sensor "opaque default replay" "$WORKDIR/opaque.pcap" "$WORKDIR/default.argus" -m
 echo ARGUS_PRP0_HEURISTIC=yes >> "$CONF"
@@ -369,10 +392,16 @@ def mac(dsrs):
     if len(values) != 1:
         raise AssertionError("expected exactly one MAC DSR")
     item = values[0]
+    dhost, shost, etype, dsap, ssap = struct.unpack_from("!6s6sHBB", item["data"], item["offset"] + 4)
     result = {
         "subtype": item["subtype"],
         "qualifier": item["qualifier"],
         "words": item["words"],
+        "dhost": dhost,
+        "shost": shost,
+        "etype": etype,
+        "dsap": dsap,
+        "ssap": ssap,
     }
     if item["subtype"] == MAC_V2:
         if item["words"] != MAC_V2_WORDS:
@@ -454,6 +483,7 @@ assert_primary_accounting(config_path)
 total = 0
 for _, flow in records(f"{workdir}/tcp.argus"):
     m = mac(flow)
+    assert (m["dsap"], m["ssap"]) == (0, 0), m
     sp, _, dp, _ = metric_totals(flow)
     assert (m['source']['lan_b_packets'], m['destination']['lan_b_packets']) == (sp, dp)
     total += sp+dp
@@ -467,6 +497,7 @@ ordinary_flows = matching_flow(cli_path, 0x0A000101, 0x0A000102, 3000, 4000)
 assert len(ordinary_flows) == 1, len(ordinary_flows)
 ordinary_mac = mac(ordinary_flows[0])
 assert (ordinary_mac["subtype"], ordinary_mac["qualifier"], ordinary_mac["words"]) == (0, 0, 5)
+assert (ordinary_mac["dsap"], ordinary_mac["ssap"]) == (0, 0), ordinary_mac
 
 # -X clears the host configuration and this replay intentionally omits -m.
 # PRP parsing still runs, but it must not add any MAC DSR to emitted records.
@@ -498,6 +529,26 @@ sll_sides = (sll_mac["source"], sll_mac["destination"])
 assert any(side["flags"] == PRP_LAN_A and side["lan_a_packets"] == 1 and
             side["lan_b_packets"] == 0
             for side in sll_sides), sll_sides
+
+# DLT_RAW mixed L3 / reverse GRE-TEB replay:
+#   - Reverse GRE-TEB inner Ethernet initializes MAC DSR in !ArgusThisDir
+#     without overrunning struct ether_header or clobbering dsap/ssap.
+#   - Subsequent plain IPv4 packet on the same flow does not dereference NULL
+#     or set spurious multipath flags.
+#   - Subsequent plain IPv4 packet on a fresh flow has no stale MAC DSR.
+raw_mixed_flows = matching_flow(f"{workdir}/raw-gre-teb.argus", 0x0A000001, 0x0A000002, 1000, 2000)
+assert len(raw_mixed_flows) == 1, len(raw_mixed_flows)
+raw_mixed_mac = mac(raw_mixed_flows[0])
+assert (raw_mixed_mac["subtype"], raw_mixed_mac["qualifier"], raw_mixed_mac["words"]) == (0, 0, 5), raw_mixed_mac
+assert raw_mixed_mac["shost"] == bytes.fromhex("020000000001"), raw_mixed_mac
+assert raw_mixed_mac["dhost"] == bytes.fromhex("020000000002"), raw_mixed_mac
+assert (raw_mixed_mac["etype"], raw_mixed_mac["dsap"], raw_mixed_mac["ssap"]) == (ordinary_mac["etype"], 0, 0), raw_mixed_mac
+raw_sp, _, raw_dp, _ = metric_totals(raw_mixed_flows[0])
+assert (raw_sp, raw_dp) == (2, 1), (raw_sp, raw_dp)
+
+raw_plain_flows = matching_flow(f"{workdir}/raw-gre-teb.argus", 0x0A000101, 0x0A000102, 3000, 4000)
+assert len(raw_plain_flows) == 1, len(raw_plain_flows)
+assert not dsr(raw_plain_flows[0], MAC_TYPE), dsr(raw_plain_flows[0], MAC_TYPE)
 PY
 then
     pass "PRP MAC-v2 wire format, LAN totals, reset behavior, SLL parsing, and MAC gate are correct"
