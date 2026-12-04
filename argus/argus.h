@@ -74,7 +74,7 @@
 #define MAJOR_VERSION_6    6
 
 #define VERSION_MAJOR      MAJOR_VERSION_5
-#define VERSION_MINOR      MINOR_VERSION_0
+#define VERSION_MINOR      MINOR_VERSION_2
 
 
 #if defined(Argus)

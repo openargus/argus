@@ -3,8 +3,8 @@ FROM debian:bookworm-slim AS build
 
 # Set environment variables for non-interactive installation and versions
 ENV DEBIAN_FRONTEND=noninteractive \
-    ARGUS_VERSION=5.0.0 \
-    CLIENTS_VERSION=5.0.0
+    ARGUS_VERSION=5.2.0 \
+    CLIENTS_VERSION=5.0.4
 
 # Install dependencies
 RUN apt-get update && \

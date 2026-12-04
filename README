@@ -19,7 +19,7 @@
  * 
  */
 
-Argus 5.0
+Argus 5.2
 Open Argus
 http://openargus.org
 
@@ -45,7 +45,7 @@ raw packet data, from either a file or from the network, and generates
 network flow activity status records.  Argus is comprehensive, in
 that it accounts for all network activity, not just IP (Layer 3) traffic.
 
-Use the accompaning argus-clients-5.0.0 tools to collect,
+Use the accompaning argus-clients-5.2 tools to collect,
 process, print, graph, store, process, analyze, archive and manage
 the data that Argus generates.
 
@@ -53,7 +53,7 @@ To install the software and get started, see the ./INSTALL file.
 For answers to many questions, please see the argus web site
 at http://qosient.com/argus.
 
-The Argus 5.0 has been ported to MacOS, Windows, SunOS, Solaris,
+The Argus 5.2 has been ported to MacOS, Windows, SunOS, Solaris,
 Linux, FreeBSD, OpenBSD, NetBSD, BSD Unix, AIX, HPUX, Irix, Onix,
 UniCos, VxWorks, Cygwin and OpenWRT, to name just a few, and the
 argus client software has been successfully used under most if not all

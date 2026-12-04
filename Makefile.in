@@ -1,5 +1,5 @@
 # 
-#  Argus-5.0 Software. Argus flow data generation.
+#  Argus-5.2 Software. Argus flow data generation.
 #  Copyright (c) 2000-2024 QoSient, LLC
 #  All rights reserved.
 # 
@@ -20,7 +20,7 @@
 # Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
 
 # 
-# Makefile for Argus-5.0
+# Makefile for Argus-5.2
 # Copyright (C) 1996-2024 QoSient, LLC
 # All rights reserved
 #
@@ -42,7 +42,7 @@ prefix = @prefix@
 exec_prefix = @exec_prefix@
 datarootdir = @datarootdir@
 srcdir = @srcdir@
-docdir = @datadir@/doc/argus-5.0
+docdir = @datadir@/doc/argus-5.2
 
 
 #### End of system configuration section. ####
@@ -52,10 +52,12 @@ SHELL = /bin/sh
 DIRS = ./common ./argus ./events
 INSTDIRS = ./argus ./events
 
-DISTFILES = AUTHORS INSTALL MANIFEST CREDITS README VERSION Makefile.in \
-	bin common argus events lib man support doc include pkg debian \
-	aclocal.m4 acsite.m4 config configure configure.ac lib/argus.spec \
-	.threads
+DISTFILES = AUTHORS COPYING ChangeLog INSTALL MANIFEST CREDITS \
+	README README.md README.rst ARCHITECTURE.md CONTRIBUTING.md \
+	CODE_OF_CONDUCT.md SECURITY.md Dockerfile VERSION Makefile.in \
+	bin common argus events lib man support doc docs logo include \
+	pkg debian aclocal.m4 acsite.m4 config configure configure.ac \
+	lib/argus.spec .threads
 
 .c.o:
 	$(CC) -c $(CPPFLAGS) $(DEFS) $(CFLAGS) $<

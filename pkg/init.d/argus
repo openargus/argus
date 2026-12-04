@@ -23,7 +23,7 @@
 #            argus, on RH Linux.  Should be useful for other versions.
 #
 # chkconfig: 2345 55 45
-# description: argus-3.0 generates network transaction audit records.
+# description: argus-5.2 generates network transaction audit records.
 # processname: argus
 # config: /etc/argus.conf
 

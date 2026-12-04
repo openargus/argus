@@ -36,6 +36,7 @@ include/argus_config.h
 /common/version.c
 /lib/*.a
 /autom4te.cache
+/argus-*.tar.gz
 /argus-clients-*.tar.gz
 /lib/argus-clients.spec
 /pkg/win7/argus-clients.wxs

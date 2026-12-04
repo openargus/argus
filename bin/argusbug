@@ -1,6 +1,6 @@
 #!/bin/sh
 # 
-#  Argus-5.0 Software.  Bug Report
+#  Argus-5.2 Software.  Bug Report
 #  Copyright (c) 2000-2024 QoSient, LLC
 #  All rights reserved.
 # 
@@ -26,7 +26,7 @@
 
 echo "Finding system information for a ARGUS bug report"
 
-VERSION="5.0"
+VERSION="5.2"
 BUGARGUS="argus-info@lists.andrew.cmu.edu"
 
 LIBC_INFO=""
