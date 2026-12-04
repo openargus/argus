@@ -1,0 +1,70 @@
+# Argus Release Notes
+
+For the complete commit history, see `git log` or <https://github.com/openargus/argus/commits>.
+
+---
+
+## Argus 5.2.0 (2026-12-04)
+
+**Argus 5.2.0** is a feature, security-hardening, and reliability release of the OpenArgus network flow sensor. It preserves full **Argus v5** wire-header compatibility (`ARGUS_VERSION_5`, MAR `5.2`) while adding IEC 62439-3 Parallel Redundancy Protocol (PRP) trailer and supervision telemetry, persistent flow creation-time tracking for long-lived flows, raw IPv6 (`DLT_IPV6`) capture support, secure-by-default access-port binding, and comprehensive parser/exporter hardening backed by an automated regression and fuzzing test suite.
+
+### Highlights & New Features
+
+#### 1. Parallel Redundancy Protocol (PRP) Telemetry (IEC 62439-3)
+- **Bidirectional PRP Redundancy Control Trailer (RCT) Accounting (`ARGUS_MAC_DSR_V2`)**:
+  - Recognizes **PRP-1** 6-byte RCTs (`0x88fb` suffix, normal tail and RCT-before-FCS placements, Ethernet, VLAN-tagged, and Linux cooked `SLL` captures) and **PRP-0** 4-byte trailers on known payload boundaries (with optional heuristic tail matching on opaque EtherTypes via `ARGUS_PRP0_HEURISTIC=yes`).
+  - Extends `ARGUS_MAC_DSR` (`type=0x42`, `subtype=0x02`, 17 words / 68 bytes) when MAC data generation is enabled (`-m` / `ARGUS_GENERATE_MAC_DATA=yes`) and at least one valid LAN A or LAN B frame is observed in the reporting window; non-PRP flows continue to emit the unchanged 5-word `ARGUS_MAC_DSR_BASE` (`subtype=0x00`) format byte-for-byte.
+  - Tracks per-direction **LAN A / LAN B packet counts**, **sequence-matched pairs** (within a 1-second matching window across status intervals), **signed inter-LAN arrival skew** (`LAN B - LAN A` in microseconds), and **malformed-RCT flags** without altering physical packet/byte counters in the Metric DSR.
+- **PRP Supervision Frame Telemetry (`ARGUS_NETWORK_SUBTYPE_PRP`)**:
+  - Parses post-VLAN EtherType `0x88fb` PRP-1 and PRP-0 supervision frames into a fixed 11-word (44-byte) `ARGUS_NETWORK_DSR` (`type=0x30`, `subtype=0x46`).
+  - Records supervision version, sequence, path, duplicate-discard (`20`) / duplicate-accept (`21`) node mode, reporter source MAC, and separated unauthenticated role claims (**Node A**, **Node B**, **RedBox**, **VDAN**), plus `TRUNCATED`, `MALFORMED`, and intra-window `CLAIM_CONFLICT` indicators.
+  - Supports full supervision payload capture via the User Data DSR when control-plane capture (`-C` / `ARGUS_CAPTURE_FULL_CONTROL_DATA`) is enabled.
+
+#### 2. Flow Creation Time Context DSR (`ARGUS_CONTEXT_DSR`)
+- Added `ARGUS_CONTEXT_DSR` (`type=0x52`, DSR index `25`, `struct ArgusContextStruct`) to record the absolute creation timestamp (`ctime`) of the first packet that instantiated a flow.
+- Unlike `ARGUS_TIME_DSR`—which resets on each periodic status report to bound the current reporting window—`ARGUS_CONTEXT_DSR` persists across status resets so downstream analytics always retain the true origin time of long-lived flows.
+- Enabled by default (`ARGUS_GENERATE_CREATION_TIME=yes` in `argus.conf`; set to `no` to disable).
+
+#### 3. Raw IPv6 Capture Support (`DLT_IPV6`)
+- Added native packet-source handling for `DLT_IPV6` devices and capture files.
+
+### Security & Parser Hardening
+
+- **Loopback-Only Access Port by Default**: When `ARGUS_ACCESS_PORT` / `-P` is enabled without an explicit `ARGUS_BIND_IP` / `-B`, Argus now binds the client listener exclusively to `127.0.0.1` and `::1` rather than wildcard `INADDR_ANY` / `in6addr_any`. Specify `-B 0.0.0.0` / `-B ::` (or `ARGUS_BIND_IP`) to expose the port on non-loopback interfaces.
+- **Fail-Closed Output Filter Compilation**: Invalid output filter expressions in `ArgusInitOutput()` now terminate startup cleanly with a non-zero exit status instead of failing open and streaming unfiltered records.
+- **Packet, Tunnel & Capture-Format Bounds Validation**: Hardened packet callbacks and protocol decoders against truncated captures, short wire lengths, malformed headers, and pointer/length arithmetic bugs across:
+  - **Linux cooked (`DLT_LINUX_SLL`)**, **FDDI**, **PPP / PPP-HDLC / PPP-BSDOS / SLIP**, **ENC / NULL**, **IEEE 802.11 Radiotap**, **GRE** (including `DLT_RAW` + reverse GRE-TEB MAC handling), and **Endace ERF / DAG** capture streams.
+  - Bounded reverse-direction initial MAC DSR copies to `sizeof(struct ether_addr)`, guarded `NULL` endpoint header dereferences on mixed L3/L2 flows, and reset per-packet header/protocol state on entry to `ArgusProcessIpPacket()`.
+  - Fixed heap overread, use-after-free, and double-free bugs in encapsulated capture buffers, plus a stack-buffer pointer reset bug when parsing multi-line `argus.conf` entries.
+- **NetFlow & sFlow Ingestion Hardening**:
+  - Hardened **NetFlow (v1/v5/v6/v7/v8/v9)** datagram parsing against truncated headers/FlowSets and malformed templates, with per-exporter template isolation, template expiry, and bounded staging/work limits (`ARGUS_NETFLOW_MAX_EXPORTERS`, template count/byte caps, and per-datagram record limits).
+  - Hardened **sFlow v5** datagram/XDR parsing against truncated headers, IPv6 agent addresses, oversized strings, and short sampled headers, and wired both offline capture replay and live `sflow://` UDP listeners into a bounded per-source exporter registry (`ARGUS_SFLOW_MAX_EXPORTERS`, default `4096`).
+
+### Reliability, Concurrency & Bug Fixes
+
+- **Multi-Source Thread Safety**: Replaced the shared global `DLT_LINUX_SLL` conversion buffer with per-source scratch buffers to eliminate data races across concurrent packet sources, and initialized the global allocation-tracking mutex (`memory.lock`).
+- **Clean Signal & Shutdown Handling**:
+  - Fixed production builds where shutdown-flag assignments were inadvertently compiled out without `ARGUSDEBUG`.
+  - Fixed blocking `recvfrom()` on live `sflow://` UDP sockets and `--without-threads` multi-source `select()` loops so `SIGTERM` / `SIGINT` shut down promptly and cleanly.
+- **Modeler & Sensor Fixes**:
+  - Fixed `CLASSIC + LAYER_2 + VLAN` ARP header offset calculations when VLAN tags are present.
+  - Fixed packet-size histogram bucketing so short frames are counted accurately in the first logarithmic bucket without integer underflow.
+  - Cleared the discarded-DSR bitmask on reporting-interval resets so transient state does not carry into subsequent windows.
+  - Fixed `setArgusID()` handling for `ARGUS_TYPE_INTERFACE` and `ARGUS_TYPE_STRING` source identifiers, and fixed `-D` CLI option parsing when invoked without an integer debug level.
+  - Fixed input-filter cleanup ownership on shutdown/reinit.
+
+### Build, Packaging, CI & Documentation
+
+- **Build & Portability**:
+  - Top-level `Makefile` targets now propagate sub-make build and install failures immediately instead of masking exit codes.
+  - Added a portable `strlcpy()` fallback when unavailable in system libc, and removed `DEF_WEAK()` macro usage for CentOS/RHEL compatibility.
+  - Updated `make dist` (`DISTFILES`), `docdir` (`share/doc/argus-5.2`), RPM spec (`lib/argus.spec`), `Dockerfile`, and `bin/argusbug` for `5.2.0`; replaced the legacy `ChangeLog` stub with `RELEASE_NOTES.md` (with full commit history tracked via `git log`).
+- **Automated Regression & Fuzz Testing**:
+  - Added a 19-script deterministic + ASan/UBSan concurrency regression suite (`security-review/regression-tests/run_all.sh`) and `libFuzzer` packet harness/corpus (`security-review/fuzz/`), wired into GitHub Actions CI across Linux and macOS.
+- **Documentation Parity**:
+  - Updated `man/man8/argus.8`, `man/man5/argus.conf.5`, sample `argus.conf` files, `README.md`, and `docs/` (`architecture.md`, `configuration.md`, `data-model.md`, `getting-started.md`, `troubleshooting.md`) for `5.2.0`.
+
+### Upgrade & Compatibility Notes
+
+1. **Access Port Binding (`-P` / `ARGUS_ACCESS_PORT`)**: Deployments that rely on remote `ra*` / `radium` clients connecting to `argus` over the network without setting `ARGUS_BIND_IP` (or `-B`) must now explicitly configure `ARGUS_BIND_IP="0.0.0.0"` (and/or `"::"`, or a specific interface IP), as unconfigured bind addresses now default to loopback (`127.0.0.1` / `::1`).
+2. **Wire Format & Client Compatibility**: Top-level record framing remains `ARGUS_VERSION_5` (`0x05`) with MAR version `5.2`. Existing `argus-clients` (`5.0.x`) read standard v5 streams; update to the companion `argus-clients` 5.2 build to decode and aggregate the new `ARGUS_MAC_DSR_V2` PRP metrics, `ARGUS_NETWORK_SUBTYPE_PRP` supervision records, and `ARGUS_CONTEXT_DSR` creation timestamps.

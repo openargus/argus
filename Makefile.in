@@ -52,11 +52,11 @@ SHELL = /bin/sh
 DIRS = ./common ./argus ./events
 INSTDIRS = ./argus ./events
 
-DISTFILES = AUTHORS COPYING ChangeLog INSTALL MANIFEST CREDITS \
-	README README.md README.rst ARCHITECTURE.md CONTRIBUTING.md \
-	CODE_OF_CONDUCT.md SECURITY.md Dockerfile VERSION Makefile.in \
-	bin common argus events lib man support doc docs logo include \
-	pkg debian aclocal.m4 acsite.m4 config configure configure.ac \
+DISTFILES = AUTHORS COPYING INSTALL MANIFEST CREDITS \
+	README README.md README.rst RELEASE_NOTES.md ARCHITECTURE.md \
+	CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md Dockerfile VERSION \
+	Makefile.in bin common argus events lib man support doc docs logo \
+	include pkg debian aclocal.m4 acsite.m4 config configure configure.ac \
 	lib/argus.spec .threads
 
 .c.o:
@@ -110,6 +110,7 @@ install-doc:  force
 	[ -d $(DESTDIR)$(docdir) ] || \
 		(mkdir -p $(DESTDIR)$(docdir); chmod 755 $(DESTDIR)$(docdir))
 	$(INSTALL) -m 0644 $(srcdir)/README $(DESTDIR)$(docdir)
+	$(INSTALL) -m 0644 $(srcdir)/RELEASE_NOTES.md $(DESTDIR)$(docdir)
 
 uninstall:
 	rm -f $(DESTDIR)@mandir@/man5/argus.5

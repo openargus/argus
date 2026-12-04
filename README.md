@@ -92,6 +92,7 @@ See [argus.conf.5](man/man5/argus.conf.5) for complete configuration options.
 
 ## Documentation
 
+- [Release Notes](RELEASE_NOTES.md) - What's new and upgrade notes for Argus 5.2.0
 - [Getting Started Guide](docs/getting-started.md) - First-time setup and basic usage
 - [Installation Instructions](INSTALL) - Detailed build and platform dependency notes
 - [Architecture Overview](docs/architecture.md) - System design and components
