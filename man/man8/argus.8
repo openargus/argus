@@ -125,9 +125,10 @@ input is a pipe, but not if it is a FIFO.
 
 .TP 5 5
 .B \-F
-Use \fIconffile\fP as a source of configuration information.
-Options set in this file override any other specification, and so 
-this is the last word on option values.
+Use \fIconffile\fP as a source of configuration information.  Specifying
+\fB-F\fP (or \fB-X\fP) suppresses the automatic loading of \fI/etc/argus.conf\fP.
+Options are processed in command-line order, so flags appearing after \fB-F\fP
+override values set in \fIconffile\fP.
 .TP 5 5
 .B \-g
 <group>
@@ -161,6 +162,7 @@ quotes.
   -i en0 en1                          ( equivalent '-i bond:en0,en1' )
   -i dup:[bond:en0,en1],en2/3         ( in this case 3 is the srcid )
   -i en0/"en0" -i en1/"en1"           ( equivalent '-i ind:en0/srcid,en1/srcid' )
+  -i sflow://[host:]port              ( listen for live UDP sFlow v5 datagrams )
 .fi
 .TP 5 5
 .BI \-J\ 
@@ -221,8 +223,9 @@ format file, then the \fB-t\fP option must also be used.  The file "-"
 specifies stdin as the source of packets.
 
 The \fBtype\fP provides the opportunity to specify what type of packet source to
-expect and process.  Supported types are '' (default) and 'cisco', where argus will
-process the payload of packets as netflow records, when found.
+expect and process.  Supported types are '' (default), 'cisco' (process packet
+payloads as NetFlow records), and 'sflow' (process packet payloads as sFlow v5
+datagrams).
 
 Argus will read from only one input packet file at a time, and will open the files
 in lexigraphic order.  Care should be taken to ensure that the timestamps
@@ -372,8 +375,8 @@ Import flow data from pcap file containing Cisco flow data packets. Write output
 stdout, to a \fIra.1\fP instance.
 .RS
 .nf
-\fBargus -r \fIcisco:pcap-file\fP -w - | ra 
-.f
+\fBargus -r \fIcisco:pcap-file\fP -w - | ra\fP
+.fi
 .RE
 .SH AUTHORS
 .nf

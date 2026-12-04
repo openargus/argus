@@ -181,7 +181,7 @@ The in-memory, fully-parsed representation of one flow is `struct ArgusRecordStr
 (`include/argus_out.h:1061`), which contains a fixed-size array of DSR pointers:
 
 ```c
-#define ARGUSMAXDSRTYPE   25          // argus_def.h:322
+#define ARGUSMAXDSRTYPE   26          // argus_def.h:322
 
 struct ArgusRecordStruct {
    struct ArgusQueueHeader qhdr;
@@ -293,6 +293,7 @@ document for why the split exists.
 | 22 | `ARGUS_VXLAN_DSR` | `0x43` | `ArgusVxLanStruct` | **Sensor** | VXLAN VNI + inner flow, read directly from the VXLAN header |
 | 23 | `ARGUS_GRE_DSR` | `0x41` | `ArgusGreStruct` | **Sensor** | GRE flags/proto + inner flow |
 | 24 | `ARGUS_GENEVE_DSR` | `0x45` | `ArgusGeneveStruct` | **Sensor** | Geneve VNI/options + inner flow |
+| 25 | `ARGUS_CONTEXT_DSR` | `0x52` | `ArgusContextStruct` | **Sensor** | Persistent flow creation timestamp (`ctime`, sticky across status-window resets; see §4.3) |
 
 **Note on `ARGUS_ASN_DSR` (index 20):** the sensor's `ArgusNetflow.c` (NetFlow v9/IPFIX *import* path) also
 writes this DSR. This is not a counterexample to the sensor/client rule above — it's consistent with it: a
@@ -432,6 +433,25 @@ The Network DSR is independent of the optional MAC-v2 gate. It is a bounded repo
 dropped on the next status-window reset, so a later unrelated Ethernet observation cannot inherit stale PRP
 supervision claims. Clients retain the same role separation when clustering records: they preserve the first
 claim, set `CLAIM_CONFLICT` for incompatible later claims, and retain the latest supervision-header sequence.
+
+---
+
+## 4.3 Context DSR (`ARGUS_CONTEXT_DSR`, flow creation time)
+
+Long-lived flows emit multiple status records over their lifetime; each report resets `ARGUS_TIME_DSR`
+(slot 2) to the start and end packet timestamps of the current reporting window. `ARGUS_CONTEXT_DSR`
+(`type=0x52`, slot `ARGUS_CONTEXT_INDEX = 25`, `struct ArgusContextStruct`) records the timestamp of the
+first packet that created the flow model and preserves it across status-window resets (`ArgusZeroRecord()`
+retains `ARGUS_CONTEXT_INDEX` alongside `ARGUS_FLOW_INDEX` and `ARGUS_TRANSPORT_INDEX`).
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | DSR header (`type=0x52`, `subtype=0x01` `ARGUS_TIME_ABSOLUTE_TIMESTAMP`, `qual=0x00`, `len=3`) |
+| 4 | 4 | `ctime.tv_sec` (32-bit seconds, network byte order on wire) |
+| 8 | 4 | `ctime.tv_usec` (32-bit fractional timestamp from `ArgusGlobalTime` — microseconds by default, nanoseconds when built with `ARGUS_NANOSECONDS` — network byte order on wire) |
+
+Generation is enabled by default (`ARGUS_GENERATE_CREATION_TIME=yes`) and can be disabled with
+`ARGUS_GENERATE_CREATION_TIME=no` in `argus.conf` (there is no command-line flag equivalent).
 
 ---
 

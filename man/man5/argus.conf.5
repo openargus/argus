@@ -61,7 +61,7 @@ uni-directional or bi-directional flow tracking and
 the flow can be further defined by specifying the key.
 The argus supports a set of well known key strategies,
 such as 'CLASSIC_5_TUPLE', 'LAYER_3_MATRIX', 'LAYER_2_MATRIX',
-'MPLS', and/or 'VLAN', or the argus can be configured to
+\&'MPLS', and/or 'VLAN', or the argus can be configured to
 formulate key strategies from a list of the specific
 objects that the Argus understands.  See the man page for
 a complete description.
@@ -324,6 +324,21 @@ Commandline equivalent   -i
 \fBARGUS_INTERFACE\fP=ind:en0/192.168.0.68,en2/192.168.2.1
 \fBARGUS_INTERFACE\fP=ind:en0//en0,en2//en2
 \fBARGUS_INTERFACE\fP=ind:en0/"en0",en2/19234
+\fBARGUS_INTERFACE\fP=sflow://localhost:6343
+.fi
+
+.SH ARGUS_TIMESTAMP_TYPE
+
+Specify the libpcap packet timestamp source and precision preference when
+opening live capture interfaces (on platforms supporting
+\fBpcap_set_tstamp_type(3PCAP)\fP).  Values may be comma- or space-separated
+combinations of \fBhiprec\fP, \fBlowprec\fP, \fBadapter\fP, \fBhost\fP,
+\fBsync\fP, \fBunsync\fP, \fBany\fP, or \fBdefault\fP.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_TIMESTAMP_TYPE=\fPdefault
 .fi
 
 .SH ARGUS_INTERFACE_SCAN_INTERVAL
@@ -425,7 +440,7 @@ Commandline equivalent   -u user
 
 .nf
 \fBARGUS_SETUSER_ID=\fPuser
-.ni
+.fi
 
 
 .SH ARGUS_SETGROUP_ID
@@ -549,6 +564,18 @@ Commandline equivalent  -M
 
 
 \fBARGUS_MAR_STATUS_INTERVAL=\fP300
+
+
+.SH ARGUS_MAR_INTERFACE_INTERVAL
+
+Specify the interval in seconds at which Argus emits per-interface status
+management (MAR) records.  The default value is 60 seconds.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_MAR_INTERFACE_INTERVAL=\fP60
+.fi
 
 
 .SH ARGUS_FLOW_TIMEOUTs
@@ -705,11 +732,19 @@ Commandline equivalent  -m
 \fBARGUS_GENERATE_MAC_DATA=\fPno
 .fi
 
+.SH ARGUS_PRP0_HEURISTIC
+
 PRP-0 trailers have no signature. By default the sensor requires a known
 payload boundary (IPv4, IPv6, IEEE 802.3 length, or PRP-0 supervision),
 a valid LAN and matching size. Set \fBARGUS_PRP0_HEURISTIC=yes\fP to also
 accept tail-only matches on opaque Ethernet payloads; these can match ordinary
 traffic by coincidence. The default is no. Pairing never mixes PRP versions.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_PRP0_HEURISTIC=\fPno
+.fi
 
 
 .SH ARGUS_GENERATE_APPBYTE_METRIC
@@ -752,6 +787,30 @@ No commandline equivalent
 
 .nf
 \fBARGUS_GENERATE_BIDIRECTIONAL_TIMESTAMPS=\fPno
+.fi
+
+.SH ARGUS_GENERATE_CREATION_TIME
+
+Argus by default generates a persistent flow creation timestamp DSR
+(\fBARGUS_CONTEXT_DSR\fP) recording when the flow was first observed, and
+preserves it across periodic status reporting intervals.  Set to \fBno\fP to
+suppress this DSR.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_GENERATE_CREATION_TIME=\fPyes
+.fi
+
+.SH ARGUS_GENERATE_START_RECORDS
+
+Emit an explicit flow record immediately upon flow creation (\fBARGUS_START\fP),
+in addition to periodic status and termination records.  The default is \fBno\fP.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_GENERATE_START_RECORDS=\fPno
 .fi
 
 .SH ARGUS_CAPTURE_DATA_LEN
@@ -970,6 +1029,18 @@ this feature is invaluable.
 \fBARGUS_TRACK_DUPLICATES=\fP"no"
 
 
+.SH ARGUS_DEDUP
+
+Enable source-level packet deduplication prior to flow modeling.
+The default is \fBno\fP.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_DEDUP=\fP"no"
+.fi
+
+
 .SH ARGUS_SELF_SYNCHRONIZE
 
 Argus can be configured to be self synchronizing with other
@@ -1099,9 +1170,10 @@ The default value of 4096 is designed for endpoint sensing, where the number
 of flows should be < 1M per day.  For high performance sensors (40-100G) we
 recommend > 10M (0x1000000) for the hash table.
 
+Commandline equivalent  -H
+
 \fBARGUS_HASHTABLE_SIZE=\fP4096
 
-.RE
 .SH ARGUS_SFLOW_MAX_EXPORTERS
 
 Limits the logical exporter sources created for each \fBsflow:<pcap>\fP or

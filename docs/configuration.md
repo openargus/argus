@@ -29,15 +29,17 @@ Rules:
 
 The sensor's configuration model is a simple two-step, single-pass process, from `main()`:
 
-1. **`/etc/argus.conf` loads first, unconditionally, if it exists** — checked with `stat()` before command
-   line parsing begins. This is the *only* automatically-searched config file.
+1. **`/etc/argus.conf` loads first, if it exists, unless `-F` or `-X` appears anywhere on the command line**
+   — a preliminary scan of `argv` suppresses the implicit `/etc/argus.conf` load whenever `-F` or `-X` is
+   present. `/etc/argus.conf` is the *only* automatically-searched config file.
 2. **Command-line arguments are then parsed once, left to right**, via a single `getopt()` loop. `-F <file>`
-   loads an additional config file at exactly the point it appears in the argument list. Any flag appearing
-   later on the command line overrides a value set earlier (by `/etc/argus.conf` or an earlier `-F` file).
+   loads an explicit config file at the exact point it appears in the argument list, and `-X` clears prior
+   configuration. Any flag appearing later on the command line overrides a value set earlier (by
+   `/etc/argus.conf` or an earlier `-F` file).
 
 ```bash
-# /etc/argus.conf loads first (if present), then this -F file, then -i overrides
-# whatever interface either config file set, because it comes last on the command line
+# Because -F is present, /etc/argus.conf is skipped; site.conf loads at -F,
+# then -i eth0 overrides whatever interface site.conf set because it comes later
 argus -F /etc/argus/site.conf -i eth0
 ```
 
@@ -81,8 +83,9 @@ variable is not in this list, the sensor's config-file parser does not recognize
 
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
-| `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
+| `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
 | `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Seconds between checks for new/changed interfaces (1–60, default 1). |
+| `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum logical exporter sources created per `sflow:<pcap>` or `sflow://` input (1–128, default 8). Once full, datagrams from new exporter identities are dropped without allocating another source/model. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |
 | `ARGUS_BIND_IP` | `-B` | Select the local IP address or addresses for an enabled `ARGUS_ACCESS_PORT`, comma-separated. Without this setting, an enabled access port listens only on `::1` and `127.0.0.1`; specify a non-loopback address explicitly for external TCP access. |
 | `ARGUS_PCAP_BUF_SIZE` | none | libpcap capture buffer size; accepts `K`/`M`/`G` suffixes, e.g. `1G`. |
@@ -105,7 +108,7 @@ that way.
 | `ARGUS_FLOW_KEY` | none | Space/`+`-separated combination of: `CLASSIC_5_TUPLE`, `LAYER_2`, `LOCAL_MPLS`, `COMPLETE_MPLS`, `VLAN`, `LAYER_2_MATRIX`, `LAYER_3_MATRIX`. Default is `CLASSIC_5_TUPLE` if unset. |
 | `ARGUS_IP_TIMEOUT`, `ARGUS_TCP_TIMEOUT`, `ARGUS_ICMP_TIMEOUT`, `ARGUS_IGMP_TIMEOUT`, `ARGUS_FRAG_TIMEOUT`, `ARGUS_ARP_TIMEOUT`, `ARGUS_OTHER_TIMEOUT` | none | Per-protocol flow-cache idle timeout in seconds. Defaults: IP 30, TCP 60, ICMP 5, IGMP 30, Frag 5, ARP 5, Other 30. Max 65534. |
 | `ARGUS_TCP_FALLOW_TIMEOUT` | none | Moves an idle TCP flow into an extended "fallow" timeout queue (instead of deleting it) when its last observed state was not LISTEN/CLOSED/CLOSING, to retain syn/synack-direction knowledge for long-lived, otherwise-quiet sessions. `0` (default) disables the feature; valid range when enabled is 1–65533 seconds. |
-| `ARGUS_HASHTABLE_SIZE` | none | Flow classification hash table size. Default 4096 (suited to <1M flows/day). For 40–100G sensors, the man page recommends >10M (`0x1000000`). |
+| `ARGUS_HASHTABLE_SIZE` | `-H <size>` | Flow classification hash table size. Default 4096 (suited to <1M flows/day). For 40–100G sensors, the man page recommends >10M (`0x1000000`). |
 | `ARGUS_TRACK_DUPLICATES` / `ARGUS_DEDUP` | none | Duplicate packet detection/handling. |
 | `ARGUS_GENERATE_HASH_METRICS` | none | Export the flow hash value as a DSR (`ARGUS_FLOW_HASH_DSR` — see `docs/data-model.md`). |
 
@@ -116,13 +119,14 @@ that way.
 | `ARGUS_GENERATE_RESPONSE_TIME_DATA` | `-R` | Report data suited to app-response-time / RTT calculation. |
 | `ARGUS_GENERATE_PACKET_SIZE` | `-Z` | Generate packet-size data. |
 | `ARGUS_PACKET_SIZE_HISTOGRAM` | none | Enable packet-size histogram DSR. |
-| `ARGUS_GENERATE_JITTER_DATA` | none | Generate jitter metrics (`ARGUS_JITTER_DSR`). |
-| `ARGUS_JITTER_HISTOGRAM` | none | Jitter histogram variant. |
+| `ARGUS_GENERATE_JITTER_DATA` | `-J` | Generate jitter metrics (`ARGUS_JITTER_DSR`). |
+| `ARGUS_JITTER_HISTOGRAM` | none | Reserved jitter histogram variable (parsed, currently a no-op in `ArgusParseResourceFile()`). |
 | `ARGUS_GENERATE_MAC_DATA` | `-m` | Include the L2 MAC DSR. For recognized PRP-0/1 trailers, emit directional LAN A/B totals, matched pairs and signed skew; ordinary MAC DSRs remain v0. |
 | `ARGUS_PRP0_HEURISTIC` | none | Also recognize suffixless trailers on opaque Ethernet payloads; default `no`. |
-| `ARGUS_GENERATE_APPBYTE_METRIC` | none | Application-byte counting. |
+| `ARGUS_GENERATE_APPBYTE_METRIC` | `-A` | Application-byte counting. |
 | `ARGUS_GENERATE_TCP_PERF_METRIC` | none | TCP performance metrics. |
 | `ARGUS_GENERATE_BIDIRECTIONAL_TIMESTAMPS` | none | Separate src/dst timestamps. |
+| `ARGUS_GENERATE_CREATION_TIME` | none | Emit persistent flow creation timestamp DSR (`ARGUS_CONTEXT_DSR`, slot 25) preserved across status-window resets. Default `yes`. |
 | `ARGUS_GENERATE_START_RECORDS` | none | Emit an explicit record at flow start (in addition to status/stop). |
 | `ARGUS_CAPTURE_DATA_LEN` | `-U <bytes>` | Number of user/application payload bytes to capture (`ARGUS_DATA_DSR` — see `docs/data-model.md` §4). **Data-sensitivity implication: nonzero here means raw payload bytes, not just metadata, are captured.** |
 | `ARGUS_ENCAPS_CAPTURE` | none | Capture encapsulation headers for debugging unknown tunnel types. Default `no`. |
@@ -155,7 +159,7 @@ must be accompanied by the captured supervision payload in the existing User Dat
 | `ARGUS_OUTPUT_STREAM` | `-w argus-udp://host:port` | Write to a remote host over UDP (unregistered/unsolicited push), up to 5 concurrent streams, each with its own optional filter: `ARGUS_OUTPUT_STREAM="argus-udp://224.0.20.21:561 'filter'"`. |
 | `ARGUS_ACCESS_PORT` | `-P <port>` | Enables a **listening** TCP port for clients to pull data. `0` disables the listener. With a positive port and no `ARGUS_BIND_IP`, Argus listens only on `::1` and `127.0.0.1`; external TCP access requires both a positive port and an explicit non-loopback bind address. This is distinct from `ARGUS_OUTPUT_STREAM`'s sensor-push model. |
 | `ARGUS_FLOW_STATUS_INTERVAL` | `-S <secs>` | How often a status record is emitted for ongoing flows. |
-| `ARGUS_MAR_STATUS_INTERVAL` | none | MAR (management/health) record interval — see `docs/data-model.md` §6 for what's in a MAR. |
+| `ARGUS_MAR_STATUS_INTERVAL` | `-M <secs>` | MAR (management/health) record interval — see `docs/data-model.md` §6 for what's in a MAR. |
 | `ARGUS_MAR_INTERFACE_INTERVAL` | none | Interface-specific MAR interval. |
 
 **Note:** file output is `ARGUS_OUTPUT_FILE`, remote output is `ARGUS_OUTPUT_STREAM` — they are not
@@ -182,7 +186,7 @@ variables.
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_DEBUG_LEVEL` | `-D <n>` | Debug verbosity (requires debug-enabled build). Default 0. |
-| `ARGUS_LOG_DISPLAY_PRIORITY` | none | Controls which syslog priority levels are shown. |
+| `ARGUS_LOG_DISPLAY_PRIORITY` | `-k <level>` | Controls which syslog priority levels (0–7) are shown. |
 
 ### Miscellaneous
 
@@ -205,6 +209,7 @@ directly:
 -i dup:[bond:en0,en1],en2/srcid
 -i en0/srcid -i en1/srcid       (equivalent to '-i ind:en0/srcid,en1/srcid')
 -i en0 en1                       (equivalent to '-i bond:en0,en1')
+-i sflow://[host:]port           (live UDP sFlow v5 datagram listener)
 ```
 
 - `ind:` — track each listed interface independently (separate flow state per interface).
@@ -265,16 +270,16 @@ timeout 60 argus -F /etc/argus.conf -i eth0 -w /tmp/test.argus
   is a curated/cross-referenced summary of it, not a replacement.
 - [`docs/architecture.md`](architecture.md) — sensor process/component architecture.
 - [`docs/data-model.md`](data-model.md) — wire format and DSR reference; several config variables above
-  directly control which DSRs get populated (jitter, packet-size histogram, MAC, hash metrics, keystroke,
-  data-capture length).
+  directly control which DSRs get populated (jitter, packet-size histogram, MAC/PRP, flow creation time,
+  hash metrics, keystroke, data-capture length).
 
 ---
 
 ## Known gaps
 
-1. `ARGUS_COLLECTOR` appears in `ArgusResourceFileStr[]` and is parsed, but its `case` body is a no-op
-   (`break;` with no action) — likely a legacy or reserved variable. Its intended behavior (if any) is
-   undocumented.
+1. `ARGUS_COLLECTOR` and `ARGUS_JITTER_HISTOGRAM` appear in `ArgusResourceFileStr[]` and are recognized by
+   the config parser, but `ARGUS_COLLECTOR` has an empty `case` body (`break;`) and `ARGUS_JITTER_HISTOGRAM`
+   has no `case` handler in `ArgusParseResourceFile()` — both are legacy or reserved no-ops.
 2. A handful of default values above (`ARGUS_HASHTABLE_SIZE=4096`, `ARGUS_MIN_SSF`/`ARGUS_MAX_SSF`
    bounds) are transcribed from the man page rather than independently re-derived from source; treat as
    generally reliable but not exhaustively cross-checked.
