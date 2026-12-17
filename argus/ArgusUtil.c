@@ -1334,6 +1334,10 @@ ArgusDeleteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *cli
       client->sock = NULL;
       client->fd = -1;
    }
+#ifdef ARGUS_SASL
+   if (client->sasl_conn != NULL)
+      sasl_dispose(&client->sasl_conn);
+#endif
 
 #ifdef ARGUSDEBUG
    ArgusDebug (2, "ArgusDeleteSocket (%p) returning\n", asock);
@@ -1370,6 +1374,28 @@ int ArgusCloseFile = 0;
 
 
 extern struct ArgusRecord *ArgusGenerateInitialMar (struct ArgusOutputStruct *);
+
+#ifdef ARGUS_SASL
+/* sasl_encode also handles authenticated sessions without a security layer;
+ * in that case it can return the input buffer itself. */
+static int
+ArgusEncodeClientRecord(struct ArgusClientData *client, unsigned int length)
+{
+   struct ArgusSocketStruct *sock = client->sock;
+   const char *encoded;
+   unsigned int size;
+
+   if (length > sizeof(sock->buf) ||
+       sasl_encode(client->sasl_conn, (const char *)sock->buf, length, &encoded, &size) != SASL_OK ||
+       !encoded || size == 0 || size > sizeof(sock->buf)) {
+      ArgusLog(LOG_WARNING, "Could not encode output client SASL record");
+      sock->errornum = ARGUS_MAXERROR;
+      return -1;
+   }
+   memmove(sock->buf, encoded, size);
+   return size;
+}
+#endif
 
 int
 ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *client, struct ArgusRecordStruct *rec)
@@ -1446,35 +1472,8 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
                ArgusHtoN((struct ArgusRecord *)&asock->buf);
 #endif
 #ifdef ARGUS_SASL
-               if (client->sasl_conn) {
-                  unsigned int outputlen = 0;
-                  const char *output =  NULL;
-                  const int *ssfp;
-                  int result;
-
-                  if ((result = sasl_getprop(client->sasl_conn, SASL_SSF, (const void **) &ssfp)) != SASL_OK)
-                     ArgusLog (LOG_ERR, "sasl_getprop: error %s\n", sasl_errdetail(client->sasl_conn));
-
-                  if (ssfp && (*ssfp > 0)) {
-#ifdef ARGUSDEBUG
-                     ArgusDebug (6, "ArgusHandleClientData: sasl_encode(%p, %p, %d, %p, %p)\n",
-                                         client->sasl_conn, rec, cnt, &output, &outputlen);
-#endif
-                     if ((retn = sasl_encode(client->sasl_conn, (const char *) asock->buf, (unsigned int) cnt,
-                                                                          &output, &outputlen)) == SASL_OK) {
-#ifdef ARGUSDEBUG
-                        ArgusDebug (6, "ArgusHandleClientData: sasl_encode returned %d bytes\n", outputlen);
-#endif
-                        if (outputlen < ARGUS_MAXRECORD) {
-                           bcopy(output, asock->buf, outputlen);
-                           cnt = outputlen;
-                        } else
-                           ArgusLog (LOG_ERR, "sasl_encode: returned too many bytes %d\n", outputlen);
-
-                     } else
-                        ArgusLog (LOG_ERR, "sasl_encode: failed returned %d\n", retn);
-                  }
-               }
+               if (client->sasl_conn && (cnt = ArgusEncodeClientRecord(client, cnt)) < 0)
+                  return -1;
 #endif
 
 #ifdef ARGUSDEBUG
@@ -1560,6 +1559,8 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
       } else {
          if (list->count >= ArgusMaxListLength) {
             if (ArgusWriteOutSocket(output, client) < 0) {
+               if (asock->errornum >= ARGUS_MAXERROR)
+                  return -1;
 #if defined(ARGUS_THREADS)
                pthread_mutex_lock(&list->lock);
 #endif
@@ -1610,6 +1611,9 @@ ArgusWriteOutSocket (struct ArgusOutputStruct *output, struct ArgusClientData *c
    int retn = 0, count = 1, len, ocnt;
    struct stat statbuf;
    unsigned char *ptr;
+
+   if (asock->errornum >= ARGUS_MAXERROR)
+      return -1;
 
    if ((list = asock->ArgusSocketList) != NULL) {
       if ((count = ArgusGetListCount(list)) > 0) {
@@ -1734,27 +1738,10 @@ ArgusWriteOutSocket (struct ArgusOutputStruct *output, struct ArgusClientData *c
                         ArgusHtoN((struct ArgusRecord *)&asock->buf);
 #endif
 #ifdef ARGUS_SASL
-                        if (client->sasl_conn) {
-                           unsigned int outputlen = 0;
-                           const char *output =  NULL;
-#ifdef ARGUSDEBUG
-                           ArgusDebug (3, "ArgusHandleClientData: sasl_encode(%p, %p, %d, %p, %p)\n",
-                                                                   client->sasl_conn, rec, cnt, &output, &outputlen);
-#endif
-                           if ((retn = sasl_encode(client->sasl_conn, (const char *) asock->buf, (unsigned int) cnt,
-                                                      &output, &outputlen)) == SASL_OK) {
-#ifdef ARGUSDEBUG
-                              ArgusDebug (3, "ArgusWriteOutSocket: sasl_encode returned %d bytes\n", outputlen);
-#endif
-                              if (outputlen < ARGUS_MAXRECORD) {
-                                 bcopy(output, asock->buf, outputlen);
-                                 cnt = outputlen;
-
-                              } else
-                                 ArgusLog (LOG_ERR, "sasl_encode: returned too many bytes %d\n", outputlen);
-
-                           } else
-                              ArgusLog (LOG_ERR, "sasl_encode: failed returned %d\n", retn);
+                        if (client->sasl_conn && (cnt = ArgusEncodeClientRecord(client, cnt)) < 0) {
+                           ArgusFreeListRecord(rec);
+                           retn = -1;
+                           break;
                         }
 #endif
                         asock->writen = 0;

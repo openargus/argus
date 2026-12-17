@@ -93,60 +93,45 @@
 
 
 int ArgusAuthenticateClient (struct ArgusClientData *);
-int ArgusGetSaslString(FILE *, char *, int);
-int ArgusSendSaslString(FILE *, const char *, int, int);
-
-int
-ArgusAuthenticateClient (struct ArgusClientData *client)
-{
-   int retn = 1;
-
 #ifdef ARGUS_SASL
+static int ArgusGetSaslString(FILE *, char *, int);
+static int ArgusSendSaslString(FILE *, const char *, unsigned int, int);
+
+static int
+ArgusNegotiateSasl(sasl_conn_t *conn, FILE *in, FILE *out)
+{
+   int retn;
    unsigned int rlen = 0;
    int len, mechnum = 0;
    char buf[8192], chosenmech[512];
    const char *data;
-   sasl_conn_t *conn = NULL;
-
-// int SASLOpts = (SASL_SEC_NOPLAINTEXT | SASL_SEC_NOANONYMOUS);
-   FILE *in, *out;
-
-   if (ArgusMaxSsf == 0)
-       goto no_auth;
-
-   conn = client->sasl_conn;
-
    if ((retn = sasl_listmech(conn, NULL, "{", ", ", "}", &data, &rlen, &mechnum)) != SASL_OK)
-      ArgusLog (LOG_ERR, "ArgusAuthenticateClient: Error generating mechanism list");
+      return retn;
+   if (!mechnum || ArgusSendSaslString(out, data, rlen, SASL_OK) < 0)
+      return SASL_FAIL;
 
-   if ((in  = fdopen (client->fd, "r")) < 0)
-      ArgusLog (LOG_ERR, "ArgusAuthenticateClient: fdopen() error %s", strerror(errno));
-
-   if ((out = fdopen (client->fd, "w")) < 0)
-      ArgusLog (LOG_ERR, "ArgusAuthenticateClient: fdopen() error %s", strerror(errno));
-
-   ArgusSendSaslString (out, data, rlen, SASL_OK);
-
-   if ((len = ArgusGetSaslString (in, chosenmech, sizeof(chosenmech))) <= 0)  {
+   if ((len = ArgusGetSaslString(in, chosenmech, sizeof(chosenmech))) <= 0 ||
+       memchr(chosenmech, '\0', len) != NULL) {
 #ifdef ARGUSDEBUG
       ArgusDebug (2, "ArgusAuthenticateClient: Error ArgusGetSaslString returned %d\n", len);
 #endif
-      return 0;
+      return SASL_BADPROT;
    }
 
-   if ((len = ArgusGetSaslString (in, buf, sizeof(buf))) <= 0)  {
+   if ((len = ArgusGetSaslString(in, buf, sizeof(buf))) != 1 ||
+       (*buf != 'Y' && *buf != 'N')) {
 #ifdef ARGUSDEBUG
       ArgusDebug (2, "ArgusAuthenticateClient: Error ArgusGetSaslString returned %d\n", len);
 #endif
-      return 0;
+      return SASL_BADPROT;
    }
 
    if (*buf == 'Y') {
-      if ((len = ArgusGetSaslString (in, buf, sizeof(buf))) <= 0)  {
+      if ((len = ArgusGetSaslString (in, buf, sizeof(buf))) < 0) {
 #ifdef ARGUSDEBUG
          ArgusDebug (2, "ArgusAuthenticateClient: Error ArgusGetSaslString returned %d\n", len);
 #endif
-         return 0;
+         return SASL_BADPROT;
       }
       retn = sasl_server_start(conn, chosenmech, buf, len, &data, &rlen);
 
@@ -160,20 +145,12 @@ ArgusAuthenticateClient (struct ArgusClientData *client)
       ArgusDebug (2, "ArgusAuthenticateClient: Error starting SASL negotiation");
 #endif
       ArgusSendSaslString(out, buf, strlen(buf), retn);
-      return 0;
+      return retn;
    }
 
    while (retn == SASL_CONTINUE) {
-      if (data) {
-#ifdef ARGUSDEBUG
-         ArgusDebug(2, "sending response length %d...\n", rlen);
-#endif
-         ArgusSendSaslString(out, data, rlen, retn);
-      } else {
-#ifdef ARGUSDEBUG
-         ArgusDebug(2, "no data to send? ...\n");
-#endif
-      }
+      if (ArgusSendSaslString(out, data, rlen, retn) < 0)
+         return SASL_FAIL;
 
 #ifdef ARGUSDEBUG
       ArgusDebug(2, "waiting for client reply...\n");
@@ -184,7 +161,7 @@ ArgusAuthenticateClient (struct ArgusClientData *client)
 #ifdef ARGUSDEBUG
          ArgusDebug(2, "client disconnected ...\n");
 #endif
-         return 0;
+         return SASL_BADPROT;
       }
 
       retn = sasl_server_step(conn, buf, len, &data, &rlen);
@@ -194,20 +171,47 @@ ArgusAuthenticateClient (struct ArgusClientData *client)
          ArgusDebug(2, "Authentication failed %s\n", sasl_errstring(retn, NULL, NULL));
 #endif
          ArgusSendSaslString(out, buf, strlen(buf), retn);
-         return 0;
+         return retn;
       }
    }
 
-   if (retn == SASL_OK)
-      ArgusSendSaslString(out, NULL, 0, SASL_OK);
+   if (ArgusSendSaslString(out, NULL, 0, SASL_OK) < 0)
+      return SASL_FAIL;
+   return retn;
+}
 
-no_auth:
-#endif
-#ifdef ARGUSDEBUG
-   ArgusDebug (1, "ArgusAuthenticateClient() returning %d\n", retn);
+static FILE *
+ArgusSaslStream(int fd, const char *mode)
+{
+   int copy = dup(fd);
+   FILE *stream;
+   if (copy < 0)
+      return NULL;
+   stream = fdopen(copy, mode);
+   if (!stream)
+      close(copy);
+   return stream;
+}
 #endif
 
-   return (retn);
+int
+ArgusAuthenticateClient(struct ArgusClientData *client)
+{
+#ifdef ARGUS_SASL
+   int status = SASL_FAIL;
+   FILE *in = ArgusSaslStream(client->fd, "r");
+   FILE *out = ArgusSaslStream(client->fd, "w");
+   /* Do not read ahead into the record protocol or close its socket. */
+   if (in && out && setvbuf(in, NULL, _IONBF, 0) == 0)
+      status = ArgusNegotiateSasl(client->sasl_conn, in, out);
+   if (in)
+      fclose(in);
+   if (out && fclose(out) != 0)
+      status = SASL_FAIL;
+   return status;
+#else
+   return -1;
+#endif
 }
 
 
@@ -220,135 +224,56 @@ no_auth:
 
 #include <sasl/sasl.h>
 #include <sasl/saslutil.h>
+#include <limits.h>
 
 /* send/recv library for IMAP4 style literals. */
 
-int
-ArgusSendSaslString(FILE *f, const char *s, int l, int mode)
+static int
+ArgusSendSaslString(FILE *f, const char *s, unsigned int l, int mode)
 {
-   char *buf = NULL, *ptr = NULL, error[128];
-   unsigned int al, len;
-   int result, size, tsize;
-
-   switch (mode) {
-      case SASL_OK: {
-         if ((s == NULL) || (l == 0)) {
-            ptr = "D: ";
-            tsize = 3;
-            break;
-         }
-      }
-      case SASL_CONTINUE: {
-         ptr = "S: ";
-         tsize = 3;
-         break;
-      }
-      default: {
-         snprintf (error, sizeof(error), "E: [%d]", mode);
-         ptr = error;
-         tsize = strlen(error);
-         break;
+   char error[32], *encoded = NULL;
+   const char *prefix = "S: ";
+   int written;
+   if (mode == SASL_OK && l == 0)
+      prefix = "D: ";
+   else if (mode != SASL_OK && mode != SASL_CONTINUE) {
+      snprintf(error, sizeof(error), "E: [%d]", mode);
+      prefix = error;
+   }
+   if (l) {
+      unsigned int size, used;
+      if (!s || l > (UINT_MAX / 4 - 1) * 3)
+         return -1;
+      size = ((l + 2) / 3) * 4 + 1;
+      encoded = malloc(size);
+      if (!encoded)
+         return -1;
+      if (sasl_encode64(s, l, encoded, size, &used) != SASL_OK) {
+         free(encoded);
+         return -1;
       }
    }
-
-   if (ferror(f))
-      clearerr(f);
-
-   while ((size = fwrite(ptr, 1, tsize, f)) != tsize) {
-      if (size >= 0) {
-         tsize -= size;
-         ptr += size;
-      } else {
-         if (ferror(f))
-            ArgusLog (LOG_ERR, "ArgusSendSaslString: error %d", ferror(f));
-      }
-   }
-
-   if (l > 0) {
-      al = (((l / 3) + 1) * 4) + 1;
-
-      if ((buf = malloc(al)) == NULL)
-         ArgusLog (LOG_ERR, "malloc: error %s", strerror(errno));
-
-      if ((ptr = buf) != NULL) {
-         result = sasl_encode64(s, l, buf, al, &len);
-
-         if (result == SASL_OK) {
-            tsize = len;
-            while ((size = fwrite(ptr, 1, tsize, f)) != tsize) {
-               if (size >= 0) {
-                  tsize -= size;
-                  ptr += size;
-               } else {
-                  if (ferror(f))
-                     ArgusLog (LOG_ERR, "ArgusSendSaslString: error %d", ferror(f));
-               }
-            }
-         }
-      }
-
-      free(buf);
-   }
-
-   ptr = "\n";
-   tsize = 1;
-   while ((size = fwrite(ptr, 1, tsize, f)) != tsize) {
-      if (size >= 0) {
-         tsize -= size;
-         ptr += size;
-      } else {
-         if (ferror(f))
-            ArgusLog (LOG_ERR, "ArgusSendSaslString: error %d", ferror(f));
-      }
-   }
-
-   fflush(f);
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (2, "ArgusSendSaslString(0x%x, 0x%x, %d) %s", f, s, l, s);
-#endif
-   return len;
+   written = fprintf(f, "%s%s\n", prefix, encoded ? encoded : "");
+   free(encoded);
+   return written < 0 ? -1 : fflush(f);
 }
 
-int
+static int
 ArgusGetSaslString(FILE *f, char *buf, int buflen)
 {
-   unsigned int len = -1;
-   char *s = NULL;
-   int result;
-
-   if (ferror(f))
-      clearerr(f);
-
-   if ((s = fgets(buf, buflen, f)) != NULL) {
-      switch (*buf) {
-         case 'C': {
-            if (!(strncmp(buf, "C: ", 3))) {
-               buf[strlen(buf) - 1] = '\0';
-
-               result = sasl_decode64(buf + 3, (unsigned) strlen(buf + 3), buf, buflen, &len);
-
-               if (result != SASL_OK)
-                  ArgusLog (LOG_ERR, "ArgusGetSaslString: sasl_decode64 error");
-
-               buf[len] = '\0';
-            } else
-               ArgusLog (LOG_ERR, "ArgusGetSaslString: error %s", strerror(errno));
-
-            break;
-         }
-
-         default:
-         case 'N': 
-            len = -1;
-            break;
-      }
-   }
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (2, "ArgusGetSaslString(0x%x, 0x%x, %d) %s", f, buf, buflen, buf);
-#endif 
-   return len;
+   unsigned int decoded;
+   char *end;
+   if (!fgets(buf, buflen, f) || strncmp(buf, "C: ", 3) != 0 ||
+       (end = strchr(buf + 3, '\n')) == NULL)
+      return -1;
+   if (end > buf + 3 && end[-1] == '\r')
+      end--;
+   *end = '\0';
+   if (sasl_decode64(buf + 3, end - (buf + 3), buf, buflen - 1, &decoded) != SASL_OK ||
+       decoded >= (unsigned int)buflen)
+      return -1;
+   buf[decoded] = '\0';
+   return decoded;
 }
 
 #endif 

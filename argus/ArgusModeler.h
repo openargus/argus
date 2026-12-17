@@ -401,6 +401,20 @@ struct ArgusModelerStruct {
 };
 
 
+/* The length counters are relative to the current protocol header. */
+static inline int
+ArgusAvailableBytes(const struct ArgusModelerStruct *model, const unsigned char *header)
+{
+   int length = model->ArgusThisLength;
+   if (model->ArgusSnapLength < length)
+      length = model->ArgusSnapLength;
+   if (length <= 0 || !header || !model->ArgusThisSnapEnd || header >= model->ArgusThisSnapEnd)
+      return 0;
+   if (model->ArgusThisSnapEnd - header < length)
+      length = model->ArgusThisSnapEnd - header;
+   return length;
+}
+
 #include <ArgusUtil.h>
 #include <ArgusSource.h>
 #include <ArgusOutput.h>

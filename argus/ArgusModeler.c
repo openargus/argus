@@ -1089,44 +1089,65 @@ ArgusInitTunnelPortNumbers (void)
    }
 }
 
+/* Bound the outer datagram before handing its payload to a tunnel decoder. */
+static int
+ArgusTunnelIPHeaderLength(struct ArgusModelerStruct *model, struct ip *ip, int *wire, int *captured)
+{
+   int hlen, iplen;
+   *captured = ArgusAvailableBytes(model, (unsigned char *)ip);
+   if (*captured < (int)sizeof(*ip))
+      return 0;
+   if (ip->ip_v == 4) {
+      model->ArgusThisNetworkFlowType = ETHERTYPE_IP;
+      hlen = ip->ip_hl << 2;
+      if (hlen < (int)sizeof(*ip))
+         return 0;
+      iplen = ntohs(ip->ip_len);
+      if (!iplen)
+         iplen = *wire;
+   } else {
+      struct ip6_hdr *ipv6 = (struct ip6_hdr *) ip;
+      if (ip->ip_v != 6 || *captured < (int)sizeof(*ipv6))
+         return 0;
+      model->ArgusThisNetworkFlowType = ETHERTYPE_IPV6;
+      hlen = sizeof(*ipv6);
+      iplen = hlen + ntohs(ipv6->ip6_plen);
+   }
+   if (*wire > model->ArgusThisLength)
+      *wire = model->ArgusThisLength;
+   if (*wire > iplen)
+      *wire = iplen;
+   if (*captured > *wire)
+      *captured = *wire;
+   return *captured >= hlen ? hlen : 0;
+}
+
 unsigned short
 ArgusProcessUdpHdr (struct ArgusModelerStruct *model, struct ip *ip, int length)
 {
-   int retn = 0, pass = 0, hlen = 0;
+   struct udphdr *up;
+   unsigned short (*parse)(struct ArgusModelerStruct *, void *);
+   int retn, udplen, captured, iplen = length;
+   int hlen = ArgusTunnelIPHeaderLength(model, ip, &iplen, &captured);
+   if (!hlen || captured - hlen < (int)sizeof(*up))
+      return 0;
+   up = (struct udphdr *)((unsigned char *)ip + hlen);
+   parse = ArgusTransportParseRoutines[ntohs(up->uh_dport)];
+   if (!parse)
+      parse = ArgusTransportParseRoutines[ntohs(up->uh_sport)];
+   udplen = ntohs(up->uh_ulen);
+   if (!parse || udplen < (int)sizeof(*up))
+      return 0;
 
-   if (ip->ip_v == 4) {
-      model->ArgusThisNetworkFlowType = ETHERTYPE_IP;
-      pass = STRUCTCAPTURED(model,*ip);
-      hlen = ip->ip_hl << 2;
-   } else {
-      struct ip6_hdr *ipv6 = (struct ip6_hdr *) ip;
-      model->ArgusThisNetworkFlowType = ETHERTYPE_IPV6;
-      pass = STRUCTCAPTURED(model,*ipv6);
-      hlen = sizeof(*ipv6);
-   }
-
-   if (pass) {
-      char *bp = ((char *)ip + hlen);
-      struct udphdr *up = (struct udphdr *) bp;
-
-      if (STRUCTCAPTURED(model, *up)) {
-         unsigned short dport, sport;
-
-         sport = ntohs(up->uh_sport);
-         dport = ntohs(up->uh_dport);
-
-         if ((ArgusTransportParseRoutines[sport] != NULL) || (ArgusTransportParseRoutines[dport] != NULL)) {
-            if (ArgusTransportParseRoutines[dport] != NULL) 
-               retn = ArgusTransportParseRoutines[dport](model, up + 1);
-	    else
-               retn = ArgusTransportParseRoutines[sport](model, up + 1);
-#ifdef ARGUSDEBUG
-            if (retn < 0)
-               ArgusDebug (4, "ArgusTransportParseRoutines(%p, %p, %d) error %d\n", model, ip, length, retn);
-#endif 
-         }
-      }
-   }
+   /* All inner decoders inherit the enclosing IP and UDP bounds. */
+   if (iplen > hlen + udplen)
+      iplen = hlen + udplen;
+   model->ArgusThisLength = iplen;
+   if (captured > iplen)
+      captured = iplen;
+   model->ArgusSnapLength = captured;
+   model->ArgusThisSnapEnd = (unsigned char *)ip + captured;
+   retn = parse(model, up + 1);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (8, "ArgusProcessUdpHdr(%p, %p, %d) returning 0x%x\n", model, ip, length, retn);
@@ -1649,24 +1670,24 @@ ArgusParsePrpSupervision(struct ArgusModelerStruct *model,
 int
 ArgusProcessGreHdr (struct ArgusModelerStruct *model, struct ip *ip, int length)
 {
-   int retn = 0, hlen = ip->ip_hl << 2;
-   char *bp = ((char *)ip + hlen);
-      
-   if (BYTESCAPTURED(model, *bp, 4)) {
-      switch (model->ArgusThisNetworkFlowType & 0xFFFF) {
-         case ETHERTYPE_IP: {
-            ArgusCreateIPv4Flow (model, (struct ip *)model->ArgusThisIpHdr);
-            bcopy(model->ArgusThisFlow, model->ArgusThisGre->tflow, sizeof(*model->ArgusThisFlow));
-            break;
-         }
-         case ETHERTYPE_IPV6: {
-            ArgusCreateIPv6Flow (model, (struct ip6_hdr *)model->ArgusThisIpHdr);
-            bcopy(model->ArgusThisFlow, model->ArgusThisGre->tflow, sizeof(*model->ArgusThisFlow));
-            break;
-         }
-      }
-
-      retn = ArgusParseGre(model, ip, length);
+   int retn, captured, iplen = length;
+   int hlen = ArgusTunnelIPHeaderLength(model, ip, &iplen, &captured);
+   if (!hlen || captured - hlen < 4)
+      return 0;
+   model->ArgusThisSnapEnd = (unsigned char *)ip + captured;
+   if (ip->ip_v == 4)
+      ArgusCreateIPv4Flow(model, ip);
+   else if (!ArgusCreateIPv6Flow(model, (struct ip6_hdr *)ip))
+      return 0;
+   bcopy(model->ArgusThisFlow, model->ArgusThisGre->tflow, sizeof(*model->ArgusThisFlow));
+   model->ArgusThisUpHdr = (unsigned char *)ip + hlen;
+   model->ArgusThisLength = iplen - hlen;
+   model->ArgusSnapLength = captured - hlen;
+   retn = ArgusParseGre(model, ip, length);
+   if (!retn) {
+      model->ArgusThisUpHdr = (unsigned char *)ip;
+      model->ArgusThisLength = iplen;
+      model->ArgusSnapLength = captured;
    }
 
 #ifdef ARGUSDEBUG
@@ -2169,6 +2190,8 @@ ArgusProcessLcpPacket (struct ArgusSourceStruct *src, struct lcp_hdr *lcp, int l
 
    model->ArgusTotalPacket++;
    ArgusResetPrpPacketState(model);
+   model->ArgusThisPacket = (unsigned char *)lcp;
+   model->ArgusThisEncapsLength = 0;
    model->state &= ~ARGUS_DIRECTION;
 
    if (!(length) && !(tvp) && !(lcp))
@@ -2344,7 +2367,9 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
       }
 
       model->ArgusThisPacket = (unsigned char *) p;
-      model->ArgusThisEncapsLength = (ptr - p);
+      model->ArgusThisEncapsLength = 0;
+      if (ptr >= p && (unsigned char *)ptr <= model->ArgusThisSnapEnd && ptr - p <= length)
+         model->ArgusThisEncapsLength = ptr - p;
 
       if (model->ArgusThisEpHdr)
          ptr = (char *)model->ArgusThisEpHdr;
@@ -2433,6 +2458,8 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
    model->ArgusThisEpHdr = NULL;
    model->ArgusThisIpHdr = NULL;
    model->ArgusThisUpHdr = (unsigned char *)ip;
+   model->ArgusThisPacket = (unsigned char *)ip;
+   model->ArgusThisEncapsLength = 0;
    model->ArgusThisMplsLabelIndex = 0;
    model->ArgusThisNetworkFlowType = 0;
    model->ArgusThisPacket8021QEncaps = 0;
@@ -2548,6 +2575,8 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
 
    model->ArgusTotalPacket++;
    ArgusResetPrpPacketState(model);
+   model->ArgusThisPacket = (unsigned char *)ep;
+   model->ArgusThisEncapsLength = 0;
 
    if (model->ArgusSrc->sNflag >= model->ArgusTotalPacket)
       return (retn);
@@ -3499,9 +3528,6 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
             unsigned char ttl;
             struct ip6_frag *tfrag = NULL;
 
-            /* model->ArgusThisIpHdr for IPv6 may point past the captured buffer after
-             * walking a chain of extension headers (see ArgusCreateIPv6Flow) -- confirm
-             * the header is actually captured before reading ip6_flow/ip6_hlim. */
             if (!STRUCTCAPTURED(model, *iphdr))
                break;
 
@@ -5470,14 +5496,48 @@ ArgusCmp(void *p1, void *p2, int len)
 }
 
 
+/* A zero ip6_plen carries data only when the first Hop-by-Hop header has
+ * a valid RFC 2675 Jumbo Payload option. Never substitute the capture size. */
+static uint32_t
+ArgusIPv6JumboLength(const unsigned char *hop, int available)
+{
+   int pos = 2, end;
+   if (available < 2 || (end = (hop[1] + 1) * 8) > available)
+      return 0;
+   while (pos < end) {
+      unsigned int type = hop[pos++];
+      if (type == 0) /* Pad1 */
+         continue;
+      if (pos == end)
+         return 0;
+      int size = hop[pos++];
+      if (size > end - pos)
+         return 0;
+      if (type == 0xc2) {
+         if (size != 4)
+            return 0;
+         uint32_t jumbo = EXTRACT_32BITS(hop + pos);
+         return jumbo > UINT16_MAX ? jumbo : 0;
+      }
+      pos += size;
+   }
+   return 0;
+}
+
 void *
 ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
 {
    void *retn = NULL;
    struct ArgusSystemFlow *tflow;
 
-   if ((ip != NULL) && STRUCTCAPTURED(model, *ip)) {
-      int nxt = 0, done = 0, i = 0;
+   int captured = ArgusAvailableBytes(model, (unsigned char *)ip);
+   if (captured >= (int)sizeof(*ip)) {
+      int nxt = ip->ip6_nxt, i = 0;
+      int wire;
+      uint32_t payload = ntohs(ip->ip6_plen);
+      unsigned char *cursor = (unsigned char *)(ip + 1);
+      struct ip6_frag *frag = NULL;
+      int has_ah = 0;
       unsigned int saddr[4], *sp = saddr;
       unsigned int daddr[4], *dp = daddr;
       unsigned short alen, sport = 0, dport = 0;
@@ -5488,65 +5548,53 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
       bcopy(&ip->ip6_src, sp, sizeof(ip->ip6_src));
       bcopy(&ip->ip6_dst, dp, sizeof(ip->ip6_dst));
 
-      model->ArgusThisIpv6Frag = NULL;
-      model->ArgusThisLength -= sizeof(*ip);
-      model->ArgusSnapLength -= sizeof(*ip);
+      wire = model->ArgusThisLength - sizeof(*ip);
+      captured -= sizeof(*ip);
+      if (payload == 0 && nxt == IPPROTO_HOPOPTS)
+         payload = ArgusIPv6JumboLength(cursor, captured);
+      if ((uint32_t)wire > payload)
+         wire = payload;
+      if (captured > wire)
+         captured = wire;
 
-      model->ArgusThisUpHdr = (unsigned char *)(ip + 1);
-      nxt = ip->ip6_nxt;
-      ip++;
-       
-      while (!done) {
-         switch (nxt) {
-            case IPPROTO_FRAGMENT: {
-               /* F-22a fix: struct ip6_hbh is only 2 bytes (ip6h_nxt, ip6h_len), but
-                * this case reinterprets the same memory as struct ip6_frag (8 bytes:
-                * ip6f_nxt, ip6f_reserved, ip6f_offlg[2], ip6f_ident[4]) and dereferences
-                * tfrag->ip6f_offlg (bytes 2-3) below -- validate the full 8-byte
-                * ip6_frag struct, not just the 2-byte ip6_hbh alias. */
-               if (!STRUCTCAPTURED(model, *(struct ip6_frag *)ip)) {
-                  done++;
-                  break;
-               }
-               int offset = ((((struct ip6_hbh *)ip)->ip6h_len + 1) << 3);
-               struct ip6_frag *tfrag = (struct ip6_frag *) ip;
-
-               model->ArgusThisIpv6Frag = tfrag;
-               nxt = *(char *)ip;
-
-               if ((ntohs(tfrag->ip6f_offlg & IP6F_OFF_MASK)) != 0)
-                  done++;
-
-               ip = (struct ip6_hdr *)((char *)ip + offset);
-               model->ArgusThisLength -= offset;
-               model->ArgusSnapLength -= offset;
-               model->ArgusThisUpHdr  += offset;
-               break;
-            }
-
-            case IPPROTO_HOPOPTS:
-            case IPPROTO_DSTOPTS:
-            case IPPROTO_ROUTING: {
-               /* ip6h_len is read from the extension header itself, which must be
-                * confirmed captured before dereferencing it. */
-               if (!STRUCTCAPTURED(model, *(struct ip6_hbh *)ip)) {
-                  done++;
-                  break;
-               }
-               int offset = ((((struct ip6_hbh *)ip)->ip6h_len + 1) << 3);
-               nxt = *(char *)ip;
-               ip = (struct ip6_hdr *)((char *)ip + offset);
-               model->ArgusThisLength -= offset;
-               model->ArgusSnapLength -= offset;
-               model->ArgusThisUpHdr  += offset;
-               break;
-            }
-
-            default:
-               done++;
-               break;
+      while (nxt == IPPROTO_FRAGMENT || nxt == IPPROTO_HOPOPTS ||
+             nxt == IPPROTO_DSTOPTS || nxt == IPPROTO_ROUTING || nxt == IPPROTO_AH) {
+         int size;
+         if (captured < 2)
+            return NULL;
+         if (nxt == IPPROTO_FRAGMENT) {
+            size = sizeof(*frag);
+            frag = (struct ip6_frag *)cursor;
+         } else if (nxt == IPPROTO_AH) {
+            size = (cursor[1] + 2) * 4;
+            if (size < 12)
+               return NULL;
+            has_ah = 1;
+         } else {
+            size = (cursor[1] + 1) * 8;
          }
+         if (size > captured)
+            return NULL;
+         nxt = cursor[0];
+         cursor += size;
+         wire -= size;
+         captured -= size;
+         if (frag && (frag->ip6f_offlg & IP6F_OFF_MASK))
+            break;
       }
+      if ((model->ArgusFlowKey & ARGUS_FLOW_KEY_CLASSIC5TUPLE) &&
+          !(frag && (frag->ip6f_offlg & IP6F_OFF_MASK)) &&
+          (nxt == IPPROTO_TCP || nxt == IPPROTO_UDP) && captured < 4)
+         return NULL;
+
+      model->ArgusThisIpHdr = ip;
+      model->ArgusThisIpv6Frag = frag;
+      model->ArgusThisUpHdr = cursor;
+      model->ArgusThisLength = wire;
+      model->ArgusSnapLength = captured;
+      model->ArgusThisSnapEnd = cursor + captured;
+      if (has_ah)
+         model->ArgusThisEncaps |= ARGUS_ENCAPS_AH;
 
       tflow->hdr.type       = ARGUS_FLOW_DSR;
       retn = tflow;
@@ -5557,24 +5605,10 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
          tflow->ipv6_flow.ip_p        = nxt;
          tflow->ipv6_flow.flow        = 0;
 
-         model->ArgusThisIpHdr = ip;
-
          if ((model->ArgusThisIpv6Frag) && ((ntohs(model->ArgusThisIpv6Frag->ip6f_offlg & IP6F_OFF_MASK)) != 0)) {
             tflow->fragv6_flow.ip_id = model->ArgusThisIpv6Frag->ip6f_ident;
             tflow->hdr.argus_dsrvl8.qual |= ARGUS_FRAGMENT;
          } else {
-            if (nxt == IPPROTO_AH) {
-               struct AHHeader *ah = (struct AHHeader *) model->ArgusThisUpHdr;
-
-               model->ArgusThisEncaps |= ARGUS_ENCAPS_AH;
-
-               if (STRUCTCAPTURED(model, *ah)) {
-                  nxt = ah->nxt;
-                  model->ArgusThisUpHdr = (unsigned char *)(ah + 1);
-                  tflow->ipv6_flow.ip_p = nxt;
-               }
-            }
-
             switch (nxt) {
                case IPPROTO_TCP: {
                   struct tcphdr *tp = (struct tcphdr *) model->ArgusThisUpHdr;

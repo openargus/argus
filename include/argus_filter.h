@@ -202,7 +202,7 @@ extern int ArgusLookupNet(char *, unsigned int *, unsigned int *, char *);
 extern char *read_infile(char *);
 
 extern int ArgusFilterRecord (struct nff_insn *pc,  struct ArgusRecordStruct *);
-extern int ArgusFilterOrig (struct nff_insn *, u_char *, int, int);
+extern int ArgusFilterOrig (struct nff_insn *, struct ArgusRecordStruct *, int, int);
 
 //extern struct argus_etherent *argus_next_etherent(FILE *fp);
 extern char *ArgusLookupDev(char *);

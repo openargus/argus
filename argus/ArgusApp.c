@@ -160,40 +160,37 @@ ArgusParseRTCPBuffer (struct ArgusModelerStruct *model, struct rtcphdr *rtcp)
 {
    int retn = 0;
 
-   while (STRUCTCAPTURED(model, *rtcp)) {
+   int available = ArgusAvailableBytes(model, (unsigned char *)rtcp);
+   while (available >= (int)sizeof(*rtcp)) {
       u_int len = (ntohs(rtcp->rh_len) << 2) + 4;
-      unsigned char *ptr = ((unsigned char *)rtcp) + len;
+      if (len < sizeof(*rtcp) || len > (unsigned int)available)
+         break;
 
-      if (STRUCTCAPTURED(model, *rtcp)) {
-         if (rtcp->rh_ver != RTP_VERSION) {
-            ++ArgusRTCPBadVersion;
-         } else {
-
-            switch(rtcp->rh_pt) {
-               case RTCP_PT_SR:
-                  ArgusParseRTCPSR (rtcp);
-                  retn++;
-                  break;
-               case RTCP_PT_RR:     
-                  ArgusParseRTCPRR (rtcp); 
-                  retn++;
-                  break;
-               case RTCP_PT_SDES: 
-                  ArgusParseRTCPSDES (rtcp); 
-                  break;
-               case RTCP_PT_BYE:   
-                  ArgusParseRTCPBYE (rtcp); 
-                  break;
-             default:
+      if (rtcp->rh_ver != RTP_VERSION) {
+         ++ArgusRTCPBadVersion;
+      } else {
+         switch (rtcp->rh_pt) {
+            case RTCP_PT_SR:
+               ArgusParseRTCPSR(rtcp);
+               retn++;
+               break;
+            case RTCP_PT_RR:
+               ArgusParseRTCPRR(rtcp);
+               retn++;
+               break;
+            case RTCP_PT_SDES:
+               ArgusParseRTCPSDES(rtcp);
+               break;
+            case RTCP_PT_BYE:
+               ArgusParseRTCPBYE(rtcp);
+               break;
+            default:
                ++ArgusRTCPBadPtr;
                break;
-            }
          }
       }
-      if (len > 4)
-         rtcp = (struct rtcphdr *) ptr;
-      else
-         break;
+      available -= len;
+      rtcp = (struct rtcphdr *)((unsigned char *)rtcp + len);
    }
 
    return (retn);
@@ -205,6 +202,24 @@ ArgusParseRTCPBuffer (struct ArgusModelerStruct *model, struct rtcphdr *rtcp)
 #if !defined(TRUE)
 #define TRUE	1
 #endif
+
+static int
+ArgusRtpHeaderLength(const struct ArgusModelerStruct *model)
+{
+   const unsigned char *p = model->ArgusThisUpHdr;
+   int available = ArgusAvailableBytes(model, p);
+   int length = sizeof(struct rtphdr);
+
+   if (available < length)
+      return 0;
+   length += (p[0] & 0x0f) * 4; /* contributing sources */
+   if (p[0] & 0x10) {
+      if (available - length < (int)sizeof(struct rtpexthdr))
+         return 0;
+      length += sizeof(struct rtpexthdr) + 4 * EXTRACT_16BITS(p + length + 2);
+   }
+   return length <= available ? length : 0;
+}
 
 void
 ArgusUpdateAppState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flowstr, unsigned char state)
@@ -251,7 +266,7 @@ ArgusUpdateAppState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
                                if (state == ARGUS_START) {
                                  struct rtphdr *rtp = (struct rtphdr *) model->ArgusThisUpHdr;
 
-                                 if (STRUCTCAPTURED(model, *rtp)) {
+                                 if (ArgusAvailableBytes(model, (unsigned char *)rtp) >= (int)sizeof(*rtp)) {
                                     if ((rtp->rh_ver == RTP_VERSION) && 
                                           (!((sport < ARGUS_WELLKNOWN_PORT) || (dport < ARGUS_WELLKNOWN_PORT)) &&
                                            !((sport >= ARGUS_AFS_PORT_MIN) && (sport <= ARGUS_AFS_PORT_MAX)) &&
@@ -278,7 +293,7 @@ ArgusUpdateAppState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
                                           }
 
                                        } else {
-                                          if (rtp->rh_pt < 128) {
+                                          if (ArgusRtpHeaderLength(model) != 0) {
                                              struct ArgusRTPObject *rtpObject = (struct ArgusRTPObject *)(&net->hdr + 1);
                                              struct rtphdr trtpbuf, *trtp = &trtpbuf;
 
@@ -298,7 +313,8 @@ ArgusUpdateAppState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
                                              } else {
                                                 bcopy ((char *) trtp, (char *)&rtpObject->dst, sizeof(*rtp));
                                              }
-                                          }
+                                          } else
+                                             flowstr->dsrs[ARGUS_NETWORK_INDEX] = NULL;
                                        }
                                     } else {
                                        if ((sport == ARGUS_UDT_PORT) || (dport == ARGUS_UDT_PORT)) {
@@ -454,7 +470,12 @@ ArgusUpdateRTPState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
          struct rtphdr *rtp = (struct rtphdr *) model->ArgusThisUpHdr;
          struct rtphdr trtpbuf, *trtp = &trtpbuf;
          struct rtphdr *ArgusThisRtpHdr = NULL;
+         int header = ArgusRtpHeaderLength(model);
 
+         if (!header) {
+            flowstr->dsrs[ARGUS_NETWORK_INDEX] = NULL;
+            break;
+         }
          bcopy(rtp, trtp, sizeof(*trtp));
          trtp->rh_seq  = ntohs(rtp->rh_seq);
          trtp->rh_time = ntohl(rtp->rh_time);
@@ -468,20 +489,11 @@ ArgusUpdateRTPState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
          if (!(ArgusThisRtpHdr->rh_seq)) {
             if (rtp->rh_ver == 2) 
                bcopy ((char *) trtp, (char *)ArgusThisRtpHdr, sizeof(*rtp));
-         } else {
-            if (rtp->rh_ver == 2) {
+         } else if (rtp->rh_ver == 2) {
             if (!(trtp->rh_ssrc) || (ArgusThisRtpHdr->rh_ssrc != trtp->rh_ssrc))
                flowstr->dsrs[ARGUS_NETWORK_INDEX] = NULL;
-            else
-            if (trtp->rh_x) {
-               struct rtpexthdr *xhdr = (struct rtpexthdr *) (rtp + 1);
-               if ((xhdr->length > model->ArgusThisLength) || (xhdr->length < (model->ArgusThisLength - 4)))
-                  flowstr->dsrs[ARGUS_NETWORK_INDEX] = NULL;
-            }
 
             if (flowstr->dsrs[ARGUS_NETWORK_INDEX] != NULL) {
-               int offset = ((trtp->rh_cc > 15) ? 15 : trtp->rh_cc) << 2;
-
                if (ArgusThisRtpHdr->rh_seq != (trtp->rh_seq - 1)) {
                   if (trtp->rh_seq < ArgusThisRtpHdr->rh_seq) {
                      if ((ArgusThisRtpHdr->rh_seq - trtp->rh_seq) < 0x7FFFFFFF) {
@@ -511,21 +523,9 @@ ArgusUpdateRTPState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
     
                bcopy ((char *) trtp, (char *) ArgusThisRtpHdr, sizeof(*rtp));
          
-               if (offset < model->ArgusThisLength) {
-               model->ArgusThisUpHdr = (unsigned char *)(rtp + 1) + offset;
-               model->ArgusThisLength -= (sizeof(struct rtphdr) + offset);
-               model->ArgusSnapLength -= (sizeof(struct rtphdr) + offset);
-
-               if (trtp->rh_x) {
-                  struct rtpexthdr *ext = (struct rtpexthdr *)model->ArgusThisUpHdr;
-                  if (STRUCTCAPTURED(model,*ext)) {
-                     offset = sizeof(struct rtpexthdr) + ntohs(ext->length);
-         
-                     model->ArgusThisLength -= offset;
-                     model->ArgusSnapLength -= offset;
-                     model->ArgusThisUpHdr  += offset;
-                  }
-               }
+               model->ArgusThisUpHdr += header;
+               model->ArgusThisLength -= header;
+               model->ArgusSnapLength -= header;
 
                switch (trtp->rh_pt) {
                   case ARGUS_RTP_PCMU:
@@ -563,8 +563,6 @@ ArgusUpdateRTPState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
                      break;
                }
 
-            }
-            }
             }
          }
          break;

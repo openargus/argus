@@ -218,6 +218,13 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
 
    if (output->ArgusPortNum != 0) {
       char errbuf[256];
+#ifdef ARGUS_SASL
+      if (ArgusMinSsf > ArgusMaxSsf)
+         ArgusLog(LOG_ERR, "ARGUS_MIN_SSF exceeds ARGUS_MAX_SSF");
+#else
+      if (ArgusMinSsf > 0 || ArgusMaxSsf > 0)
+         ArgusLog(LOG_ERR, "SASL requested but not compiled in");
+#endif
       if (ArgusEstablishListen (output, errbuf, sizeof(errbuf)) < 0)
          ArgusLog (LOG_ERR, "%s", errbuf);
    }
@@ -439,7 +446,8 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
          ArgusLog (LOG_ERR, "ArgusInitOutput: setuid error %s", strerror(errno));
 
 #ifdef ARGUS_SASL
-   if ((retn = sasl_server_init(argus_cb, ArgusProgramName)) != SASL_OK)
+   if (output->ArgusPortNum != 0 && ArgusMaxSsf > 0 &&
+       (retn = sasl_server_init(argus_cb, ArgusProgramName)) != SASL_OK)
       ArgusLog (LOG_ERR, "ArgusInitOutput() sasl_server_init failed %d\n", retn);
 #endif /* ARGUS_SASL */
 
@@ -1260,10 +1268,30 @@ ArgusEstablishListen (struct ArgusOutputStruct *output, char *errbuf,
 
 int ArgusAuthenticateClient (struct ArgusClientData *);
 #ifdef ARGUS_SASL
-static sasl_ssf_t extprops_ssf = 0;
-static char clienthost[NI_MAXHOST*2+1] = "[local]";
-
 sasl_security_properties_t *mysasl_secprops(int);
+
+static int
+ArgusInitClientSasl(struct ArgusClientData *client)
+{
+   struct sockaddr_storage peer, local;
+   socklen_t peerlen = sizeof(peer), locallen = sizeof(local);
+   char remoteip[NI_MAXHOST + NI_MAXSERV + 2], localip[sizeof(remoteip)];
+   int status;
+
+   if (getpeername(client->fd, (struct sockaddr *)&peer, &peerlen) < 0)
+      return SASL_FAIL;
+   int inet = peer.ss_family == AF_INET || peer.ss_family == AF_INET6;
+   if (inet && (getsockname(client->fd, (struct sockaddr *)&local, &locallen) < 0 ||
+                iptostring((struct sockaddr *)&peer, peerlen, remoteip, sizeof(remoteip)) < 0 ||
+                iptostring((struct sockaddr *)&local, locallen, localip, sizeof(localip)) < 0))
+      return SASL_FAIL;
+
+   status = sasl_server_new("argus", NULL, NULL, inet ? localip : NULL,
+                            inet ? remoteip : NULL, NULL, 0, &client->sasl_conn);
+   if (status != SASL_OK)
+      return status;
+   return sasl_setprop(client->sasl_conn, SASL_SEC_PROPS, mysasl_secprops(SASL_SEC_NOANONYMOUS));
+}
 #endif
 
 
@@ -1273,18 +1301,6 @@ ArgusCheckClientStatus (struct ArgusOutputStruct *output, int s)
    struct sockaddr from;
    int len = sizeof (from), bytes;
    int fd;
-
-#ifdef ARGUS_SASL
-#define SASL_SEC_MASK   0x0fff
-   struct sockaddr_storage localaddr, remoteaddr;
-   int retn, argus_have_addr = 0;
-   char localhostname[1024];
-   sasl_conn_t *conn = NULL;
-
-   socklen_t salen;
-   sasl_security_properties_t *secprops = NULL;
-   char localip[60], remoteip[60];
-#endif
 
    if ((fd = accept (s, (struct sockaddr *)&from, (socklen_t *)&len)) > 0) {
       int flags = fcntl (fd, F_GETFL, 0L);
@@ -1323,89 +1339,22 @@ ArgusCheckClientStatus (struct ArgusOutputStruct *output, int s)
                   ArgusLog (LOG_ERR, "ArgusCheckClientStatus: ArgusGenerateInitialMar error %s", strerror(errno));
 
 #ifdef ARGUS_SASL
-               if (ArgusMaxSsf == 0)
-                  goto no_auth;
-#ifdef ARGUSDEBUG
-               ArgusDebug (2, "ArgusCheckClientStatus: SASL enabled\n");
-#endif
-               {
-                  char hbuf[NI_MAXHOST];
-                  int niflags;
-                  salen = sizeof(remoteaddr);
-
-                  bzero(hbuf, sizeof(hbuf));
-
-                  if (getpeername(fd, (struct sockaddr *)&remoteaddr, &salen) == 0 && (remoteaddr.ss_family == AF_INET || remoteaddr.ss_family == AF_INET6)) {
-                      if (getnameinfo((struct sockaddr *)&remoteaddr, salen, hbuf, sizeof(hbuf), NULL, 0, NI_NAMEREQD) == 0) {
-                          strncpy(clienthost, hbuf, sizeof(hbuf));
-                      } else {
-                          clienthost[0] = '\0';
-                      }
-                      niflags = NI_NUMERICHOST;
-#ifdef NI_WITHSCOPEID
-                      if (((struct sockaddr *)&remoteaddr)->sa_family == AF_INET6)
-                          niflags |= NI_WITHSCOPEID;
-#endif
-                      if (getnameinfo((struct sockaddr *)&remoteaddr, salen, hbuf, sizeof(hbuf), NULL, 0, niflags) != 0)
-                          strncpy(hbuf, "unknown", sizeof(hbuf));
-
-                      snprintf(&clienthost[strlen(clienthost)], sizeof(clienthost) - strlen(clienthost), "[%s]", hbuf);
-
-                      salen = sizeof(localaddr);
-                      if (getsockname(fd, (struct sockaddr *)&localaddr, &salen) == 0) {
-                          if ((iptostring((struct sockaddr *)&remoteaddr, salen, remoteip, sizeof(remoteip)) == 0) &&
-                              (iptostring((struct sockaddr *)&localaddr, salen, localip, sizeof(localip)) == 0)) {
-                             argus_have_addr = 1;
-                          }
-                      }
+               if (ArgusMaxSsf > 0) {
+                  if (ArgusInitClientSasl(client) != SASL_OK) {
+                     ArgusDeleteSocket(output, client);
+                     ArgusFree(client);
+                     ArgusLog(LOG_WARNING, "Could not initialize SASL for output client");
+                     return;
                   }
+                  output->ArgusInitMar->argus_mar.status |= htonl(ARGUS_SASL_AUTHENTICATE);
                }
-
-               gethostname(localhostname, 1024);
-               if (!strchr (localhostname, '.')) {
-                  char domainname[256];
-                  strlcat (localhostname, ".", sizeof(localhostname));
-                  if (getdomainname (domainname, 256)) {
-                     snprintf (&localhostname[strlen(localhostname)], 1024 - strlen(localhostname), "%s", domainname);
-                  }
-               }
-
-               if ((retn = sasl_server_new("argus", NULL, NULL, localip, remoteip, NULL, 0,
-                               &client->sasl_conn)) != SASL_OK)
-                  ArgusLog (LOG_ERR, "ArgusCheckClientStatus: sasl_server_new failed %d", retn);
-
-               conn = client->sasl_conn;
-
-              /* set required security properties here */
-
-               if (extprops_ssf)
-                  sasl_setprop(conn, SASL_SSF_EXTERNAL, &extprops_ssf);
-
-               secprops = mysasl_secprops(0);
-               sasl_setprop(conn, SASL_SEC_PROPS, secprops);
-
-
-              /* set ip addresses */
-               if (argus_have_addr) {
-                  sasl_setprop(conn, SASL_IPREMOTEPORT, remoteip);
-                  if (client->saslprops.ipremoteport != NULL)
-                     free(client->saslprops.ipremoteport);
-                  client->saslprops.ipremoteport = strdup(remoteip);
-
-                  sasl_setprop(conn, SASL_IPLOCALPORT, localip);
-                  if (client->saslprops.iplocalport != NULL)
-                     free(client->saslprops.iplocalport);
-                  client->saslprops.iplocalport = strdup(localip);
-               }
-
-               output->ArgusInitMar->argus_mar.status |= htonl(ARGUS_SASL_AUTHENTICATE);
-no_auth:
 #endif
                len = ntohs(output->ArgusInitMar->hdr.len) * 4;
 
                if ((bytes = write (client->fd, (char *) output->ArgusInitMar, len)) != len) {
-                  close (client->fd);
-                  ArgusLog (LOG_ALERT, "ArgusInitOutput: write(): %s", strerror(errno));
+                  ArgusDeleteSocket(output, client);
+                  ArgusFree(client);
+                  return;
                } else {
 #ifdef ARGUSDEBUG
                   ArgusDebug (2, "ArgusCheckClientStatus: wrote %d bytes to client\n", bytes);
@@ -1414,23 +1363,17 @@ no_auth:
 
 #ifdef ARGUS_SASL
                if (ArgusMaxSsf > 0) {
-                  int flags = fcntl (fd, F_GETFL, 0);
-
-                  fcntl (fd, F_SETFL, flags & ~O_NONBLOCK);
-                  if (ArgusAuthenticateClient (client)) {
+                  if (fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0 ||
+                      ArgusAuthenticateClient(client) != SASL_OK ||
+                      fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
                      ArgusDeleteSocket(output, client);
-                     ArgusLog (LOG_ALERT, "ArgusCheckClientStatus: ArgusAuthenticateClient failed\n");
-                  } else {
-                     ArgusAddToQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK);
-                     fcntl (fd, F_SETFL, flags);
+                     ArgusFree(client);
+                     ArgusLog(LOG_WARNING, "Output client SASL authentication failed");
+                     return;
                   }
-
-               } else {
-                  ArgusAddToQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK);
                }
-#else
-               ArgusAddToQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK);
 #endif
+               ArgusAddToQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK);
             } else {
                char buf[256];
                struct ArgusRecord *argus = (struct ArgusRecord *) &buf;
@@ -1490,47 +1433,43 @@ ArgusCheckClientMessage (struct ArgusOutputStruct *output, struct ArgusClientDat
    int retn = 0, cnt = 0, found = 0;
    char *buf = NULL, *ptr = NULL;
    int i,  fd = client->fd;
-   unsigned int value = 0;
     
 #ifdef ARGUS_SASL
    const char *outputbuf = NULL;
    unsigned int outputlen = 0;
 #endif /* ARGUS_SASL */
 
-   if ((buf = ArgusCalloc (1, MAXSTRLEN)) != NULL) {
+   if ((buf = ArgusCalloc (1, MAXSTRLEN + 1)) != NULL) {
       ptr = buf;
-      value = MAXSTRLEN;
-
-      if ((cnt = recv (fd, buf, value, 0)) > 0) {
+      if ((cnt = recv(fd, buf, MAXSTRLEN, 0)) > 0) {
+         buf[cnt] = '\0';
 #ifdef ARGUSDEBUG
          ArgusDebug (3, "ArgusCheckClientMessage (0x%x, %d) recv() returned %d bytes\n", client, fd, cnt);
 #endif
 
 #ifdef ARGUS_SASL
          if ((client->sasl_conn)) {
-            const int *ssfp;
-            int result;
+            const sasl_ssf_t *ssfp;
 
-            if ((result = sasl_getprop(client->sasl_conn, SASL_SSF, (const void **) &ssfp)) != SASL_OK)
-               ArgusLog (LOG_ERR, "sasl_getprop: error %s\n", sasl_errdetail(client->sasl_conn));
-
-            if (ssfp && (*ssfp > 0)) {
+            if (sasl_getprop(client->sasl_conn, SASL_SSF, (const void **) &ssfp) != SASL_OK || !ssfp) {
+               retn = -1;
+            } else if (*ssfp > 0) {
                if (sasl_decode (client->sasl_conn, buf, cnt, &outputbuf, &outputlen) != SASL_OK) {
-                  ArgusLog (LOG_WARNING, "ArgusCheckClientMessage(0x%x, %d) sasl_decode (0x%x, 0x%x, %d, 0x%x, %d) failed",
-                             client, fd, client->sasl_conn, buf, cnt, &outputbuf, outputlen);
+                  ArgusLog(LOG_WARNING, "Could not decode output client SASL command");
                   retn = -1;
 
                } else {
 #ifdef ARGUSDEBUG
                   ArgusDebug (3, "ArgusCheckClientMessage (0x%x, %d) sasl_decode() returned %d bytes\n", client, fd, outputlen);
 #endif
+                  cnt = 0;
                   if (outputlen > 0) {
-                     if (outputlen < MAXSTRLEN) {
+                     if (outputlen <= MAXSTRLEN) {
                         memcpy (buf, outputbuf, outputlen);
-                        memset (&buf[outputlen], 0, MAXSTRLEN - outputlen);
+                        buf[outputlen] = '\0';
                         cnt = outputlen;
                      } else {
-                        ArgusLog (LOG_ERR, "ArgusCheckClientMessage(0x%x, %d) sasl_decode returned %d bytes\n", client, fd, outputlen);
+                        ArgusLog (LOG_WARNING, "Oversized SASL output client command");
                         retn = -1;
                      }
                   }
@@ -1539,10 +1478,10 @@ ArgusCheckClientMessage (struct ArgusOutputStruct *output, struct ArgusClientDat
          }
 #endif /* ARGUS_SASL */
 
-         if (retn == 0) {
+         if (retn == 0 && cnt > 0) {
             int isprintable = 1;
             for (i = 0; i < cnt; i++) {
-               int c = ptr[i];
+               int c = (unsigned char)ptr[i];
                if (isprint(c) == 0) {
                   isprintable = 0;
                   break;

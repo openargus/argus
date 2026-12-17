@@ -49,6 +49,7 @@
 #define _GNU_SOURCE
 
 #include <stdlib.h>
+#include <limits.h>
 #include <unistd.h>
 #include <syslog.h>
 #include <stdarg.h>
@@ -1405,8 +1406,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            *qptr++ = '\0';
                      }
 
-                     while (optarg[strlen(optarg) - 1] == '\n')
-                        optarg[strlen(optarg) - 1] = '\0';
+                     optarg[strcspn(optarg, "\r\n")] = '\0';
 
                      switch (i) {
                         case ARGUS_MONITOR_ID: 
@@ -1738,26 +1738,22 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
 
                         case ARGUS_MIN_SSF:
-                           if (*optarg != '\0') {
-#ifdef ARGUS_SASL
-                              ArgusMinSsf = atoi(optarg);
-#ifdef ARGUSDEBUG
-                           ArgusDebug (1, "ArgusParseResourceFile: ArgusMinSsf \"%d\" \n", ArgusMinSsf);
-#endif 
-#endif 
-                           }
+                        case ARGUS_MAX_SSF: {
+                           char *end;
+                           errno = 0;
+                           long ssf = strtol(optarg, &end, 10);
+                           if (end == optarg || errno == ERANGE || ssf < 0 || ssf > INT_MAX)
+                              ArgusLog(LOG_ERR, "%s:%d: invalid SASL security strength", file, linenum);
+                           while (isspace((unsigned char)*end))
+                              end++;
+                           if (*end)
+                              ArgusLog(LOG_ERR, "%s:%d: invalid SASL security strength", file, linenum);
+                           if (i == ARGUS_MIN_SSF)
+                              ArgusMinSsf = ssf;
+                           else
+                              ArgusMaxSsf = ssf;
                            break;
-
-                        case ARGUS_MAX_SSF:
-                           if (*optarg != '\0') {
-#ifdef ARGUS_SASL
-                              ArgusMaxSsf = atoi(optarg);
-#ifdef ARGUSDEBUG
-                              ArgusDebug (1, "ArgusParseResourceFile: ArgusMaxSsf \"%d\" \n", ArgusMaxSsf);
-#endif 
-#endif 
-                           }
-                           break;
+                        }
 
                         case ARGUS_SELF_SYNCHRONIZE:
                            if (!(strncasecmp(optarg, "yes", 3))) {

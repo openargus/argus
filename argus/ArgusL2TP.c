@@ -40,49 +40,42 @@ unsigned short ArgusParseL2TP (struct ArgusModelerStruct *, void *);
 unsigned short
 ArgusParseL2TP (struct ArgusModelerStruct *model, void *vptr)
 {
-   unsigned short retn = 0;
-   u_int16_t *ptr = vptr;
-   int len = 0;
-   struct l2tphdr *l2tp = (struct l2tphdr *) vptr;
-   struct l2tphdr l2tpbuf, *ltptr = &l2tpbuf;
+   unsigned char *ptr = vptr;
+   int prefix = ptr - model->ArgusThisUpHdr;
+   int captured = ArgusAvailableBytes(model, model->ArgusThisUpHdr) - prefix;
+   int wire = model->ArgusThisLength - prefix;
+   int header = 6; /* flags/version, tunnel ID, session ID */
+   unsigned int flags;
 
-   if (STRUCTCAPTURED(model, *l2tp)) {
-      ltptr->opts = EXTRACT_16BITS(ptr); ptr++; len += 2;
-
-      if (((ltptr->opts & L2TP_VERSION_MASK) == L2TP_VERSION_L2F) ||
-          ((ltptr->opts & L2TP_VERSION_MASK) != L2TP_VERSION_L2TP))
-         return (retn);
-
-      if (ltptr->opts & L2TP_FLAG_LENGTH) {
-         ltptr->len  = EXTRACT_16BITS(ptr); ptr++; len += 2;
-      }
-
-      ltptr->tunid   = EXTRACT_16BITS(ptr); ptr++; len += 2;
-      ltptr->sessid  = EXTRACT_16BITS(ptr); ptr++; len += 2;
-      
-      if (ltptr->opts & L2TP_FLAG_SEQUENCE) {
-         ltptr->ns   = EXTRACT_16BITS(ptr); ptr++; len += 2;
-         ltptr->nr   = EXTRACT_16BITS(ptr); ptr++; len += 2;
-      }
-      if (ltptr->opts & L2TP_FLAG_OFFSET) {
-         ltptr->offP = EXTRACT_16BITS(ptr); ptr++; len += 2;
-         ptr += ltptr->offP / sizeof(*ptr);
-         len += ltptr->offP;
-      }
-
-      if (!(ltptr->opts & L2TP_FLAG_TYPE)) {
-         retn = ETHERTYPE_PPP;
-
-         model->ArgusThisEncaps |= ARGUS_ENCAPS_L2TP;
-         model->ArgusThisUpHdr  = (unsigned char *)ptr;
-         model->ArgusThisLength -= len;
-         model->ArgusSnapLength -= len;
-      }
+   if (prefix < 0 || captured < header)
+      return 0;
+   flags = EXTRACT_16BITS(ptr);
+   if ((flags & L2TP_VERSION_MASK) != L2TP_VERSION_L2TP || (flags & L2TP_FLAG_TYPE))
+      return 0;
+   if (flags & L2TP_FLAG_LENGTH) {
+      int declared = EXTRACT_16BITS(ptr + 2);
+      if (declared > wire)
+         return 0;
+      wire = declared;
+      if (captured > wire)
+         captured = wire;
+      header += 2;
    }
-#ifdef ARGUSDEBUG
-   ArgusDebug (1, "ArgusParseL2TP(%p, %p) returning %d\n", model, ptr, retn);
-#endif
-   return (retn);
+   if (flags & L2TP_FLAG_SEQUENCE)
+      header += 4;
+   if (flags & L2TP_FLAG_OFFSET) {
+      if (captured < header + 2)
+         return 0;
+      header += 2 + EXTRACT_16BITS(ptr + header);
+   }
+   if (header > captured)
+      return 0;
+   model->ArgusThisEncaps |= ARGUS_ENCAPS_L2TP;
+   model->ArgusThisUpHdr = ptr + header;
+   model->ArgusThisSnapEnd = ptr + captured;
+   model->ArgusThisLength = wire - header;
+   model->ArgusSnapLength = captured - header;
+   return ETHERTYPE_PPP;
 }
 
 
