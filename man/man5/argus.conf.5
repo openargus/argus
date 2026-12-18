@@ -1174,6 +1174,20 @@ Commandline equivalent  -H
 
 \fBARGUS_HASHTABLE_SIZE=\fP4096
 
+.SH ARGUS_FLOW_CACHE_MAX_FLOWS
+
+Maximum number of live flow objects across all sources in the sensor process.
+The default is 1000000. Specify a decimal integer from 1 to 2147483647.
+Objects are allocated on demand, including fragment flows. At capacity Argus
+continues updating existing flows and declines new allocations until normal
+expiry or closure frees a slot. A supplement to each status MAR reports the current count, limit,
+and cumulative number of admissions refused at the limit. Hash bucket count and the pool
+of records waiting for output are independent of this limit.
+
+.nf
+\fBARGUS_FLOW_CACHE_MAX_FLOWS=\fP1000000
+.fi
+
 .SH ARGUS_SFLOW_MAX_EXPORTERS
 
 Limits the logical exporter sources created for each \fBsflow:<pcap>\fP or

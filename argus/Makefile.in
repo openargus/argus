@@ -56,7 +56,7 @@ SASLLIBS = @LIB_SASL@
 
 CC = @CC@
 CCOPT = @V_CCOPT@
-INCLS = -I$(srcdir) @V_INCLS@ @XDR_INCLS@ -I$(srcdir)/../include 
+INCLS = -I$(srcdir) @WRAPINCLS@ @CPPFLAGS@ @V_INCLS@ @XDR_INCLS@ -I$(srcdir)/../include
 DEFS = @DEFS@
 #DEFS = -DARGUSPERFMETRICS=1 @DEFS@
 
@@ -95,7 +95,7 @@ PROG =	@INSTALL_BIN@/argus
 
 OBJ =	$(SRC:.c=.o)
 
-LIB = ../lib/argus_common.a @LIBS@ @V_THREADS@ $(WRAPLIBS) $(SASLLIBS) $(COMPATLIB)
+LIB = ../lib/argus_common.a $(WRAPLIBS) @LIBS@ @V_THREADS@ $(SASLLIBS) $(COMPATLIB)
 
 HDR =	pcap.h pcap-int.h pcap-namedb.h pcap-nit.h pcap-pf.h \
 	ethertype.h gencode.h gnuc.h
@@ -109,6 +109,8 @@ TAGFILES = \
 CLEANFILES = $(OBJ) $(PROG)
 
 all: $(PROG)
+
+ArgusOutput.o: Makefile ../include/argus_config.h
 
 @INSTALL_BIN@/argus: $(OBJ) ../lib/argus_common.a
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS) $(LIB)

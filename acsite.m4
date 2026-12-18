@@ -917,86 +917,90 @@ AC_DEFUN([AC_QOSIENT_LIBPCAP], [
 ])
 
 dnl
-dnl Find libwrappers
-dnl Look for libwrappers in ..
-dnl Use the installed libwrappers if there is no local version
-dnl
-dnl usage:
-dnl
-dnl   AC_QOSIENT_TCPWRAP(wrapdep, incls)
-dnl
-dnl results:
-dnl
-dnl   $1 (wrapdep set)
-dnl   $2 (incls appended)
-dnl   LIBS
-dnl   LBL_LIBS
-dnl
+dnl Detect the libwrap API used by the TCP output listener. Link only; this
+dnl check also works when cross-compiling. An explicit request must succeed.
 AC_DEFUN([AC_QOSIENT_TCPWRAP], [
-   AC_ARG_WITH(tcpwrappers,
-            [AS_HELP_STRING([--with-wrappers=DIR],[Compile with tcpwrappers in <DIR>])],
-            with_wrappers="$withval",
-            with_wrappers="yes")
-
-   if test ${with_wrappers} != "no"; then
-      saved_CPPFLAGS=$CPPFLAGS
-      saved_LDFLAGS=$LDFLAGS
-      saved_LIBS=$LIBS
-
-      if test ${with_wrappers} != "yes"; then
-         CPPFLAGS="${saved_CPPFLAGS} -I${with_wrappers}/include"
-         LDFLAGS="${save_LDFLAGS} -L${with_wrappers}/lib"
-      else
-         AC_MSG_CHECKING(for local tcp_wrappers library)
-         libwrap=FAIL
-         lastdir=FAIL
-         pwdir=`pwd`
-         places=`ls .. | sed -e 's,/$,,' -e 's,^,../,' | grep -E 'tcp_wrappers'`
-         for dir in $places; do
-            if test $lastdir = $dir ; then
-               dnl skip alphas when an actual release is present
-               continue;
-            fi
-            lastdir=$dir
-            if test -r $dir/libwrap.a ; then
-               libwrap=$dir/libwrap.a
-               d=$dir
-               dnl continue and select the last one that exists
+   AC_ARG_WITH([wrappers], [AS_HELP_STRING([--with-wrappers@<:@=DIR@:>@],
+      [require TCP-wrapper access control (default: auto; --without-wrappers disables)])])
+   AC_ARG_WITH([tcpwrappers], [AS_HELP_STRING([--with-tcpwrappers@<:@=DIR@:>@],
+      [alias for --with-wrappers])], [
+      AS_IF([test "${with_wrappers+set}" = set && test "x$with_wrappers" != "x$withval"],
+            [AC_MSG_ERROR([conflicting --with-wrappers and --with-tcpwrappers options])])
+      with_wrappers=$withval
+   ])
+   : ${with_wrappers=auto}
+   WRAPLIBS=
+   WRAPINCLS=
+   AC_SUBST([WRAPLIBS])
+   AC_SUBST([WRAPINCLS])
+   AC_MSG_CHECKING([for TCP-wrapper access control])
+   AS_IF([test "x$with_wrappers" = xno], [AC_MSG_RESULT([disabled])], [
+      wrap_save_CPPFLAGS=$CPPFLAGS
+      wrap_save_LIBS=$LIBS
+      argus_try_libwrap () {
+         CPPFLAGS="[$]1 $wrap_save_CPPFLAGS"
+         for wrap_libs in "[$]2" "[$]2 -lnsl"; do
+            LIBS="$wrap_libs $wrap_save_LIBS"
+            AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <syslog.h>
+#include <strings.h>
+#include <tcpd.h>
+int allow_severity = LOG_INFO, deny_severity = LOG_WARNING;
+]], [[struct request_info request;
+      resident = 1;
+      request_init(&request, RQ_DAEMON, "argus", RQ_FILE, 0, 0);
+      fromhost(&request);
+      return !STR_EQ(eval_hostname(request.client), paranoid) &&
+             hosts_access(&request) && eval_client(&request) != 0;]])],
+               [WRAPLIBS=$wrap_libs])
+            if test -n "$WRAPLIBS"; then
+               WRAPINCLS=[$]1
+               return 0
             fi
          done
-
-         if test $libwrap = FAIL ; then
-            AC_MSG_RESULT(not found)
-            AC_MSG_CHECKING(for system tcp_wrappers library)
-
-            case "$target_os" in
-            solaris*)
-                dnl Workaround to look for wrappers on mac os x and solaris in /opt/local
-                CPPFLAGS="${saved_CPPFLAGS} -I/opt/local/include"
-                LDFLAGS="${save_LDFLAGS} -L/opt/local/lib"
-                ;;
-            darwin*)
-                dnl Workaround to look for wrappers on mac os x and solaris in /opt/local
-                CPPFLAGS="${saved_CPPFLAGS} -I/opt/local/include"
-                LDFLAGS="${save_LDFLAGS} -L/opt/local/lib"
-                ;;
-            esac
-
-            AC_CHECK_HEADERS(tcpd.h, 
-               AC_CHECK_DECLS([fromhost ], [] , [] , [ #include <tcpd.h> ]), ac_cv_found_wrappers=no)
-
-            if test "$ac_cv_found_wrappers" != no; then
-              $1="-lwrap"
-              $2=$CPPFLAGS
-              AC_DEFINE([ARGUS_WRAPPERS], [], [Using System TcpWrappers Library])
-            else
-              LIBS=$saved_LIBS
-              LDFLAGS=$saved_LDFLAGS
-              CPPFLAGS=$saved_CPPFLAGS
-            fi
+         return 1
+      }
+      argus_try_wrap_dir () {
+         test -d "[$]1" || return 1
+         wrap_dir=`cd "[$]1" && pwd` || return 1
+         if test -r "$wrap_dir/tcpd.h" && test -r "$wrap_dir/libwrap.a"; then
+            argus_try_libwrap "-I$wrap_dir" "$wrap_dir/libwrap.a" && return 0
          fi
-      fi
-   fi
+         test -r "$wrap_dir/include/tcpd.h" || return 1
+         for wrap_libdir in "$wrap_dir/lib" "$wrap_dir/lib64" "$wrap_dir/lib/$wrap_multiarch"; do
+            for ext in so dylib a tbd; do
+               wrap_file="$wrap_libdir/libwrap.$ext"
+               test -r "$wrap_file" || continue
+               argus_try_libwrap "-I$wrap_dir/include" "$wrap_file" && return 0
+            done
+         done
+         return 1
+      }
+      wrap_multiarch=`$CC -print-multiarch 2>/dev/null`
+      AS_CASE([$with_wrappers], [auto|yes], [
+         for wrap_candidate in "$srcdir"/wrapper "$srcdir"/../tcp_wrappers*; do
+            argus_try_wrap_dir "$wrap_candidate" && break
+         done
+         if test -z "$WRAPLIBS" && ! argus_try_libwrap '' '-lwrap' && test "$cross_compiling" = no; then
+            for wrap_candidate in /usr/local /opt/local /opt/homebrew; do
+               argus_try_wrap_dir "$wrap_candidate" && break
+            done
+         fi
+      ], [argus_try_wrap_dir "$with_wrappers"])
+      CPPFLAGS=$wrap_save_CPPFLAGS
+      LIBS=$wrap_save_LIBS
+      AS_IF([test -n "$WRAPLIBS"], [
+         AC_DEFINE([HAVE_TCP_WRAPPER], [1], [Use libwrap for TCP listener access control])
+         AC_MSG_RESULT([yes ($WRAPLIBS)])
+      ], [
+         AC_MSG_RESULT([no])
+         AS_IF([test "x$with_wrappers" != xauto],
+               [AC_MSG_ERROR([TCP wrappers requested but tcpd.h and a linkable libwrap were not found; see config.log])])
+      ])
+   ])
 ])
 
 

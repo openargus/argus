@@ -1025,6 +1025,19 @@ struct ArgusRecordHeader {
    u_int16_t len;
 };
 
+/* Process-wide counts, carried separately because v5 readers require an
+ * exact-length MAR to decode the legacy management fields. */
+struct ArgusFlowCacheStats {
+   uint32_t active, limit;
+   uint64_t refused;
+};
+
+struct ArgusFlowCacheRecord {
+   struct ArgusRecordHeader hdr;
+   struct ArgusTime now;
+   struct ArgusFlowCacheStats flowCache;
+};
+
 struct ArgusRecord {
    struct ArgusRecordHeader hdr;
    union {

@@ -53,6 +53,7 @@
 #define ARGUS_MINSNAPLEN	96
 #define ARGUS_MINIPHDRLEN	20
 #define ARGUS_HASHTABLESIZE	0x1000000
+#define ARGUS_DEFAULT_FLOW_LIMIT 1000000U
 
 #define ARGUS_REQUEST		0x01
 #define ARGUS_REPLY		0x02
@@ -483,6 +484,10 @@ struct ArgusFlowStruct {
    struct ArgusKeyStrokeState skey;
    struct ArgusCanonRecord canon;
 };
+
+void setArgusFlowLimit(unsigned int);
+struct ArgusFlowCacheStats ArgusGetFlowCacheStats(void);
+struct ArgusFlowStruct *ArgusAllocFlow(void);
 
 #define MAX_PORT_ALG_TYPES	4
 struct ArgusTransportRoutines {

@@ -410,6 +410,18 @@ ArgusHtoN (struct ArgusRecord *argus)
          break;
       }
 
+      case ARGUS_DATASUP: {
+         if (hdr->cause == ARGUS_MAR_FLOW_CACHE && hdr->len == sizeof(struct ArgusFlowCacheRecord) / 4) {
+            struct ArgusFlowCacheRecord *cache = (struct ArgusFlowCacheRecord *)argus;
+            cache->now.tv_sec = htonl(cache->now.tv_sec);
+            cache->now.tv_usec = htonl(cache->now.tv_usec);
+            cache->flowCache.active = htonl(cache->flowCache.active);
+            cache->flowCache.limit = htonl(cache->flowCache.limit);
+            cache->flowCache.refused = htonll(cache->flowCache.refused);
+         }
+         break;
+      }
+
       case ARGUS_EVENT:
       case ARGUS_NETFLOW:
       case ARGUS_FAR: {
@@ -1384,7 +1396,7 @@ ArgusFree (void *buf)
    these are blocks that are used to convey flow data from the modeler
    to the output processor.  They are fixed length blocks, and so no need
    to malloc and free, so just keep them in a list when they aren't being
-   used.  we keep 2000 in the list when demand goes below this, and we
+   used.  we keep up to 20000 in the list when demand goes below this, and we
    start with 20, when we initialize the modeler.  no more than 1M records.
 
    so, when something asks for one, we take it off the list if there is
@@ -1397,7 +1409,7 @@ ArgusFree (void *buf)
 
 
 #define ARGUS_MEMORY_MAX	1000000
-#define ARGUS_MEMORY_HI_THRESH	2000
+#define ARGUS_MEMORY_HI_THRESH	20000
 #define ARGUS_MEMORY_LOW_THRESH	20
 
 struct ArgusMemoryList *ArgusMallocList = NULL;
@@ -1435,6 +1447,7 @@ ArgusInitMallocList (int length)
    while (ArgusMallocList->count < ARGUS_MEMORY_LOW_THRESH) {
       struct ArgusMemoryHeader *mem;
       if ((mem = (struct ArgusMemoryHeader *) ArgusCalloc (1, memlen)) != NULL) {
+         mem->len = length;
          if (ArgusMallocList->end) {
             ArgusMallocList->end->nxt = mem;
          } else {

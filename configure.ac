@@ -311,29 +311,7 @@ AC_QOSIENT_MEMORY
 AC_QOSIENT_HASHDEBUG()
 AC_QOSIENT_NANOSECONDS()
 AC_QOSIENT_THREADS(V_THREADS)
-AC_QOSIENT_TCPWRAP(V_WRAPDEP, V_INCLS)
-if test ! -z "$V_WRAPDEP"; then
-   if test -f "$V_WRAPDEP"; then
-      if test -f lib/libwrap.a; then
-         rm -rf lib/libwrap.a
-      fi
-      wrapdir=`echo $V_WRAPDEP | sed -e 's/^\.\./..\/../'`
-      ln -s $wrapdir lib/libwrap.a
-      V_WRAPDEP="../lib/libwrap.a"
-   else
-      if test "$V_WRAPDEP" = "-lwrap" ; then
-         if test -f lib/libwrap.a; then
-            rm -rf lib/libwrap.a
-         fi
-         case "$target_os" in
-         linux*)
-            V_WRAPDEP="$V_WRAPDEP -lnsl";;
-         esac
-      fi
-   fi
-   AC_DEFINE([HAVE_TCP_WRAPPER], [], [Using Tcp wrappers])
-   WRAPLIBS="$V_WRAPDEP"
-fi
+AC_QOSIENT_TCPWRAP
 
 case "$target_cpu" in
 *86)
@@ -459,7 +437,6 @@ AC_SUBST(V_YACC)
 AC_SUBST(V_LEX)
 AC_SUBST(V_PERL)
 AC_SUBST(V_THREADS)
-AC_SUBST(WRAPLIBS)
 AC_SUBST(COMPATLIB)
 AC_SUBST(LIB_SASL)
 AC_SUBST(LIB_XDR)

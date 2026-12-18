@@ -1111,7 +1111,7 @@ getArguspidflag ()
    return (pidflag);
 }
 
-#define ARGUS_RCITEMS				71
+#define ARGUS_RCITEMS				72
 
 #define ARGUS_MONITOR_ID			0
 #define ARGUS_MONITOR_ID_INCLUDE_INF		1
@@ -1184,6 +1184,7 @@ getArguspidflag ()
 #define ARGUS_SFLOW_MAX_EXPORTERS		68
 #define ARGUS_GENERATE_CREATION_TIME		69
 #define ARGUS_PRP0_HEURISTIC                    70
+#define ARGUS_FLOW_CACHE_MAX_FLOWS              71
 
 char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_MONITOR_ID=",
@@ -1256,7 +1257,8 @@ char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_TCP_FALLOW_TIMEOUT=",
    "ARGUS_SFLOW_MAX_EXPORTERS=",
    "ARGUS_GENERATE_CREATION_TIME=",
-   "ARGUS_PRP0_HEURISTIC="
+   "ARGUS_PRP0_HEURISTIC=",
+   "ARGUS_FLOW_CACHE_MAX_FLOWS="
 };
 
 
@@ -2012,6 +2014,19 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            setArgusHashTableSize (model, atoi(optarg));
                            break;
                         }
+                        case ARGUS_FLOW_CACHE_MAX_FLOWS: {
+                           char *end;
+                           long count;
+                           errno = 0;
+                           count = strtol(optarg, &end, 10);
+                           while (isspace((unsigned char)*end))
+                              end++;
+                           if (errno == ERANGE || count < 1 || count > INT_MAX || *end != '\0')
+                              ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_CACHE_MAX_FLOWS must be an integer from 1 to %d",
+                                       file, linenum, INT_MAX);
+                           setArgusFlowLimit((unsigned int)count);
+                           break;
+                        }
                         case ARGUS_SFLOW_MAX_EXPORTERS: {
                            setArgusSflowExporterLimit(ArgusSourceTask, atoi(optarg));
                            break;
@@ -2096,6 +2111,7 @@ void
 clearArgusConfiguration (struct ArgusModelerStruct *model)
 {
    daemonflag = 0;
+   setArgusFlowLimit(ARGUS_DEFAULT_FLOW_LIMIT);
    setArgusID (ArgusSourceTask, 0, 0, 0);
    clearArgusWfile ();
    clearArgusDevice (ArgusSourceTask);

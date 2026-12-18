@@ -39,7 +39,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpcap-dev zlib1g-dev bison flex libsasl2-dev libsasl2-modules
+          sudo apt-get install -y libpcap-dev zlib1g-dev bison flex libsasl2-dev libsasl2-modules libwrap0-dev
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
@@ -51,6 +51,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             ./configure --with-sasl
             grep -q '^#define ARGUS_SASL' include/argus_config.h
+            grep -q '^#define HAVE_TCP_WRAPPER' include/argus_config.h
           else
             ./configure
           fi
@@ -60,6 +61,9 @@ jobs:
 
       - name: Check SASL admission and configuration
         run: sh security-review/regression-tests/test_sasl_authentication.sh
+
+      - name: Check TCP-wrapper listener admission
+        run: sh security-review/regression-tests/test_tcp_wrappers.sh
 
   sflow-no-threads-regression:
     name: sFlow registry without threads

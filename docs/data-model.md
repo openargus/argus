@@ -490,6 +490,12 @@ Not every record is a flow. Two other top-level bodies matter for CONOPS/ops-hea
 history on `ARGUS_TCP_FALLOW_TIMEOUT`), `interfaceType`/`interfaceStatus`. **This is the record type an
 operator/CONOPS document should point to for "is my sensor healthy and keeping up" monitoring.**
 
+Each status or stop MAR is preceded on the same output by an `ArgusFlowCacheRecord` supplement
+(`ARGUS_DATASUP`, cause `ARGUS_MAR_FLOW_CACHE`, seven 32-bit words including the header).
+Its body contains the MAR's `now` timestamp (seconds and microseconds), active slots and configured
+limit (two 32-bit counts), and admissions refused at the limit since startup (64-bit count), all in
+network byte order. Older `ra` readers skip the supplement. All MARs retain their original length.
+
 **`ArgusEventStruct`** (`argus_out.h:847`) — carries transport + time + a `ArgusDataStruct` payload for
 out-of-band system events/messages (not traffic flows).
 

@@ -1440,6 +1440,9 @@ ArgusParseCiscoRecord (struct ArgusModelerStruct *model, void *input)
                default:
                   return;
             }
+            /* The fixed-version temporary flow is never put on a timeout queue. */
+            if (flow != NULL)
+               ArgusDeleteObject(flow);
             break;
          }
       }

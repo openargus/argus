@@ -212,6 +212,7 @@ extern "C" {
 #define ARGUS_ERROR				0x80   /* Error - Major Problem */
 
 #define ARGUS_MAR_SUPPLEMENTAL			0x90   /* Argus Supplemental Record */
+#define ARGUS_MAR_FLOW_CACHE                    (ARGUS_MAR_SUPPLEMENTAL | 0x01) /* ARGUS_DATASUP */
 #define ARGUS_MAR_INTERFACE   			0xA0   /* Argus Interface Record */
 
 /*

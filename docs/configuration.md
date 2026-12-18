@@ -109,6 +109,7 @@ that way.
 | `ARGUS_IP_TIMEOUT`, `ARGUS_TCP_TIMEOUT`, `ARGUS_ICMP_TIMEOUT`, `ARGUS_IGMP_TIMEOUT`, `ARGUS_FRAG_TIMEOUT`, `ARGUS_ARP_TIMEOUT`, `ARGUS_OTHER_TIMEOUT` | none | Per-protocol flow-cache idle timeout in seconds. Defaults: IP 30, TCP 60, ICMP 5, IGMP 30, Frag 5, ARP 5, Other 30. Max 65534. |
 | `ARGUS_TCP_FALLOW_TIMEOUT` | none | Moves an idle TCP flow into an extended "fallow" timeout queue (instead of deleting it) when its last observed state was not LISTEN/CLOSED/CLOSING, to retain syn/synack-direction knowledge for long-lived, otherwise-quiet sessions. `0` (default) disables the feature; valid range when enabled is 1–65533 seconds. |
 | `ARGUS_HASHTABLE_SIZE` | `-H <size>` | Flow classification hash table size. Default 4096 (suited to <1M flows/day). For 40–100G sensors, the man page recommends >10M (`0x1000000`). |
+| `ARGUS_FLOW_CACHE_MAX_FLOWS` | none | Maximum live flow objects across all source models (default 1,000,000). Objects are allocated on demand. When full, the sensor declines new flows and continues tracking existing ones until slots are freed. |
 | `ARGUS_TRACK_DUPLICATES` / `ARGUS_DEDUP` | none | Duplicate packet detection/handling. |
 | `ARGUS_GENERATE_HASH_METRICS` | none | Export the flow hash value as a DSR (`ARGUS_FLOW_HASH_DSR` — see `docs/data-model.md`). |
 
@@ -175,11 +176,12 @@ sensor's config system. See `docs/architecture.md` §6 for the output-capability
 |---|---|---|
 | `ARGUS_BIND_IP` | `-B` | (see Interfaces table above) selects listener addresses. It is required with a non-loopback address to intentionally expose `ARGUS_ACCESS_PORT` beyond the local host. |
 
-TCP-wrapper (`hosts.allow`/`hosts.deny`) and SASL authentication are real (see `docs/architecture.md`
-§8), but are **not controlled via `argus.conf` variables** — they're compiled-in behavior
-(`#include <tcpd.h>`, `#ifdef ARGUS_SASL`) configured through the standard system files
-(`/etc/hosts.allow`, `/etc/hosts.deny`) or SASL's own configuration, not through Argus-specific config
-variables.
+When built with libwrap, Argus checks `/etc/hosts.allow` and `/etc/hosts.deny` for each incoming TCP
+connection before sending the initial management record or starting SASL. The daemon name in these
+rules is the executable basename (normally `argus`). Argus also refuses hosts that libwrap identifies
+as `PARANOID` (hostname/address mismatch). Unix-domain sockets are outside this host-based policy.
+`./configure` detects libwrap automatically; use `--with-wrappers` to require it or
+`--without-wrappers` to disable it. SASL authentication is a separate build and configuration option.
 
 ### Debug / logging
 

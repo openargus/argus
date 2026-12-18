@@ -44,6 +44,7 @@
 
 #include <stdlib.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <math.h>
 #include <float.h>
@@ -644,6 +645,47 @@ ArgusProcessQueue(struct ArgusModelerStruct *model, struct ArgusQueueStruct *que
 #endif
 }
 
+/* The limit is configured before capture threads start. Only allocation and
+ * final destruction change the active count; queue moves and hits are free. */
+static unsigned int ArgusFlowLimit = ARGUS_DEFAULT_FLOW_LIMIT;
+static atomic_uint ArgusActiveFlows;
+static atomic_ullong ArgusRefusedFlows;
+
+void
+setArgusFlowLimit(unsigned int limit)
+{
+   ArgusFlowLimit = limit;
+}
+
+struct ArgusFlowCacheStats
+ArgusGetFlowCacheStats(void)
+{
+   struct ArgusFlowCacheStats stats;
+   stats.active = atomic_load_explicit(&ArgusActiveFlows, memory_order_relaxed);
+   stats.limit = ArgusFlowLimit;
+   stats.refused = atomic_load_explicit(&ArgusRefusedFlows, memory_order_relaxed);
+   return stats;
+}
+
+struct ArgusFlowStruct *
+ArgusAllocFlow(void)
+{
+   unsigned int active = atomic_load_explicit(&ArgusActiveFlows, memory_order_relaxed);
+   while (active < ArgusFlowLimit) {
+      if (atomic_compare_exchange_weak_explicit(&ArgusActiveFlows, &active, active + 1,
+                                                memory_order_relaxed, memory_order_relaxed)) {
+         struct ArgusFlowStruct *flow = ArgusMallocAligned(sizeof(*flow), 64);
+         if (flow != NULL)
+            return flow;
+         atomic_fetch_sub_explicit(&ArgusActiveFlows, 1, memory_order_relaxed);
+         ArgusLog(LOG_WARNING, "ArgusAllocFlow: could not allocate a flow object");
+         return NULL;
+      }
+   }
+   atomic_fetch_add_explicit(&ArgusRefusedFlows, 1, memory_order_relaxed);
+   return NULL;
+}
+
 void
 ArgusDeleteObject(struct ArgusFlowStruct *obj)
 {
@@ -709,6 +751,7 @@ ArgusDeleteObject(struct ArgusFlowStruct *obj)
       }
 
       ArgusFree(obj);
+      atomic_fetch_sub_explicit(&ArgusActiveFlows, 1, memory_order_relaxed);
       ArgusModel->ArgusTotalClosedFlows++;
    }
 
@@ -1526,7 +1569,7 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
                            asock->rec = NULL;
                            asock->writen = 0;
                            asock->length = 0;
-                           ArgusFreeListRecord(rec);
+                           /* The caller owns rec; only the queued copies belong to this socket. */
                            while ((rec = (struct ArgusRecordStruct *) ArgusPopFrontList(list, ARGUS_LOCK)) != NULL)
                               ArgusFreeListRecord(rec);
                         }

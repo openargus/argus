@@ -406,7 +406,8 @@ ArgusCloseModeler(struct ArgusModelerStruct *model)
 
 
 
-void ArgusProcessQueueTimeout (struct ArgusModelerStruct *, struct ArgusQueueStruct *);
+static int ArgusProcessQueueTimeout(struct ArgusModelerStruct *, struct ArgusQueueStruct *, int);
+#define ARGUS_QUEUE_BATCH 4096
 int ArgusQMTurns = 0;
 
 void *
@@ -415,6 +416,9 @@ ArgusQueueManager(void *param)
    struct ArgusModelerStruct *model = param;
    struct ArgusQueueStruct *queue = NULL;
    void *retn = NULL;
+   /* Give reporting and expiry separate batches so neither can starve the
+    * other. A full batch schedules a follow-up through ArgusUpdateTime(). */
+   int remaining = ARGUS_QUEUE_BATCH;
 
 /*
  * so there are two things to do.  
@@ -431,19 +435,21 @@ ArgusQueueManager(void *param)
 
    ArgusQMTurns++;
 
-   if (model->ArgusStatusQueue != NULL)
-      ArgusProcessQueueTimeout (model, model->ArgusStatusQueue);
-   else
+   if (model->ArgusStatusQueue == NULL)
       return (retn);
+   if (ArgusProcessQueueTimeout(model, model->ArgusStatusQueue, ARGUS_QUEUE_BATCH) == ARGUS_QUEUE_BATCH)
+      model->ArgusUpdateTimer = model->ArgusGlobalTime;
 
    if ((model->ArgusTimeOutQueues != NULL) && (model->ArgusTimeOutQueues->count > 0)) {
       int i, cnt = model->ArgusTimeOutQueues->count;
 
-      for (i = 0; i < cnt; i++) {
+      for (i = 0; i < cnt && remaining > 0; i++) {
          queue = (struct ArgusQueueStruct *)ArgusPopQueue (model->ArgusTimeOutQueues, ARGUS_LOCK);
-         ArgusProcessQueueTimeout (model, queue);
+         remaining -= ArgusProcessQueueTimeout(model, queue, remaining);
          ArgusAddToQueue (model->ArgusTimeOutQueues, &queue->qhdr, ARGUS_LOCK);
       }
+      if (remaining == 0)
+         model->ArgusUpdateTimer = model->ArgusGlobalTime;
    }
 
 #ifdef ARGUSDEBUG
@@ -496,8 +502,8 @@ ArgusQueueManager(void *param)
 }
 
 
-void
-ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStruct *queue)
+static int
+ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStruct *queue, int budget)
 {
    struct ArgusFlowStruct *last = NULL;
    int done = 0, count = 0;
@@ -506,7 +512,7 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
 #if defined(ARGUS_THREADS)
    pthread_mutex_lock(&queue->lock);
 #endif
-   while ((!done)) {
+   while (!done && count < budget) {
       if (queue->start != NULL) {
          if ((last = (struct ArgusFlowStruct *) queue->start->prv) != NULL) {
             struct timeval *now;
@@ -565,6 +571,7 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
                timeout.tv_sec = queue->timeout;
 
                if (ArgusCheckTimeout(model, &last->qhdr.qtime, now, &timeout)) {
+                  count++;
                   ArgusRemoveFromQueue(queue, &last->qhdr, ARGUS_NOLOCK);
                   if (last->timeout == ARGUS_TCPTIMEOUT) {
                      if (model->ArgusTCPFallowTimeout != 0) {
@@ -607,6 +614,7 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
 #ifdef ARGUSDEBUG
    ArgusDebug (8, "ArgusProcessQueueTimeout(%p, %p) timeout %d, remaining %d records\n", model, queue, count, queue->count);
 #endif 
+   return count;
 }
 
 void ArgusModelerStats(struct ArgusModelerStruct *);
@@ -2389,7 +2397,7 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
                model->ArgusTotalCacheHits++;
                if (queue == model->ArgusStatusQueue) {
                   if (ArgusCheckTimeout(model, &flow->qhdr.qtime, &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
-                     ArgusProcessQueueTimeout (model, model->ArgusStatusQueue);
+                     ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX);
                      ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
                      ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
                      queue->reclaim++;
@@ -2413,11 +2421,8 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
                ArgusUpdateFlow (model, flow, ARGUS_STATUS, 1);
 
             } else {
-               struct ArgusFlowStruct *nflow;
-               ArgusRemoveHashEntry(flow->htblhdr);
-               flow->htblhdr = NULL;
-               if ((nflow = ArgusNewFlow(model, (struct ArgusSystemFlow *)flow->dsrs[ARGUS_FLOW_INDEX], model->hstruct, model->ArgusStatusQueue)) != NULL)
-                  ArgusUpdateFlow (model, nflow, ARGUS_STATUS, 1);
+               ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
+               ArgusUpdateFlow(model, flow, ARGUS_STATUS, 1);
             }
 
          } else {
@@ -2506,7 +2511,7 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
                   if ((queue = flow->qhdr.queue) == model->ArgusStatusQueue) {
                      if (ArgusCheckTimeout(model, &flow->qhdr.qtime, &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
                         if (flow != (struct ArgusFlowStruct *) queue->start->prv)
-                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue);       // if this record is timed out, all entries in status queue need to be timed out
+                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX);
                         if (!(flow->status & ARGUS_RECORD_WRITTEN))
                            ArgusSendFlowRecord (model, flow, flow->status);
                         ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
@@ -2533,11 +2538,8 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
                   ArgusUpdateFlow (model, flow, ARGUS_STATUS, 1);
 
                } else {
-                  struct ArgusFlowStruct *nflow;
-                  ArgusRemoveHashEntry(flow->htblhdr);
-                  flow->htblhdr = NULL;
-                  if ((nflow = ArgusNewFlow(model, (struct ArgusSystemFlow *)flow->dsrs[ARGUS_FLOW_INDEX], model->hstruct, model->ArgusStatusQueue)) != NULL)
-                     ArgusUpdateFlow (model, nflow, ARGUS_STATUS, 1);
+                  ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
+                  ArgusUpdateFlow(model, flow, ARGUS_STATUS, 1);
                }
 
             } else {
@@ -2606,7 +2608,7 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
                   if ((queue = flow->qhdr.queue) == model->ArgusStatusQueue) {
                      if (ArgusCheckTimeout(model, &flow->qhdr.qtime,  &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
                         if (flow != (struct ArgusFlowStruct *) queue->start->prv) 
-                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue);       // if this record is not last, other entries in status queue need to be timed out
+                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX);
                         if (!(flow->status & ARGUS_RECORD_WRITTEN))
                            ArgusSendFlowRecord (model, flow, flow->status);
                         ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
@@ -2632,11 +2634,8 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
                   ArgusUpdateFlow (model, flow, ARGUS_STATUS, 1);
 
                } else {
-                  struct ArgusFlowStruct *nflow;
-                  ArgusRemoveHashEntry(flow->htblhdr);
-                  flow->htblhdr = NULL;
-                  if ((nflow = ArgusNewFlow(model, (struct ArgusSystemFlow *)flow->dsrs[ARGUS_FLOW_INDEX], model->hstruct, model->ArgusStatusQueue)) != NULL)
-                     ArgusUpdateFlow (model, nflow, ARGUS_STATUS, 1);
+                  ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
+                  ArgusUpdateFlow(model, flow, ARGUS_STATUS, 1);
                }
 
             } else {
@@ -2810,13 +2809,12 @@ ArgusNewFlow (struct ArgusModelerStruct *model, struct ArgusSystemFlow *flow, st
    int len = flow->hdr.argus_dsrvl8.len;
 
    if (len > 0) {
-      model->ArgusTotalNewFlows++;
-      userlen = getArgusUserDataLen(model);
-
-      flowstr = (struct ArgusFlowStruct *) ArgusMallocAligned(sizeof(*flowstr), 64);
+      flowstr = ArgusAllocFlow();
       if (flowstr != NULL) {
          int value;
 
+         model->ArgusTotalNewFlows++;
+         userlen = getArgusUserDataLen(model);
          memset(flowstr, 0, sizeof(*flowstr));
          flowstr->status          = ARGUS_START;
          flowstr->state           = model->state & ARGUS_DIRECTION;
@@ -2855,7 +2853,7 @@ ArgusNewFlow (struct ArgusModelerStruct *model, struct ArgusSystemFlow *flow, st
          }
 
       } else
-         ArgusLog (LOG_WARNING, "ArgusNewFlow() ArgusMalloc error %s.\n", strerror(errno));
+         return NULL;
 
       switch (model->ArgusThisNetworkFlowType & 0xFFFF) {
          case ETHERTYPE_IPV6: 
@@ -3469,14 +3467,21 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                struct ArgusFlowStruct *frag = NULL;
                int tstate = model->state;
 
+               if (model->ArgusThisDir)
+                  attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
+               else
+                  attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_DST_FRAGMENTS;
+
                if ((fflow = ArgusCreateFRAGFlow (model, iphdr, ETHERTYPE_IP)) == NULL)
                   ArgusLog (LOG_ERR, "ArgusCreateFRAGFlow() returned NULL.\n");
 
                ArgusCreateFlowKey(model, fflow, model->hstruct);
                   
                if ((frag = ArgusFindFlow (model, model->hstruct)) == NULL) {
-                  if ((frag = ArgusNewFlow (model, fflow, model->hstruct, &flow->frag)) == NULL)
-                     ArgusLog (LOG_ERR, "ArgusNewFlow() returned NULL.\n");
+                  if ((frag = ArgusNewFlow (model, fflow, model->hstruct, &flow->frag)) == NULL) {
+                     model->state = tstate;
+                     break;
+                  }
                 
                   memset (&frag->canon.net, 0, sizeof(struct ArgusFragObject) + 4);
                   frag->canon.net.hdr.type            = ARGUS_NETWORK_DSR;
@@ -3510,11 +3515,6 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                   ArgusDeleteObject (frag);
 
                model->state = tstate;
-
-               if (model->ArgusThisDir) 
-                  attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
-               else
-                  attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_DST_FRAGMENTS;
    
             }
             break;
@@ -3583,6 +3583,10 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                         int tstate = model->state;
 
                         if ((fflow = ArgusCreateFRAGFlow (model, iphdr, ETHERTYPE_IPV6)) != NULL) {
+                           if (model->ArgusThisDir)
+                              attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
+                           else
+                              attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_DST_FRAGMENTS;
                            ArgusCreateFlowKey(model, fflow, model->hstruct);
                               
                            if ((frag = ArgusFindFlow (model, model->hstruct)) == NULL) {
@@ -3592,8 +3596,10 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
    onto the parent flow, and proceed
 */
 
-                              if ((frag = ArgusNewFlow (model, fflow, model->hstruct, &flow->frag)) == NULL)
-                                 ArgusLog (LOG_ERR, "ArgusNewFlow() returned NULL.\n");
+                              if ((frag = ArgusNewFlow (model, fflow, model->hstruct, &flow->frag)) == NULL) {
+                                 model->state = tstate;
+                                 break;
+                              }
                             
                               memset (&frag->canon.net, 0, sizeof(struct ArgusFragObject) + 4);
                               frag->canon.net.hdr.type             = ARGUS_NETWORK_DSR;
@@ -3630,11 +3636,6 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                            if (ArgusUpdateFRAGState (model, frag, state, ETHERTYPE_IPV6))
                               ArgusDeleteObject (frag);
                            model->state = tstate;
-
-                           if (model->ArgusThisDir)
-                              attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
-                           else
-                              attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_DST_FRAGMENTS;
                         }
                      }
                   }
@@ -4912,6 +4913,7 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
             retn->hdr.len = dsrlen;
             break;
          }
+         case ARGUS_DATASUP:
          case ARGUS_MAR: {
             bcopy ((char *)&rec->canon, (char *) retn, rec->hdr.len * 4);
             retn->hdr = rec->hdr;
@@ -4947,6 +4949,16 @@ ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
 
    if (rec) {
       switch (rec->hdr.type & 0xF0) {
+         case ARGUS_DATASUP:
+         case ARGUS_MAR: {
+            size_t bytes = rec->hdr.len * 4U;
+            if (bytes <= sizeof(rec->canon) && (retn = ArgusMallocListRecord(sizeof(*retn))) != NULL) {
+               memset(retn, 0, sizeof(*retn));
+               retn->hdr = rec->hdr;
+               memcpy(&retn->canon, &rec->canon, bytes);
+            }
+            break;
+         }
          case ARGUS_EVENT: {
             if ((retn = (struct ArgusRecordStruct *) ArgusMallocListRecord (ARGUS_MAX_OS_STATUS)) != NULL)
                bcopy ((char *)rec, (char *)retn, ARGUS_MAX_OS_STATUS);
