@@ -1154,7 +1154,8 @@ to fingerprint using pf.os or nmap like algorithms.
 
 .SH ARGUS_GENERATE_HASH_METRICS
 
-This version of Argus supports exporting hash values for each flow.
+Exports the legacy flow hash and index for each flow. Their values are independent
+of the sensor's private hash used for table lookup.
 
 \fBARGUS_GENERATE_HASH_METRICS=\fP"yes"
 

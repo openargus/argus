@@ -289,7 +289,7 @@ document for why the split exists.
 | 18 *(shares slot)* | `ARGUS_COCODE_DSR` | `0x64` | `ArgusCountryCodeStruct` | **Client** (`ralabel` / `argus_label_geoip.c`) | Geo-IP country code lookup — external database, not derivable from packet content |
 | 19 | `ARGUS_LABEL_DSR` | `0x66` | `ArgusLabelStruct` | **Client** (`common/argus_label.c`) | Free-form service/classification label attached during client-side labeling/enrichment |
 | 20 | `ARGUS_ASN_DSR` | `0x32` | `ArgusAsnStruct` | **Client** (`argus_label.c`, `argus_label_geoip.c`) — **with one sensor exception**, see note below | Source/dest/intermediate Autonomous System numbers |
-| 21 | `ARGUS_FLOW_HASH_DSR` | `0x07` | `ArgusFlowHashStruct` | **Sensor** | Precomputed flow hash + index, used for hash-table lookup during flow aggregation |
+| 21 | `ARGUS_FLOW_HASH_DSR` | `0x07` | `ArgusFlowHashStruct` | **Sensor** | Legacy flow hash and index; stable for the same key and configured table size. The sensor uses a separate keyed hash for lookups. |
 | 22 | `ARGUS_VXLAN_DSR` | `0x43` | `ArgusVxLanStruct` | **Sensor** | VXLAN VNI + inner flow, read directly from the VXLAN header |
 | 23 | `ARGUS_GRE_DSR` | `0x41` | `ArgusGreStruct` | **Sensor** | GRE flags/proto + inner flow |
 | 24 | `ARGUS_GENEVE_DSR` | `0x45` | `ArgusGeneveStruct` | **Sensor** | Geneve VNI/options + inner flow |

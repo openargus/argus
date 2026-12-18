@@ -43,6 +43,7 @@
 #include "ArgusTimeDiff.h"
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <ctype.h>
@@ -165,6 +166,34 @@ ArgusCloneModeler(struct ArgusModelerStruct *src)
 }
 
 
+/* Seed the root model before chroot, privilege changes and capture threads.
+ * ArgusCloneModeler copies both keyed hash states, including for sFlow exporters. */
+static void
+ArgusSeedFlowHash(struct ArgusModelerStruct *model)
+{
+   uint64_t secret[4];
+   unsigned char *key = (unsigned char *)secret;
+   size_t remaining = sizeof(secret);
+   int fd;
+
+   do {
+      fd = open("/dev/urandom", O_RDONLY);
+   } while (fd < 0 && errno == EINTR);
+   if (fd < 0)
+      ArgusLog(LOG_ERR, "cannot open /dev/urandom for the flow hash key: %s", strerror(errno));
+   while (remaining > 0) {
+      ssize_t n = read(fd, key, remaining);
+      if (n < 0 && errno == EINTR)
+         continue;
+      if (n <= 0)
+         ArgusLog(LOG_ERR, "cannot read the flow hash key: %s", n == 0 ? "unexpected EOF" : strerror(errno));
+      key += n;
+      remaining -= n;
+   }
+   close(fd);
+   ArgusInitFlowHash(model, secret);
+}
+
 struct ArgusModelerStruct *
 ArgusNewModeler()
 {
@@ -174,6 +203,7 @@ ArgusNewModeler()
       ArgusLog (LOG_ERR, "ArgusNewModeler () ArgusCalloc error %s\n", strerror(errno));
 
    retn->ArgusHashTableSize = ARGUS_HASHTABLESIZE;
+   ArgusSeedFlowHash(retn);
    setArgusFlowKey (retn, ARGUS_FLOW_KEY_CLASSIC5TUPLE);
    setArgusFlowType (retn, ARGUS_BIDIRECTIONAL);
    setArgusCreationTime (retn, 1);
@@ -3131,8 +3161,17 @@ ArgusUpdateBasicFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
          hash->hdr.argus_dsrvl8.len    = 3;
 
          if (model->hstruct != NULL) {
-            hash->hash = model->hstruct->hash;
-            hash->ind  = model->hstruct->ind;
+            /* Keep the v5 hash DSR stable across sensor runs. Compute it
+             * only when creating this DSR, not on every table lookup. */
+            const struct ArgusHashStruct *key = model->hstruct;
+            unsigned int value = 0;
+            for (unsigned int i = 0; i < key->len; i++)
+               value ^= key->key[i];
+            value ^= value >> 16;
+            value ^= value >> 8;
+            hash->hash = value;
+            if (model->ArgusHashTableSize > 1)
+               hash->ind = value % (model->ArgusHashTableSize - 1);
          }
 
          flow->dsrindex |= 1 << ARGUS_FLOW_HASH_INDEX;

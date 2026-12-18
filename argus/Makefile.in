@@ -111,6 +111,8 @@ CLEANFILES = $(OBJ) $(PROG)
 all: $(PROG)
 
 ArgusOutput.o: Makefile ../include/argus_config.h
+$(OBJ): ArgusModeler.h
+ArgusUtil.o: ArgusAesHash.h
 
 @INSTALL_BIN@/argus: $(OBJ) ../lib/argus_common.a
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS) $(LIB)

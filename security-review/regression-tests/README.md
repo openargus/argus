@@ -120,6 +120,31 @@ additionally run the NetFlow, ERF/DAG, and sFlow exporter-registry suites agains
 ASan/UBSan binary built by the SLL stress script; `STRESS_ITERATIONS` controls its best-effort
 concurrency runs.
 
+### Sustained flow-table benchmark
+
+`bench_flow_table.sh` keeps 32,768 flows resident (75% IPv4, 25% IPv6; mixed
+TCP/UDP), replaces them in batches, and checks that each new key misses and
+each existing key finds the right object. `BENCH_MODE=table` times key
+creation, lookup and insertion into preallocated flow objects. `BENCH_MODE=create`
+also includes flow allocation, initialization and status-queue insertion.
+Removal and tuple generation are outside the timers.
+
+```sh
+BENCH_MODE=create BENCH_WINDOWS=64 sh security-review/regression-tests/bench_flow_table.sh > windows.csv
+```
+
+The mean on stderr is total process CPU time divided by the operation count.
+Each CSV row contains the window number, operation count, total insertion ns
+and total hit ns. Each window measures 1,048,576 insertions and as many hits;
+the first window is warm-up. Use the same `BENCH_BUCKETS` (default 65,536),
+`BENCH_FAMILY` (`mixed`, `ipv4` or `ipv6`), optimized compiler flags and
+benchmark source when comparing revisions.
+
+Classic IPv4 keys are 16 bytes and can use hardware AES-128 (x86-64 with
+AES-NI or Arm64 builds targeting AES). Longer keys, including classic IPv6,
+and builds without that acceleration use SipHash-2-4. Measure the mix that
+matches the sensor being evaluated.
+
 ## Fixtures
 
 `fixtures/babel.pcap`, `fixtures/bgp-infinite-loop.pcap`, `fixtures/dhcp-rfc4388.pcap`,

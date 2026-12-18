@@ -128,6 +128,7 @@
 #include <syslog.h>
 #include <sys/types.h>
 #include <sys/time.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <netinet/in.h>
 #include <net/ppp.h>
@@ -181,20 +182,32 @@ struct AHHeader {
 };
 
 struct ArgusHashStruct {
-   unsigned int len, hash;
-   unsigned int ind;
-   unsigned int pad;
+   unsigned int len, bucket;
+   uint64_t table_hash;           /* Private to the sensor, never exported. */
    unsigned int key[24];
 };
+
+struct ArgusSipState {
+   uint64_t v0, v1, v2, v3;
+};
+
+static inline struct ArgusSipState
+ArgusSipInit(uint64_t k0, uint64_t k1)
+{
+   struct ArgusSipState s = {
+      UINT64_C(0x736f6d6570736575) ^ k0, UINT64_C(0x646f72616e646f6d) ^ k1,
+      UINT64_C(0x6c7967656e657261) ^ k0, UINT64_C(0x7465646279746573) ^ k1
+   };
+   return s;
+}
  
 struct ArgusHashTableHeader {
    struct ArgusHashTableHeader *nxt, *prv;
    struct ArgusHashTable *htbl;
    void *object;
-   char pad[32];
-
+   /* Links, hash and a four-word key fit in the first 64 bytes on LP64. */
    struct ArgusHashStruct hstruct;
-   char pad1[16];
+   char pad[48];
 };
 
 
@@ -399,7 +412,12 @@ struct ArgusModelerStruct {
    struct ArgusQueueStruct *ArgusTimeOutQueues;
    struct ArgusQueueStruct *ArgusTimeOutQueue[ARGUSTIMEOUTQS];
    struct ArgusQueueStruct *ArgusFallowQueue;
+   struct ArgusSipState ArgusFlowHashInit;  /* Inherited by each source model. */
+   uint32_t ArgusAesRoundKeys[11][4];
+   int ArgusUseAesHash;
 };
+
+void ArgusInitFlowHash(struct ArgusModelerStruct *, const uint64_t secret[4]);
 
 
 /* The length counters are relative to the current protocol header. */

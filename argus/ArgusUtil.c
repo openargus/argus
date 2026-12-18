@@ -44,6 +44,8 @@
 
 #include <stdlib.h>
 #include <inttypes.h>
+#include <stddef.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <math.h>
@@ -75,6 +77,7 @@
 #include <argus_dscodepoints.h>
 #include <argus_encapsulations.h>
 #include "ArgusTimeDiff.h"
+#include "ArgusAesHash.h"
 
 struct ArgusListStruct *
 ArgusNewList ()
@@ -846,6 +849,10 @@ ArgusNewHashTable (size_t size, int status)
 {
    struct ArgusHashTable *retn = NULL;
 
+   /* ArgusMallocAligned takes an int byte count. */
+   if (size == 0 || size > INT_MAX / sizeof(*retn->array))
+      ArgusLog(LOG_ERR, "ArgusNewHashTable: unsupported bucket count %zu", size);
+
    if ((retn = (struct ArgusHashTable *) ArgusCalloc (1, sizeof(*retn))) == NULL)
       ArgusLog (LOG_ERR, "ArgusNewHashTable: ArgusCalloc(1, %zu) error %s\n", sizeof(*retn), strerror(errno));
 
@@ -928,19 +935,107 @@ ArgusEmptyHashTable (struct ArgusHashTable *htbl)
 }
 
 
+void
+ArgusInitFlowHash(struct ArgusModelerStruct *model, const uint64_t secret[4])
+{
+   model->ArgusFlowHashInit = ArgusSipInit(secret[0], secret[1]);
+#ifdef ARGUS_AES_HASH
+   model->ArgusUseAesHash = ArgusCpuHasAes();
+   if (model->ArgusUseAesHash)
+      ArgusAesExpand(model->ArgusAesRoundKeys, &secret[2]);
+#else
+   model->ArgusUseAesHash = 0;
+#endif
+}
+
+static inline uint64_t
+ArgusRotateLeft(uint64_t value, unsigned int shift)
+{
+   return (value << shift) | (value >> (64 - shift));
+}
+
+static inline void
+ArgusSipRound(struct ArgusSipState *s)
+{
+   s->v0 += s->v1;
+   s->v1 = ArgusRotateLeft(s->v1, 13) ^ s->v0;
+   s->v0 = ArgusRotateLeft(s->v0, 32);
+   s->v2 += s->v3;
+   s->v3 = ArgusRotateLeft(s->v3, 16) ^ s->v2;
+   s->v0 += s->v3;
+   s->v3 = ArgusRotateLeft(s->v3, 21) ^ s->v0;
+   s->v2 += s->v1;
+   s->v1 = ArgusRotateLeft(s->v1, 17) ^ s->v2;
+   s->v2 = ArgusRotateLeft(s->v2, 32);
+}
+
+static inline void
+ArgusSipCompress(struct ArgusSipState *s, uint64_t block)
+{
+   s->v3 ^= block;
+   ArgusSipRound(s);
+   ArgusSipRound(s);
+   s->v0 ^= block;
+}
+
+/* SipHash-2-4 over the same ordered 32-bit words compared by ArgusFindFlow.
+ * Pack pairs explicitly, so no 64-bit alignment or host byte order is required. */
+static uint64_t
+ArgusSipHash24(struct ArgusSipState s, const unsigned int *words, unsigned int count)
+{
+   uint64_t tail = (uint64_t)(count * sizeof(*words)) << 56;
+   unsigned int i;
+
+   for (i = 0; i + 1 < count; i += 2)
+      ArgusSipCompress(&s, words[i] | ((uint64_t)words[i + 1] << 32));
+   if (i < count)
+      tail |= words[i];
+   ArgusSipCompress(&s, tail);
+   s.v2 ^= 0xff;
+   for (i = 0; i < 4; i++)
+      ArgusSipRound(&s);
+   return s.v0 ^ s.v1 ^ s.v2 ^ s.v3;
+}
+
+static inline void
+ArgusSetTableHash(struct ArgusModelerStruct *model, struct ArgusHashStruct *key, unsigned int len)
+{
+   key->len = len;
+#ifdef ARGUS_AES_HASH
+   if (len == 4 && model->ArgusUseAesHash)
+      key->table_hash = ArgusAesHash16(model->ArgusAesRoundKeys, key->key);
+   else
+#endif
+      key->table_hash = ArgusSipHash24(model->ArgusFlowHashInit, key->key, len);
+   /* Scale uniform 32-bit hash bits to [0, size) without an integer divide. */
+   key->bucket = ((uint64_t)(uint32_t)key->table_hash * (unsigned int)model->ArgusHashTableSize) >> 32;
+}
+
 int
 ArgusCreateFlowKey (struct ArgusModelerStruct *model, struct ArgusSystemFlow *flow, struct ArgusHashStruct *hstruct)
 {
-   unsigned int *ptr = (unsigned int *)&flow->flow_un;
-   unsigned int *key = (unsigned int *) hstruct->key;
-   int retn = 0, i, len = flow->hdr.argus_dsrvl8.len - 1;
+   unsigned int *key = hstruct->key;
+   int len = flow->hdr.argus_dsrvl8.len - 1;
+
+   /* No VLAN/MPLS/MAC suffix or padding for a classic IPv4 or IPv6 tuple. */
+   if (model->ArgusFlowKey == ARGUS_FLOW_KEY_CLASSIC5TUPLE) {
+      if (len == 4) {
+         memcpy(key, &flow->flow_un, 4 * sizeof(*key));
+         ArgusSetTableHash(model, hstruct, 4);
+         return 0;
+      }
+      if (len == 10) {
+         memcpy(key, &flow->flow_un, 10 * sizeof(*key));
+         ArgusSetTableHash(model, hstruct, 10);
+         return 0;
+      }
+   }
 
    memset (hstruct, 0, sizeof(*hstruct));
 
    if (len > 0) {
-      for (i = 0; i < len; i++)
-         *key++ = *ptr++;
-
+      memcpy(key, &flow->flow_un, len * sizeof(*key));
+      key += len;
       hstruct->len = len;
 
       if (model->ArgusFlowKey & ARGUS_FLOW_KEY_VLAN) {
@@ -974,22 +1069,21 @@ ArgusCreateFlowKey (struct ArgusModelerStruct *model, struct ArgusSystemFlow *fl
          }
       }
 
-      ptr = hstruct->key;
-
-      for (i = 0; i < hstruct->len; i++)
-         hstruct->hash ^= *ptr++;
-
-      hstruct->hash ^= hstruct->hash >> 16;
-      hstruct->hash ^= hstruct->hash >> 8;
-      hstruct->ind = hstruct->hash % (model->ArgusHashTableSize - 1);
+      ArgusSetTableHash(model, hstruct, hstruct->len);
    }
 
-#ifdef ARGUSDEBUG
-// ArgusDebug (8, "ArgusCreateFlowKey () generated 0x%x hash\n", retn);
-#endif
-   return (retn);
+   return 0;
 }
 
+static inline int
+ArgusSameFlowKey(const struct ArgusHashStruct *a, const struct ArgusHashStruct *b)
+{
+   if (a->table_hash != b->table_hash || a->len != b->len)
+      return 0;
+   if (a->len == 4)
+      return memcmp(a->key, b->key, 4 * sizeof(*a->key)) == 0;
+   return memcmp(a->key, b->key, a->len * sizeof(*a->key)) == 0;
+}
 
 struct ArgusFlowStruct *
 ArgusFindFlow (struct ArgusModelerStruct *model, struct ArgusHashStruct *hstruct)
@@ -999,39 +1093,22 @@ ArgusFindFlow (struct ArgusModelerStruct *model, struct ArgusHashStruct *hstruct
    struct ArgusHashTable *table = model->ArgusHashTable;
 
    if (table && hstruct) {
-      unsigned int hash = hstruct->hash;
-      unsigned int i;
-
-      if ((target = table->array[hstruct->ind]) != NULL) {
-         unsigned int *ptr3 = hstruct->key;
-         int len = hstruct->len;
+      if ((target = table->array[hstruct->bucket]) != NULL) {
          head = target;
 
          do {
-            if ((target->hstruct.hash == hash) && (target->hstruct.len == hstruct->len)) {
-               unsigned int *ptr1 = target->hstruct.key;
-               unsigned int *ptr2 = ptr3;
-
-               if (len > 0) {
-                  for (i = 0; i < len; i++)
-                     if (*ptr1++ != *ptr2++)
-                        break;
-                  if (i == len) {
-                     hashEntry = target;
-                     break;
-                  }
-
-               } else 
-                  hashEntry = target;
+            if (ArgusSameFlowKey(&target->hstruct, hstruct)) {
+               hashEntry = target;
+               break;
             }
 
             target = target->nxt;
 
-         } while (target && (target != head) && (hashEntry == NULL));
+         } while (target && (target != head));
     
          if (hashEntry != NULL) {
             if (hashEntry != head)
-               table->array[hstruct->ind] = hashEntry;
+               table->array[hstruct->bucket] = hashEntry;
             retn = hashEntry->object;
          }
       }
@@ -1051,10 +1128,13 @@ ArgusAddHashEntry (struct ArgusHashTable *table, struct ArgusFlowStruct *flow, s
    struct ArgusHashTableHeader *retn = NULL, *start = NULL;
 
    if (table != NULL) {
-      unsigned int ind = hstruct->ind;
+      unsigned int ind = hstruct->bucket;
 
       retn = &flow->htblbuf;
-      memcpy(&retn->hstruct, hstruct, sizeof(*hstruct));
+      if (hstruct->len == 4)
+         memcpy(&retn->hstruct, hstruct, offsetof(struct ArgusHashStruct, key) + 4 * sizeof(*hstruct->key));
+      else
+         memcpy(&retn->hstruct, hstruct, offsetof(struct ArgusHashStruct, key) + hstruct->len * sizeof(*hstruct->key));
       retn->object = flow;
 
       if ((start = table->array[ind]) != NULL) {
@@ -1098,7 +1178,7 @@ ArgusRemoveHashEntry (struct ArgusHashTableHeader *htblhdr)
       struct ArgusHashTable *table = htblhdr->htbl;
 
       if (table != NULL) {
-         unsigned int ind = htblhdr->hstruct.ind;
+         unsigned int ind = htblhdr->hstruct.bucket;
 
          htblhdr->prv->nxt = htblhdr->nxt;
          htblhdr->nxt->prv = htblhdr->prv;
