@@ -84,7 +84,7 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
-| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Seconds between checks for new/changed interfaces (1–60, default 1). |
+| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Fallback interface scan interval for `ind:all` (1–60 seconds, default 2). Threaded macOS and Linux sensors use kernel notifications when available. `ind:all` includes loopback and interfaces without IP addresses. |
 | `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). New pairs are dropped at capacity. The source ID's `inf` field carries the numeric sFlow sub-agent ID; this limit does not restrict its value. |
 | `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |

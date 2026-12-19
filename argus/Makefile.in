@@ -86,7 +86,7 @@ SRC =	argus.c ArgusModeler.c ArgusSource.c ArgusUtil.c ArgusOutput.c ArgusUdp.c 
 	ArgusTcp.c ArgusIcmp.c ArgusIgmp.c ArgusEsp.c ArgusArp.c ArgusFrag.c ArgusUdt.c \
 	ArgusLcp.c ArgusIsis.c ArgusAuth.c Argus802.11.c ArgusApp.c ArgusEvents.c \
 	ArgusNetflow.c ArgusSflow.c ArgusVxLan.c ArgusGre.c ArgusL2TP.c ArgusIfnam.c \
-	ArgusGeneve.c
+	ArgusGeneve.c ArgusInterfaceStatus.c
 
 PROG =	@INSTALL_BIN@/argus
 
@@ -111,7 +111,7 @@ CLEANFILES = $(OBJ) $(PROG)
 all: $(PROG)
 
 ArgusOutput.o: Makefile ../include/argus_config.h
-$(OBJ): ArgusModeler.h
+$(OBJ): ArgusModeler.h ArgusSource.h ArgusInterfaceStatus.h
 ArgusUtil.o: ArgusAesHash.h
 
 @INSTALL_BIN@/argus: $(OBJ) ../lib/argus_common.a

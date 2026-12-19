@@ -1643,6 +1643,9 @@ ArgusGenerateInitialMar (struct ArgusOutputStruct *output)
    retn->argus_mar.argusMrInterval = getArgusMarReportInterval(output)->tv_sec;
 
    if ((ArgusSrc = output->ArgusSrc) != NULL) {
+#if defined(ARGUS_THREADS)
+      pthread_mutex_lock(&ArgusSrc->lock);
+#endif
       for (x = 0, done = 0; x < ARGUS_MAXINTERFACE && !done; x++) {
          if ((aSrc = ArgusSrc->srcs[x]) != NULL) {
             if (aSrc->ArgusInterface[0].ArgusLocalNet != 0) {
@@ -1652,6 +1655,9 @@ ArgusGenerateInitialMar (struct ArgusOutputStruct *output)
             }
          }
       }
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&ArgusSrc->lock);
+#endif
    }
   
    retn->argus_mar.nextMrSequenceNum = output->ArgusOutputSequence + 1;
@@ -1895,6 +1901,9 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
          rec->argus_mar.flows      = 0;
          rec->argus_mar.queue      = 0;
 
+#if defined(ARGUS_THREADS)
+         pthread_mutex_lock(&ArgusSourceTask->lock);
+#endif
          for (x = 0; x < ARGUS_MAXINTERFACE; x++) {
             if ((aSrc = ArgusSourceTask->srcs[x]) != NULL) {
                struct ArgusModelerStruct *model = aSrc->ArgusModel;
@@ -1936,8 +1945,10 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
                }
             }
          }
+#if defined(ARGUS_THREADS)
+         pthread_mutex_unlock(&ArgusSourceTask->lock);
+#endif
       }
-
 
       rec->argus_mar.records = output->ArgusTotalRecords - output->ArgusLastRecords;
       output->ArgusLastRecords = output->ArgusTotalRecords;

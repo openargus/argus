@@ -146,8 +146,10 @@ memory.  The default is 4096.
 .TP 5 5
 .BI \-i
 <interface>
-Specify the physical network \fB<interface>\fP to be audited.
-The default is the first network interface that is up and running.
+Specify the network \fB<interface>\fP to be audited. The default prefers
+an interface that is up and running, choosing a non-loopback interface over
+loopback when both have the same state. Use \fBind:all\fP for independent
+capture on all interfaces, including loopback and unnumbered interfaces.
 
 The syntax for specifying the interface is the same format used
 in the argus.conf.5 file. The optional source id specification can
@@ -175,8 +177,8 @@ These correspond to the eight syslog levels LOG_EMERG through LOG_DEBUG.
 The default level is LOG_WARNING.
 .TP 5 5
 .B \-l
-List the available network interfaces that argus can open for packet
-capture, and exit.  Useful for identifying the correct \fB<interface>\fP
+List the host network interfaces and exit. Listing an interface does not
+open it or test capture permissions. Useful for identifying the correct \fB<interface>\fP
 value to use with the \fB-i\fP option.
 .TP 5 5
 .B \-M

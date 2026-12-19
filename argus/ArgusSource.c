@@ -43,8 +43,6 @@
 #include "argus_config.h"
 #endif
 
-#define ARGUS_NEW_INTERFACE_STRATEGY   1   
-
 #if !defined(ArgusSource)
 #define ArgusSource
 #endif
@@ -87,7 +85,7 @@
 #include <argus.h>
 
 #include <libgen.h> /* basename */
-#include <ifaddrs.h>
+#include <poll.h>
 
 
 #include <sys/mman.h>
@@ -114,129 +112,9 @@ char *ArgusRecordType = NULL;
 
 extern int ArgusShutDownFlag;
 
-struct anamemem {
-   struct anamemem *n_nxt;
-   unsigned int status, hashval;
-   char *name;
-};
-
-struct anamemem  interfacetable[HASHNAMESIZE];
-char *get_interface(const u_char *, struct anamemem *);
-struct anamemem *lookup_interface(struct anamemem *, const u_char *);
-unsigned int getnamehash(const u_char *);
-void delete_interface(const u_char *);
-
 void setArgusInterfaceScanInterval (struct ArgusSourceStruct *, int);
 int ArgusCloseOneSource(struct ArgusSourceStruct *);
 struct ArgusMarInterfaceStruct *ArgusGenerateMarInfStruct(struct ArgusDeviceStruct *, pcap_if_t *);
-
-unsigned int
-getnamehash(const u_char *np)
-{
-   unsigned int retn = 0;
-   if (np != NULL) {
-      retn = 5381;
-      int c;
-
-      while ((c = tolower(*np++)) != '\0')
-         retn = ((retn << 5) + retn) ^ c;  // (retn * 33) ^ c
-   }
-   return retn;
-}
-
-char *
-get_interface(const u_char *inf, struct anamemem *table)
-{
-   char *retn = NULL;
-
-   struct anamemem *ap = NULL;
-   if (inf != NULL) {
-      u_int hash;
-
-      hash  = getnamehash(inf);
-      hash %= (HASHNAMESIZE - 1);
-
-      ap = &table[hash];
-      while (ap->n_nxt && (retn == NULL)) {
-         if (!strcmp((char *)inf, ap->name))
-            retn = ap->name;
-         else
-            ap = ap->n_nxt;
-      }
-   }
-#ifdef ARGUSDEBUG
-   ArgusDebug (6, "get_interface(%s)\n", inf);
-#endif
-
-   return (retn);
-}
-
-void
-delete_interface(const u_char *inf)
-{
-   struct anamemem *table = interfacetable;
-   struct anamemem *fap = NULL, *ap = NULL;
-
-   if (inf != NULL) {
-      u_int hash;
-
-      hash  = getnamehash(inf);
-      hash %= (HASHNAMESIZE - 1);
-
-      ap = &table[hash];
-      while (ap->n_nxt && (fap == NULL)) {
-         if (!strcmp((char *)inf, ap->name))
-            fap = ap;
-         else
-            ap = ap->n_nxt;
-      }
-   }
-
-   if (fap != NULL) {
-      free(fap->name);
-      if (fap->n_nxt) {
-         ap = fap->n_nxt;
-         bcopy(fap->n_nxt, fap, sizeof(*fap));
-         if (ap->n_nxt == NULL)
-            free (ap);
-      } else {
-         bzero(fap, sizeof(*fap));
-      }
-   }
-#ifdef ARGUSDEBUG
-   ArgusDebug (2, "delete_interface(%s)\n", inf);
-#endif
-}
-
-struct anamemem *
-lookup_interface(struct anamemem *table, const u_char *inf)
-{
-   struct anamemem *ap = NULL;
-
-   if (inf != NULL) {
-      u_int hash;
-
-      hash  = getnamehash(inf);
-      hash %= (HASHNAMESIZE - 1);
-
-      ap = &table[hash];
-      while (ap->n_nxt) {
-         if (!strcmp((char *)inf, ap->name))
-            return ap;
-         else
-            ap = ap->n_nxt;
-      }
-
-      ap->name = strdup((char *)inf);
-      ap->hashval = hash;
-      ap->n_nxt = (struct anamemem *)calloc(1, sizeof(*ap));
-   }
-#ifdef ARGUSDEBUG
-   ArgusDebug (2, "lookup_interface(%s) return %p, %s\n", inf, ap, ap->name);
-#endif
-
-   return (ap);
-}
 
 static void
 ArgusGetPcapPkthdrTime(const struct ArgusSourceStruct * const src,
@@ -291,6 +169,10 @@ ArgusCloneSource(struct ArgusSourceStruct *src)
 
    if ((retn = (struct ArgusSourceStruct *) ArgusCalloc (1, sizeof (struct ArgusSourceStruct))) == NULL)
       ArgusLog (LOG_ERR, "ArgusCloneSource: ArgusCalloc error %s\n", strerror(errno));
+#ifdef ARGUS_THREADS
+   if (pthread_mutex_init(&retn->lock, NULL) || pthread_cond_init(&retn->cond, NULL))
+      ArgusLog(LOG_ERR, "%s: source synchronization initialization failed", __func__);
+#endif
 
    retn->state  = src->state;
    retn->status = src->status;
@@ -438,7 +320,7 @@ ArgusOpenDevice(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *device,
       if (device->list && (count = device->list->count)) {
          for (i = 0; i < count; i++) {
             struct ArgusDeviceStruct *dev = (struct ArgusDeviceStruct *) ArgusPopFrontList(device->list, ARGUS_LOCK);
-            if (!(dev->status & ARGUS_DONT_OPEN)) {
+            if (!(dev->status & ARGUS_DONT_OPEN) && src->ArgusInterfaces < ARGUS_MAXINTERFACE) {
                if ((infs = ArgusOpenInterface(src, dev, &src->ArgusInterface[src->ArgusInterfaces])) > 0) {
                   src->ArgusInterfaces += infs;
                } else {
@@ -452,8 +334,6 @@ ArgusOpenDevice(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *device,
          if (!(device->status & ARGUS_DONT_OPEN)) {
             if ((infs = ArgusOpenInterface(src, device, &src->ArgusInterface[src->ArgusInterfaces])) > 0)
                src->ArgusInterfaces += infs;
-            else
-               device->status |= ARGUS_DONT_OPEN;
          }
       }
    }
@@ -560,35 +440,25 @@ setArgusDeDup(char *optarg)
 int
 setArgusListInterfaces (struct ArgusSourceStruct *src, int status)
 {
-   pcap_if_t *devs = NULL, *d = NULL;
-   char *errbuf;
+   struct ArgusInterfaceList list;
+   pcap_if_t *d;
+   char errbuf[PCAP_ERRBUF_SIZE];
    int i = 0;
 
    src->ArgusInterfaces = 0;
    bzero ((char *)&src->ArgusInterface, sizeof(src->ArgusInterface));
 
-   if ((errbuf = (char *) ArgusMalloc (PCAP_ERRBUF_SIZE+1)) != NULL) {
-#if defined(HAVE_PCAP_FINDALLDEVS_NOCHECKS)
-      if (pcap_findalldevs_nochecks(&devs, errbuf) == -1)
-         ArgusLog (LOG_ERR, "%s: pcap_findalldevs_nochecks %s\n", __func__, errbuf);
-#else
-      if (pcap_findalldevs(&devs, errbuf) == -1)
-         ArgusLog (LOG_ERR, "%s: pcap_findalldevs %s\n", __func__, errbuf);
-#endif
-      ArgusFree(errbuf);
+   if (argus_findalldevs(&list, errbuf) < 0)
+      ArgusLog(LOG_ERR, "%s: %s", __func__, errbuf);
 
-   } else 
-      ArgusLog (LOG_ERR, "%s: ArgusMalloc %s\n", __func__, strerror(errno));
-
-   for (d = devs; d != NULL; d = d->next) {
+   for (d = list.devices; d != NULL; d = d->next) {
       printf ("%d. %s", ++i, d->name);
-         if (d->description)
-            printf (" (%s)\n", d->description);
-         else
-            printf ("\n");
+      if (d->description)
+         printf (" (%s)", d->description);
+      printf ("\n");
    }
-   pcap_freealldevs(devs);
-   exit(1);
+   argus_freealldevs(&list);
+   exit(EXIT_SUCCESS);
 }
 
 
@@ -887,30 +757,11 @@ ArgusOpenInterface(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *devi
             }
 #endif
 
-            switch (retn = pcap_activate(inf->ArgusPd)) {
-               case PCAP_ERROR_ACTIVATED:
-               case PCAP_ERROR_NO_SUCH_DEVICE:
-               case PCAP_ERROR_PERM_DENIED:
-#if defined(PCAP_ERROR_PROMISC_PERM_DENIED)
-               case PCAP_ERROR_PROMISC_PERM_DENIED:
-#endif
-               case PCAP_ERROR:  {
-                  ArgusLog (LOG_INFO, "ArgusOpenInterface %s: %s\n", device->name, pcap_geterr(inf->ArgusPd));
-                  pcap_close(inf->ArgusPd);
-                  inf->ArgusPd = NULL;
-                  retn = 0;
-                  break;
-               }
-
-               case PCAP_ERROR_IFACE_NOT_UP:
-               case PCAP_WARNING_PROMISC_NOTSUP:
-#if defined(PCAP_WARNING_TSTAMP_TYPE_NOTSUP)
-               case PCAP_WARNING_TSTAMP_TYPE_NOTSUP:
-#endif
-               case PCAP_WARNING:
-               default:
-                  retn = 1;
-            }
+             if (pcap_activate(inf->ArgusPd) < 0) {
+                ArgusLog(LOG_INFO, "ArgusOpenInterface %s: %s", device->name, pcap_geterr(inf->ArgusPd));
+                pcap_close(inf->ArgusPd);
+                inf->ArgusPd = NULL;
+             }
 
             if (inf->ArgusPd != NULL) {
                pcap_setnonblock(inf->ArgusPd, 1, errbuf);
@@ -933,10 +784,8 @@ ArgusOpenInterface(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *devi
                }
 
 #if defined(__APPLE_CC__) || defined(__APPLE__)
-#if !defined(HAVE_PCAP_FINDALLDEVS_NOCHECKS)
 #if defined(BIOCIMMEDIATE)
                {   int v = 1; ioctl(pcap_fileno(inf->ArgusPd), BIOCIMMEDIATE, &v);  }
-#endif
 #endif
 #endif
                src->ArgusInputPacketFileType = ARGUSLIBPPKTFILE;
@@ -994,47 +843,17 @@ ArgusInitSource (struct ArgusSourceStruct *src)
    src->ArgusInterfaces = 0;
 
    if (src->ArgusDeviceList == NULL) {
-      pcap_if_t *d;
-      char *errbuf;
-
-      if ((errbuf = (char *) ArgusMalloc (PCAP_ERRBUF_SIZE+1)) != NULL) {
-#if defined(HAVE_PCAP_FINDALLDEVS_NOCHECKS)
-         if (pcap_findalldevs_nochecks(&src->ArgusPacketDevices, errbuf) == -1)
-            ArgusLog (LOG_ERR, "ArgusInitSource: pcap_findalldevs_nochecks %s\n", errbuf);
-#else
-         if (pcap_findalldevs(&src->ArgusPacketDevices, errbuf) == -1)
-            ArgusLog (LOG_ERR, "ArgusInitSource: pcap_findalldevs %s\n", errbuf);
-#endif
-         ArgusFree(errbuf);
-      }
-      for (d = src->ArgusPacketDevices; d != NULL; d = d->next) {
 #if defined(CYGWIN)
-         printf ("%d. %s", ++i, d->name);
-         if (d->description)
-            printf (" (%s)\n", d->description);
-         else
-            printf ("\n");
+      setArgusListInterfaces(src, 1);
 #else
-         i++;
-#if defined(ARGUS_NEW_INTERFACE_STRATEGY)
+      struct ArgusInterfaceList list;
+      char errbuf[PCAP_ERRBUF_SIZE];
+      if (argus_findalldevs(&list, errbuf) < 0)
+         ArgusLog(LOG_ERR, "%s: %s", __func__, errbuf);
+      if (!list.devices) ArgusLog(LOG_ERR, "%s: no network interfaces", __func__);
+      for (pcap_if_t *d = list.devices; d; d = d->next)
          setArgusDevice (src, d->name, ARGUS_LIVE_DEVICE, 0);
-#endif
-#endif
-      }
-#if defined(ARGUS_NEW_INTERFACE_STRATEGY)
-      if (i == 0) 
-         ArgusLog (LOG_ERR, "ArgusInitSource: no interfaces\n");
-#endif
-
-
-#if defined(CYGWIN)
-      pcap_freealldevs(src->ArgusPacketDevices);
-      exit(1);
-#else
-#if !defined(ARGUS_NEW_INTERFACE_STRATEGY)
-      setArgusDevice (src, src->ArgusPacketDevices->name, ARGUS_LIVE_DEVICE, 0);
-#endif
-      pcap_freealldevs(src->ArgusPacketDevices);
+      argus_freealldevs(&list);
 #endif
    }
 
@@ -1045,14 +864,14 @@ ArgusInitSource (struct ArgusSourceStruct *src)
       pthread_mutex_lock(&src->ArgusDeviceList->lock);
 #endif
       for (device = (struct ArgusDeviceStruct *)src->ArgusDeviceList->start;
-           device;
+           device && src->ArgusInterfaces < ARGUS_MAXINTERFACE;
            device = (struct ArgusDeviceStruct *)device->nxt) {
 
          bzero ((char *)&src->ArgusInterface[src->ArgusInterfaces], sizeof(src->ArgusInterface[0]));
 
          switch (device->type) {
             case ARGUS_LIVE_DEVICE:
-               src->ArgusInterfaces += ArgusOpenDevice(src, device, &src->ArgusInterface[src->ArgusInterfaces]);
+               ArgusOpenDevice(src, device, &src->ArgusInterface[src->ArgusInterfaces]);
                break;
 
             case ARGUS_FILE_DEVICE:
@@ -1067,9 +886,6 @@ ArgusInitSource (struct ArgusSourceStruct *src)
    }
 
    if (src->ArgusInterfaces > 0) {
-      if (setuid(getuid()) != 0)
-         ArgusLog (LOG_ERR, "ArgusInitSource: setuid %s\n",  strerror(errno));
-
       cmdbuf = ArgusCopyArgv(&src->ArgusArgv[src->ArgusOptind]);
 
       if (cmdbuf) {
@@ -1102,17 +918,9 @@ ArgusInitSource (struct ArgusSourceStruct *src)
          }
       }
 
-      src->ArgusModel = ArgusCloneModeler(ArgusModel);
+      src->ArgusModel = ArgusCloneModeler(ArgusModelTemplate);
       src->ArgusModel->ArgusSrc = src;
       ArgusInitModeler(src->ArgusModel);
-
-#if defined(ARGUS_THREADS)
-      if (pthread_mutex_init(&src->lock, NULL))
-         ArgusLog (LOG_ERR, "ArgusInitSource: pthread_mutex_init error\n");
-
-      if (pthread_cond_init(&src->cond, NULL))
-         ArgusLog (LOG_ERR, "ArgusInitSource: pthread_cond_init error\n");
-#endif
 
       retn = 1;
 
@@ -1153,6 +961,18 @@ ArgusCloseOneSource(struct ArgusSourceStruct *src)
       ArgusCloseSflowExporters(src);
 
       for (j = 0; j < src->ArgusInterfaces; j++) {
+         struct ArgusInterfaceStruct *inf = &src->ArgusInterface[j];
+         if (inf->ArgusFilter.bf_insns) pcap_freecode(&inf->ArgusFilter);
+         if (inf->ArgusDump) {
+            struct ArgusDumpStruct *dump = inf->ArgusDump;
+            if (dump->ArgusPcapOutFile) pcap_dump_close(dump->ArgusPcapOutFile);
+            free(dump->ArgusWriteOutPacketFile);
+#ifdef ARGUS_THREADS
+            pthread_mutex_destroy(&dump->lock);
+#endif
+            ArgusFree(dump);
+            inf->ArgusDump = NULL;
+         }
          if (src->ArgusInterface[j].ArgusPd) {
             pcap_close(src->ArgusInterface[j].ArgusPd);
             src->ArgusInterface[j].ArgusPd = NULL;
@@ -1183,6 +1003,10 @@ ArgusCloseOneSource(struct ArgusSourceStruct *src)
          ArgusDeleteList(src->ArgusDeviceList, ARGUS_DEVICE_LIST);
          src->ArgusDeviceList = NULL;
       }
+      free(src->ArgusAllSrcid);
+      free(src->ArgusAllDlt);
+      src->ArgusAllSrcid = src->ArgusAllDlt = NULL;
+      argus_freealldevs(&src->ArgusInventory);
 
       if (src->ArgusRfileList != NULL) {
          ArgusDeleteList (src->ArgusRfileList, ARGUS_RFILE_LIST);
@@ -1210,11 +1034,35 @@ ArgusCloseOneSource(struct ArgusSourceStruct *src)
    return (0);
 }
 
+/* Flush with the child's output list still attached; only the master modeler
+ * sends a process-wide STOP. The caller has unpublished this source. */
+static int
+ArgusFinishSource(struct ArgusSourceStruct *src)
+{
+   int limit_reached = 0;
+#ifdef ARGUS_THREADS
+   if (src->thread) {
+      pthread_join(src->thread, NULL);
+      src->thread = 0;
+      limit_reached = src->eNflag == 0;
+   }
+#endif
+   if (src->ArgusModel) {
+      ArgusModelerCleanUp(src->ArgusModel);
+      src->ArgusModel->ArgusOutputList = NULL;
+   }
+   ArgusCloseOneSource(src);
+#ifdef ARGUS_THREADS
+   pthread_cond_destroy(&src->cond);
+   pthread_mutex_destroy(&src->lock);
+#endif
+   ArgusFree(src);
+   return limit_reached;
+}
+
 int
 ArgusCloseSource(struct ArgusSourceStruct *stask)
 {
-   int ret = 0;
-   int err;
    int i;
    struct ArgusSourceStruct *src;
 
@@ -1232,24 +1080,13 @@ ArgusCloseSource(struct ArgusSourceStruct *stask)
           break;
 
 #if defined(ARGUS_THREADS)
-      if (src->thread) {
-         pthread_join(src->thread, NULL);
-         src->thread = 0;
-      }
+      pthread_mutex_lock(&stask->lock);
 #endif
-      /*
-       * Flush this child source's flows while keeping ArgusOutputProcess open
-       * for any remaining child sources; ArgusCloseModeler(ArgusModel) sends
-       * the process-wide ARGUS_STOP record after ArgusCloseSource() finishes.
-       */
-      if (src->ArgusModel != NULL) {
-         ArgusModelerCleanUp(src->ArgusModel);
-         src->ArgusModel->ArgusOutputList = NULL;
-      }
-
-      err = ArgusCloseOneSource(src);
-      if (err < 0)
-         ret = -1;
+      stask->srcs[i] = NULL;
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&stask->lock);
+#endif
+      ArgusFinishSource(src);
    }
 
    if (stask->ArgusModel == ArgusModel)
@@ -1258,9 +1095,9 @@ ArgusCloseSource(struct ArgusSourceStruct *stask)
    ArgusCloseOneSource(stask);
 
 #ifdef ARGUSDEBUG
-   ArgusDebug (2, "%s(%p) done, returning %d\n", __func__, stask, ret);
+   ArgusDebug (2, "%s(%p) done\n", __func__, stask);
 #endif
-   return ret;
+   return 0;
 }
 
 void
@@ -1283,6 +1120,7 @@ ArgusDeleteSource(struct ArgusSourceStruct *src)
       }
 
 #if defined(ARGUS_THREADS)
+      pthread_cond_destroy(&src->cond);
       pthread_mutex_destroy(&src->lock);
 #endif
       ArgusFree (src);
@@ -1555,60 +1393,6 @@ getArgusDevice (struct ArgusSourceStruct *src)
  * 
 */
 
-int ArgusCheckPcapDevices(pcap_if_t *, char *);
-
-int
-ArgusCheckPcapDevices(pcap_if_t *alldevs, char *tok)
-{
-   int retn = 0;
-   pcap_if_t *d;
-
-   if (!(strncmp("all", tok, 3))) {
-      if (alldevs != NULL)
-         retn = 1;
-   } else {
-      for (d = alldevs; d != NULL; d = d->next) {
-         if (!strcmp(tok, d->name)) {
-            retn = 1;
-            break;
-         }
-      }
-   }
-   return(retn);
-}
-
-#ifdef CYGWIN
-static int
-__pcap_findalldevs(pcap_if_t **alldevsp, char *errbuf, const char *funcname)
-{
-   int severity = 0;
-   int retrycount = 5;
-   struct timespec t = {0, 100000000};
-   int retn = -1;
-
-   while (retrycount-- > 0 && retn == -1) {
-      if ((retn = pcap_findalldevs(alldevsp, errbuf)) == -1) {
-         if (severity != 0) {
-            ArgusLog (severity, "%s: pcap_findalldevs %s\n", funcname, errbuf);
-         }
-      }
-      if (retrycount == 1)
-         severity = LOG_INFO;
-      else if (retn == -1)
-         nanosleep(&t, NULL);
-   }
-   return (retn);
-}
-#else
-static inline int
-__pcap_findalldevs(pcap_if_t **alldevsp, char *errbuf,
-                   const char *funcname __attribute__((unused)))
-{
-   return pcap_findalldevs(alldevsp, errbuf);
-}
-#endif
-
-
 #define ARGUS_INTERFACE_TYPE   0x01
 
 struct ArgusMarInterfaceStruct *
@@ -1658,7 +1442,8 @@ struct ArgusAddressStruct {
                  struct sockaddr_dl *dl = (struct sockaddr_dl *) sa;
                  char *addr = (char *)&taddr->addr.l2addr;
                  taddr->type = IANA_AF_802;
-                 len = dl->sdl_alen;
+                  len = dl->sdl_alen;
+                  if ((size_t)len > sizeof(taddr->addr.l2addr)) { len = 0; break; }
                  memcpy(addr, LLADDR(dl), len);
                  break;
               }
@@ -1668,7 +1453,8 @@ struct ArgusAddressStruct {
                  struct sockaddr_ll *ll = (struct sockaddr_ll *) sa;
                  char *addr = (char *)&taddr->addr.l2addr;
                  taddr->type = IANA_AF_802;
-                 len = ll->sll_halen;
+                  len = ll->sll_halen;
+                  if ((size_t)len > sizeof(ll->sll_addr) || (size_t)len > sizeof(taddr->addr.l2addr)) { len = 0; break; }
                  bcopy(&ll->sll_addr, addr, len);
                  break;
               }
@@ -1694,7 +1480,7 @@ struct ArgusAddressStruct {
                  struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)dev_addr->addr;
                  struct sockaddr_in6 *mask6 = (struct sockaddr_in6 *)dev_addr->netmask;
                  char *addr = (char *)&taddr->addr.ipv6.addr;
-                 char *c = (char *)&mask6->sin6_addr.s6_addr;
+                  const unsigned char *c = mask6 ? mask6->sin6_addr.s6_addr : NULL;
                  unsigned char n = 0;
                  int i = 0, j = 0;
 
@@ -1702,7 +1488,7 @@ struct ArgusAddressStruct {
                  len = sizeof(sin6->sin6_addr.s6_addr);
                  bcopy((char *)sin6->sin6_addr.s6_addr, addr, len);
 
-                 while (i < 16) {
+                  while (c && i < 16) {
                     n = c[i];
                     while (n > 0) {
                       if (n & 1) j++;
@@ -1716,6 +1502,7 @@ struct ArgusAddressStruct {
               }
            }
            taddr->length = ((len + 3) / 4) + 1;
+           if (retn->length + taddr->length > UCHAR_MAX) break;
            bcopy(taddr, tptr, taddr->length * 4);
            tptr += taddr->length * 4;
            retn->length += taddr->length;
@@ -1779,9 +1566,10 @@ setArgusDevice (struct ArgusSourceStruct *src, char *cmd, int type, int mode)
 
    if (cmd && (strlen(cmd) > 0)) {
       struct ArgusDeviceStruct *device = NULL;
-      char *errbuf, *tok, *stok, *params = NULL;
+      char errbuf[PCAP_ERRBUF_SIZE], *tok, *stok, *params = NULL;
       char *saveptr = NULL, *ssaveptr = NULL;
-      pcap_if_t *alldevs = NULL, *d;
+      struct ArgusInterfaceList inventory = {0};
+      pcap_if_t *d;
       char *ptr = NULL;
       struct ArgusDeviceStruct *dev = NULL;
       int status = 0;
@@ -1806,19 +1594,7 @@ setArgusDevice (struct ArgusSourceStruct *src, char *cmd, int type, int mode)
          }
          ArgusPushFrontList(device->list, (struct ArgusListRecord *) dev, ARGUS_LOCK);
       } else {
-         if ((errbuf = (char *) ArgusMalloc (PCAP_ERRBUF_SIZE+1)) != NULL) {
-            if (type == ARGUS_LIVE_DEVICE) {
-               src->ArgusDeviceStr = strdup(cmd);
-               if (__pcap_findalldevs(&alldevs, errbuf, __func__) == -1)
-                  ArgusLog (LOG_INFO, "setArgusDevice: __pcap_findalldevs %s\n", errbuf);
-            } else {
-               /* forward slashes cause confusion later since they are assumed
-                * to separate srcid and inf.  Remove directory path elements.
-                */
-               src->ArgusDeviceStr = strdup(basename(cmd));
-            }
-            ArgusFree(errbuf);
-         }
+         src->ArgusDeviceStr = strdup(type == ARGUS_LIVE_DEVICE ? cmd : basename(cmd));
 
 // we need to parse this bad thing and construct the devices struct
 
@@ -1862,14 +1638,39 @@ setArgusDevice (struct ArgusSourceStruct *src, char *cmd, int type, int mode)
                         *sptr = '\0';
                   }
 
-                  if (!(strncmp("any", tok, 3))) {
-                     setArgusDevice (src, alldevs->name, ARGUS_LIVE_DEVICE, 0);
-                     break;
-                  } else
-                  if (!(strncmp("all", tok, 3))) {
-                     if (alldevs != NULL) {
-                        for (d = alldevs; d != NULL; d = d->next) {
-                           if (!(d->flags & PCAP_IF_LOOPBACK)) {
+                   if (!strcmp("any", tok)) {
+                      pcap_if_t *best = NULL;
+                      int best_rank = -1;
+                      if (!inventory.devices && argus_findalldevs(&inventory, errbuf) < 0)
+                         ArgusLog(LOG_ERR, "%s: %s", __func__, errbuf);
+                      for (d = inventory.devices; d; d = d->next) {
+                         int rank = !(d->flags & PCAP_IF_LOOPBACK);
+#ifdef PCAP_IF_UP
+                         if (d->flags & PCAP_IF_UP) rank += 4;
+                         if (d->flags & PCAP_IF_RUNNING) rank += 2;
+#endif
+                         if (rank > best_rank) { best = d; best_rank = rank; }
+                      }
+                      if (!best) ArgusLog(LOG_ERR, "%s: no network interfaces", __func__);
+                      tok = best->name;
+                   } else
+                   if (!strcmp("all", tok)) {
+#ifdef ARGUS_THREADS
+                      if (status == ARGUS_TYPE_IND) {
+                         src->ArgusMonitorAll = 1;
+                         free(src->ArgusAllDlt);
+                         free(src->ArgusAllSrcid);
+                         src->ArgusAllDlt = dlt ? strdup(dlt) : NULL;
+                         src->ArgusAllSrcid = srcid;
+                         srcid = NULL;
+                         break;
+                      }
+#endif
+                      if (!inventory.devices && argus_findalldevs(&inventory, errbuf) < 0)
+                         ArgusLog(LOG_ERR, "%s: %s", __func__, errbuf);
+                      if (inventory.devices != NULL) {
+                         for (d = inventory.devices; d != NULL; d = d->next) {
+                            if (status == ARGUS_TYPE_IND || !(d->flags & PCAP_IF_LOOPBACK)) {
                               if ((dev = (struct ArgusDeviceStruct *) ArgusCalloc(1, sizeof(*device))) == NULL)
                                  ArgusLog (LOG_ERR, "setArgusDevice ArgusCalloc %s\n", strerror(errno));
 
@@ -2022,8 +1823,7 @@ setArgusDevice (struct ArgusSourceStruct *src, char *cmd, int type, int mode)
       if (device != NULL)
          ArgusPushFrontList(src->ArgusDeviceList, (struct ArgusListRecord *) device, ARGUS_LOCK);
       
-      if (alldevs != NULL)
-         pcap_freealldevs(alldevs);
+      argus_freealldevs(&inventory);
    }
 
 #ifdef ARGUSDEBUG
@@ -2034,29 +1834,13 @@ setArgusDevice (struct ArgusSourceStruct *src, char *cmd, int type, int mode)
 void
 clearArgusDevice (struct ArgusSourceStruct *src)
 {
-   struct ArgusListStruct *list;
-   struct ArgusListRecord *retn;
-
-   if ((list = src->ArgusDeviceList) != NULL) {
-      while ((retn = ArgusPopFrontList(list, ARGUS_LOCK)) != NULL) {
-         struct ArgusDeviceStruct *device = (struct ArgusDeviceStruct *) retn;
-         if (device->list && device->list->count) {
-            struct ArgusListRecord *lrec;
-            while ((lrec = ArgusPopFrontList(device->list, ARGUS_LOCK)) != NULL) {
-               struct ArgusDeviceStruct *tdev = (struct ArgusDeviceStruct *) lrec;
-               if (tdev->name != NULL)
-                  free(tdev->name);
-               ArgusFree(lrec);
-            }
-         }
-
-         if (device->inf != NULL)
-            ArgusFree(device->inf);
-
-         if (device->name != NULL)
-            free(device->name);
-         ArgusFree(retn);
-      }
+   free(src->ArgusAllDlt);
+   free(src->ArgusAllSrcid);
+   src->ArgusAllDlt = src->ArgusAllSrcid = NULL;
+   src->ArgusMonitorAll = 0;
+   if (src->ArgusDeviceList && src->ArgusDeviceList->count) {
+      ArgusDeleteList(src->ArgusDeviceList, ARGUS_DEVICE_LIST);
+      src->ArgusDeviceList = ArgusNewList();
    }
 
 #ifdef ARGUSDEBUG
@@ -2672,7 +2456,7 @@ ArgusParseSourceID (struct ArgusSourceStruct *src, struct ArgusDeviceStruct *dev
             char inf[5] = {0,};
             if (dev && (dev->name != NULL)) {
                shortname_ethdev_unique(dev->name, inf, sizeof(inf),
-                                       src->ArgusDeviceList);
+                                       src->ArgusManagedInterface ? ArgusSourceTask->ArgusDeviceList : src->ArgusDeviceList);
                len = strlen(inf);
                bcopy(inf, &buf[slen], len);
                slen += len;
@@ -2735,22 +2519,20 @@ ArgusNewDump (struct ArgusSourceStruct *src, struct ArgusInterfaceStruct *inf)
    if ((retn = (struct ArgusDumpStruct *) ArgusCalloc (1, sizeof(*retn))) == NULL)
       ArgusLog (LOG_ERR, "ArgusNewDump: ArgusCalloc error %s\n", strerror(errno));
 
-   if (ArgusDumpTask != NULL)
-      bcopy(ArgusDumpTask, retn, sizeof(*retn)); 
-
    if (inf != NULL) {
       retn->ArgusPd = inf->ArgusPd;
+      retn->ArgusDumpPacket = ArgusDumpTask->ArgusDumpPacket;
+      retn->ArgusDumpPacketOnError = ArgusDumpTask->ArgusDumpPacketOnError;
+      retn->ArgusDumpPacketOnProtocol = ArgusDumpTask->ArgusDumpPacketOnProtocol;
+      retn->ppc = ArgusDumpTask->ppc;
 
       if (ArgusDumpTask->ArgusWriteOutPacketFile != NULL) {
          if (inf->ArgusDevice->name != NULL) {
-            char buf[MAXSTRLEN];
-            int len = strlen (ArgusDumpTask->ArgusWriteOutPacketFile);
-
-            bzero(buf, MAXSTRLEN);
-            bcopy(ArgusDumpTask->ArgusWriteOutPacketFile, buf, len);
-            buf[len++] = '.';
-  	    bcopy(inf->ArgusDevice->name, &buf[len], strlen(inf->ArgusDevice->name));
-            retn->ArgusWriteOutPacketFile = strdup(buf);
+            size_t len = strlen(ArgusDumpTask->ArgusWriteOutPacketFile) + strlen(inf->ArgusDevice->name) + 2;
+            retn->ArgusWriteOutPacketFile = malloc(len);
+            if (!retn->ArgusWriteOutPacketFile) ArgusLog(LOG_ERR, "%s: out of memory", __func__);
+            snprintf(retn->ArgusWriteOutPacketFile, len, "%s.%s",
+                     ArgusDumpTask->ArgusWriteOutPacketFile, inf->ArgusDevice->name);
          } else {
             retn->ArgusWriteOutPacketFile = strdup(ArgusDumpTask->ArgusWriteOutPacketFile);
          }
@@ -4967,504 +4749,299 @@ extern char * ArgusCreatePIDFile (struct ArgusSourceStruct *, char *, char *);
 extern char *ArgusPidFile;
 extern char *ArgusPidPath;
 
+static void
+ArgusDropCapturePrivileges(void)
+{
+   extern uid_t new_uid;
+   extern gid_t new_gid;
+   if (new_gid > 0 && setgid(new_gid) < 0)
+      ArgusLog(LOG_ERR, "%s: setgid: %s", __func__, strerror(errno));
+   if (setuid(new_uid > 0 ? new_uid : getuid()) < 0)
+      ArgusLog(LOG_ERR, "%s: setuid: %s", __func__, strerror(errno));
+}
 
-#define ARGUS_LAUNCHED      0x01
-#define ARGUS_INITED      0x02
-#define ARGUS_COMPLETE      0x04
+#ifdef ARGUS_THREADS
+struct ArgusSourceManager {
+   struct ArgusSourceStruct *task;
+   unsigned int count;
+};
 
-unsigned ArgusSourceCount = 0;
+static void
+ArgusPrepareCapture(struct ArgusSourceStruct *src)
+{
+   if (!ArgusInitSource(src)) {
+      /* Retry this known interface, without enumerating the host again. */
+      src->ArgusNextOpen = time(NULL) + 30;
+   } else {
+      src->status &= ~ARGUS_NOSOURCES;
+   }
+}
+
+/* Explicit sources and newly discovered interfaces use the same launch path. */
+static void
+ArgusAddSource(struct ArgusSourceManager *manager, struct ArgusDeviceStruct *dev,
+               const pcap_if_t *interface)
+{
+   struct ArgusSourceStruct *task = manager->task;
+   struct ArgusSourceStruct *src = ArgusCloneSource(task);
+   clearArgusDevice(src);
+   src->trans = task->trans;
+   src->type = task->type;
+   if (interface) {
+      src->ArgusManagedInterface = 1;
+      src->ArgusIfIndex = argus_interface_index(interface);
+      src->ArgusIfFlags = interface->flags;
+      dev = ArgusCalloc(1, sizeof(*dev));
+      if (!dev) ArgusLog(LOG_ERR, "%s: out of memory", __func__);
+      dev->type = ARGUS_LIVE_DEVICE;
+      dev->status = ARGUS_TYPE_IND;
+      dev->name = strdup(interface->name);
+      if (task->ArgusAllDlt) {
+         dev->dltname = strdup(task->ArgusAllDlt);
+#ifdef HAVE_PCAP_DATALINK_NAME_TO_VAL
+         dev->dlt = pcap_datalink_name_to_val(dev->dltname);
+#endif
+      }
+      if (!src->trans.hdr.type) {
+         /* An unconfigured sensor still needs a transport DSR to carry the
+          * four-byte interface ID in each independent worker's flows. */
+         unsigned int id = 0;
+         setArgusID(src, &id, sizeof(id), ARGUS_TYPE_INT);
+      }
+      if (task->ArgusAllSrcid) {
+         ArgusParseSourceID(src, dev, task->ArgusAllSrcid);
+      } else {
+         char inf[5];
+         if (shortname_ethdev_unique(dev->name, inf, sizeof(inf), task->ArgusDeviceList) < 0)
+            ArgusLog(LOG_ERR, "%s: cannot assign interface ID to %s", __func__, dev->name);
+         memcpy(src->trans.srcid.inf, inf, 4);
+         src->trans.hdr.argus_dsrvl8.qual |= ARGUS_TYPE_INTERFACE;
+         src->type |= ARGUS_TYPE_INTERFACE;
+      }
+      ArgusLog(LOG_INFO, "monitoring interface %s (index %u)", dev->name, src->ArgusIfIndex);
+   } else if (dev->trans.hdr.type) {
+      src->trans = dev->trans;
+      src->type = dev->idtype;
+   } else if (src->trans.hdr.type && (dev->idtype & ARGUS_TYPE_INTERFACE)) {
+      /* The global ID may be configured after the interface. */
+      memcpy(src->trans.srcid.inf, dev->trans.srcid.inf, sizeof(src->trans.srcid.inf));
+      src->type |= ARGUS_TYPE_INTERFACE;
+      src->trans.hdr.argus_dsrvl8.qual = src->type;
+   }
+   dev->trans = src->trans;
+   dev->idtype = src->type;
+   src->ArgusDeviceStr = strdup(dev->name);
+   ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *)dev, ARGUS_LOCK);
+   ArgusPrepareCapture(src);
+   pthread_mutex_lock(&task->lock);
+   task->srcs[manager->count++] = src;
+   pthread_mutex_unlock(&task->lock);
+}
+
+static void
+ArgusRetireInterface(void *context, unsigned int index, const char *name)
+{
+   struct ArgusSourceManager *manager = context;
+   for (unsigned int i = 0; i < manager->count; i++) {
+      struct ArgusSourceStruct *src = manager->task->srcs[i];
+      if (src->ArgusManagedInterface && ((index && src->ArgusIfIndex == index) ||
+            (name && !strcmp(src->ArgusDeviceStr, name))))
+         __atomic_store_n(&src->ArgusStopCapture, 1, __ATOMIC_RELEASE);
+   }
+}
+
+static int
+ArgusReapSources(struct ArgusSourceManager *manager)
+{
+   struct ArgusSourceStruct *task = manager->task;
+   int removed = 0;
+   for (unsigned int i = 0; i < manager->count;) {
+      struct ArgusSourceStruct *src = task->srcs[i];
+      if (!__atomic_load_n(&src->ArgusStopCapture, __ATOMIC_ACQUIRE)) {
+         i++;
+         continue;
+      }
+      pthread_mutex_lock(&task->lock);
+      task->srcs[i] = task->srcs[--manager->count];
+      task->srcs[manager->count] = NULL;
+      pthread_mutex_unlock(&task->lock);
+      if (ArgusFinishSource(src)) task->status |= ARGUS_SHUTDOWN;
+      removed = 1;
+   }
+   return removed;
+}
+
+static int
+ArgusRefreshInterfaces(struct ArgusSourceManager *manager)
+{
+   struct ArgusSourceStruct *task = manager->task;
+   struct ArgusInterfaceList next;
+   char error[PCAP_ERRBUF_SIZE];
+   if (argus_findalldevs(&next, error) < 0) {
+      ArgusLog(LOG_WARNING, "%s: %s", __func__, error);
+      return -1;
+   }
+   /* Publish the complete snapshot, including addresses of existing devices. */
+   pthread_mutex_lock(&task->lock);
+   for (unsigned int i = 0; i < manager->count; i++) {
+      struct ArgusSourceStruct *src = task->srcs[i];
+      if (!src->ArgusManagedInterface) continue;
+      pcap_if_t *d = next.devices;
+      while (d && strcmp(src->ArgusDeviceStr, d->name)) d = d->next;
+      /* libpcap also uses the original device name after activation. Reopen
+       * on rename or replacement, retaining the model on address/link changes. */
+      if (!d || src->ArgusIfIndex != argus_interface_index(d)) {
+         __atomic_store_n(&src->ArgusStopCapture, 1, __ATOMIC_RELEASE);
+      } else {
+         unsigned int previous = __atomic_exchange_n(&src->ArgusIfFlags, d->flags, __ATOMIC_RELEASE);
+         if (previous != d->flags) src->ArgusNextOpen = 0;
+
+         /* Keep the IPv4 network used by management records in step with the
+          * full IPv4/IPv6 address list. An unnumbered interface has no net. */
+         struct ArgusInterfaceStruct *inf = &src->ArgusInterface[0];
+         inf->ArgusLocalNet = inf->ArgusNetMask = 0;
+         for (pcap_addr_t *a = d->addresses; a; a = a->next) {
+            if (a->addr && a->addr->sa_family == AF_INET && a->netmask) {
+               unsigned int addr = ((struct sockaddr_in *)a->addr)->sin_addr.s_addr;
+               unsigned int mask = ((struct sockaddr_in *)a->netmask)->sin_addr.s_addr;
+               inf->ArgusLocalNet = ntohl(addr & mask);
+               inf->ArgusNetMask = ntohl(mask);
+               break;
+            }
+         }
+      }
+   }
+   argus_freealldevs(&task->ArgusInventory);
+   task->ArgusInventory = next;
+   pthread_mutex_unlock(&task->lock);
+#ifdef ARGUSDEBUG
+   ArgusDebug(3, "%s: updated interface flags and addresses", __func__);
+#endif
+   return 0;
+}
+
+static void
+ArgusAddDiscoveredInterfaces(struct ArgusSourceManager *manager)
+{
+   struct ArgusSourceStruct *task = manager->task;
+   for (pcap_if_t *d = task->ArgusInventory.devices; d; d = d->next) {
+      unsigned int i;
+#ifdef CYGWIN
+      if (!strcmp(d->name, "any")) continue;
+#endif
+      for (i = 0; i < manager->count; i++) {
+         struct ArgusSourceStruct *src = task->srcs[i];
+         if (!strcmp(src->ArgusDeviceStr, d->name)) break;
+         struct ArgusDeviceStruct *dev = (void *)src->ArgusDeviceList->start;
+         if (dev->list) {
+            struct ArgusDeviceStruct *member = (void *)dev->list->start;
+            while (member && strcmp(member->name, d->name)) member = (void *)member->nxt;
+            if (member) break;
+         }
+      }
+      if (i < manager->count) continue;
+      if (manager->count == ARGUS_MAXINTERFACE) {
+         ArgusLog(LOG_WARNING, "interface limit (%u) reached at %s", manager->count, d->name);
+         break;
+      }
+      ArgusAddSource(manager, NULL, d);
+   }
+}
+#endif
 
 void
-ArgusSourceProcess (struct ArgusSourceStruct *stask)
+ArgusSourceProcess(struct ArgusSourceStruct *task)
 {
-   struct timeval stv;
-#if defined(ARGUS_THREADS)
-   struct timeval tv, tvpbuf, *tvp = &tvpbuf;
-   struct timespec ttsbuf, *tts = &ttsbuf;
-#endif
-
-   if (stask != NULL) {
-#if defined(ARGUS_THREADS)
-      int ArgusThreadCount = 0;
-#endif
-      extern uid_t new_uid;
-      extern gid_t new_gid;
-
-      bzero(interfacetable, sizeof(interfacetable));
-
-      if (stask->ArgusRfileList != NULL) {
-         struct ArgusRfileStruct *rfile = (struct ArgusRfileStruct *) stask->ArgusRfileList->start;
-         int i, count = stask->ArgusRfileList->count;
-
-         if (setuid(getuid()) != 0)
-            ArgusLog (LOG_ERR, "ArgusInitSource: setuid %s\n",  strerror(errno));
-
-         if (stask->ArgusDeviceList)
-            clearArgusDevice(stask);
-         
-         for (i = 0; i < count; i++) {
-            stask->mode = rfile->mode;
-            setArgusDevice(stask, rfile->name, ARGUS_FILE_DEVICE, rfile->mode);
-            rfile = (struct ArgusRfileStruct *) rfile->nxt;
-         }
-       } else {
-         if (!(stask->ArgusDeviceList))
-            setArgusDevice (stask, "any", ARGUS_LIVE_DEVICE, 0);
-       }
-
-      if (stask->ArgusDeviceList) {
-#if defined(ARGUS_THREADS)
-         int i, count = stask->ArgusDeviceList->count;
-         ArgusThreadCount = 0;
-#endif
-
-#if defined(ARGUSDEBUG)
-         if (!(stask->ArgusReadingOffLine))
-            ArgusDebug(1, "%s started with %d device%s", __func__,
-                       stask->ArgusDeviceList->count,
-                       stask->ArgusDeviceList->count > 1 ? "s" : "");
-#endif
-
-         if (daemonflag)
-            if (getArguspidflag() && ((ArgusPidFile = ArgusCreatePIDFile (ArgusSourceTask, ArgusPidPath, ArgusProgramName)) == NULL))
-               ArgusLog (LOG_ERR, "daemon cannot create pid file");
-
-#if defined(ARGUS_THREADS)
-         for (i = 0; i < count; i++) {
-            struct ArgusDeviceStruct *device = (struct ArgusDeviceStruct *) ArgusPopFrontList(stask->ArgusDeviceList, ARGUS_LOCK);
-
-            if (device != NULL) {
-               struct ArgusSourceStruct *src = NULL;
-
-               src = ArgusCloneSource(stask);
-               clearArgusDevice(src);
-
-               if (device->trans.srcid.a_un.value != 0) {
-                  src->trans = device->trans;
-               } else {
-                  device->trans   = stask->trans;
-                  device->idtype  = stask->type;
-                  src->trans      = stask->trans;
-                  src->type       = stask->type;
-               }
-
-               ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *) device, ARGUS_LOCK);
-               stask->srcs[ArgusSourceCount++] = src;
-               src->ArgusDeviceStr = strdup(device->name);
-
-               lookup_interface(interfacetable, (const u_char *)device->name);
-
-               if (ArgusInitSource (src) > 0) {
-                  if (new_gid > 0) {
-                     if (setgid(new_gid) < 0)
-                        ArgusLog (LOG_ERR, "ArgusInitOutput: setgid error %s", strerror(errno));
-                  }
-                  if (new_uid > 0) {
-                     if (setuid(new_uid) < 0)
-                        ArgusLog (LOG_ERR, "ArgusInitOutput: setuid error %s", strerror(errno));
-                  }
-
-                  src->status |= ARGUS_LAUNCHED;
-                  if ((pthread_create(&src->thread, NULL, ArgusGetPackets, (void *) src)) != 0)
-                     ArgusLog (LOG_ERR, "ArgusNewEventProcessor() pthread_create error %s\n", strerror(errno));
-
-                  ArgusThreadCount++;
-               }
-            }
-         }
-#else
-         ArgusInitSource (stask);
-         if (new_gid > 0) {
-            if (setgid(new_gid) < 0)
-               ArgusLog (LOG_ERR, "ArgusInitOutput: setgid error %s", strerror(errno));
-         }
-         if (new_uid > 0) {
-            if (setuid(new_uid) < 0)
-               ArgusLog (LOG_ERR, "ArgusInitOutput: setuid error %s", strerror(errno));
-         }
-         ArgusGetPackets (stask);
-
-#endif /* ARGUS_THREADS */
+   if (!task) return;
+   if (task->ArgusRfileList) {
+      if (setuid(getuid()) < 0) ArgusLog(LOG_ERR, "%s: setuid: %s", __func__, strerror(errno));
+      clearArgusDevice(task);
+      for (struct ArgusRfileStruct *r = (void *)task->ArgusRfileList->start; r; r = (void *)r->nxt) {
+         task->mode = r->mode;
+         setArgusDevice(task, r->name, ARGUS_FILE_DEVICE, r->mode);
       }
-
-      gettimeofday (&stv, 0L);
-      stv.tv_sec += stask->ArgusInterfaceScanInterval;
-
-#if defined(ARGUS_THREADS)
-      do {
-         int pretn = 0, retn = 0, i;
-
-    /* 
-     * non-zero when the stask->srcs[] array needs to be
-     * compacted due to source removal
-     */
-         int source_closed;
-
-         if (stask->ArgusDeviceStr != NULL && !stask->ArgusReadingOffLine) {
-            gettimeofday (&tv, 0L);
-            if ((stv.tv_sec < tv.tv_sec) || ((stv.tv_sec  == tv.tv_sec) &&
-                                             (stv.tv_usec <= tv.tv_usec))) {
-//       OK, periodically look for new devices to be created.
-//       For laptops that may be the pflog0 device coming and going.
-
-               if (strstr(stask->ArgusDeviceStr, "all")) {
-                  pcap_if_t *ifap = NULL, *ifa = NULL;
-                  char *errbuf = NULL;
-
-                  if ((errbuf = (char *) ArgusMalloc (PCAP_ERRBUF_SIZE+1)) != NULL) {
-#if defined(HAVE_PCAP_FINDALLDEVS_NOCHECKS)
-                     if ((pretn = pcap_findalldevs_nochecks(&ifap, errbuf)) != 0)
-                        ArgusLog(LOG_INFO, "ArgusSourceProcess: pcap_findalldevs_nochecks error: %s\n", errbuf);
-#else
-                     if ((pretn = pcap_findalldevs(&ifap, errbuf)) != 0)
-                        ArgusLog(LOG_INFO, "ArgusSourceProcess: pcap_findalldevs error: %s\n", errbuf);
-#endif
-                     ArgusFree(errbuf);
-                  }
-
-//
-// First check that the interfaces we have open are there.
-// If not, mark for shutdown.
-//
-                  if ((pretn == 0) && (ArgusSourceCount > 0)) {
-                     for (i = 0; i < ArgusSourceCount; i++) {
-                        struct ArgusSourceStruct *src;
-                        int found = 0;
-
-                        if ((src = stask->srcs[i]) != NULL) {
-                           pthread_mutex_lock(&src->ArgusDeviceList->lock);
-                           struct ArgusDeviceStruct *device = (struct ArgusDeviceStruct *)ArgusPopFrontList(src->ArgusDeviceList, ARGUS_NOLOCK);
-
-                           for (ifa = ifap; ifa; ifa = ifa->next) {
-                              if (!strcmp(device->name, ifa->name))
-                                 found = 1;
-                           }
-                           if (!found) {
-                              src->status |= ARGUS_SHUTDOWN;
-                           }
-                           ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *) device, ARGUS_NOLOCK);
-                           pthread_mutex_unlock(&src->ArgusDeviceList->lock);
-                        }
-                     }
-                  }
-//
-// Next check to see if there are any interfaces we don't have ...
-//
-                  if (pretn == 0) {
-                     for (ifa = ifap; ifa; ifa = ifa->next) {
-                        if (!(ifa->flags & PCAP_IF_LOOPBACK)) {
-                           if (get_interface((const u_char *)ifa->name, interfacetable) == NULL) {
-                              int found = 0;
-
-                              if (stask->ArgusDeviceList->count) {
-#if defined(ARGUS_THREADS)
-                                 if (pthread_mutex_lock(&stask->ArgusDeviceList->lock) == 0) {
-                                    int i, count = stask->ArgusDeviceList->count;
-                                    int per_dev_count;
-                                 
-                                    if (count > 0) {
-                                       for (i = 0; i < count && !found; i++) {
-                                          struct ArgusDeviceStruct *device = (struct ArgusDeviceStruct *) ArgusPopFrontList(stask->ArgusDeviceList, ARGUS_NOLOCK);
-                                          if (device != NULL) {
-                                             if (!strcmp(device->name, ifa->name)) 
-                                                found = 1;
-                                             if (device->list && (per_dev_count = device->list->count)) {
-                                                int x;
-                                                for (x = 0; x < per_dev_count && !found; x++) {
-                                                   struct ArgusDeviceStruct *dev = (struct ArgusDeviceStruct *) ArgusPopFrontList(device->list, ARGUS_LOCK);
-                                                   if (!strcmp(dev->name, ifa->name))
-                                                      found = 1;
-                                                   ArgusPushBackList(device->list, (struct ArgusListRecord *) dev, ARGUS_LOCK);
-                                                }
-                                             }
-                                             ArgusPushBackList(stask->ArgusDeviceList, (struct ArgusListRecord *) device, ARGUS_NOLOCK);
-                                          }
-                                       }
-                                    }
-                                    pthread_mutex_unlock(&stask->ArgusDeviceList->lock);
-                                 }
-
-                                 if (found)
-                                    break;
-#endif
-                              }
-
-                              if (!found && (ArgusSourceCount > 0)) {
-                                 int i, per_dev_count;
-                                 for (i = 0; i < ArgusSourceCount && !found; i++) {
-                                    struct ArgusSourceStruct *src;
-                                    if ((src = stask->srcs[i]) != NULL) {
-                                       pthread_mutex_lock(&src->ArgusDeviceList->lock);
-                                       struct ArgusDeviceStruct *device;
-
-                                       device = (struct ArgusDeviceStruct *)ArgusPopFrontList(src->ArgusDeviceList, ARGUS_NOLOCK);
-                                       if (!strcmp(device->name, ifa->name)) 
-                                          found = 1;
-
-                                       if (device->list) {
-                                          int x;
-
-                                          pthread_mutex_lock(&device->list->lock);
-                                          per_dev_count = device->list->count;
-                                          for (x = 0; x < per_dev_count && !found; x++) {
-                                             struct ArgusDeviceStruct *dev = (struct ArgusDeviceStruct *) ArgusPopFrontList(device->list, ARGUS_NOLOCK);
-                                             if (!strcmp(dev->name, ifa->name)) 
-                                                found = 1;
-                                             ArgusPushBackList(device->list, (struct ArgusListRecord *) dev, ARGUS_NOLOCK);
-                                          }
-                                          pthread_mutex_unlock(&device->list->lock);
-                                       }
-                                       ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *) device, ARGUS_NOLOCK);
-                                       pthread_mutex_unlock(&src->ArgusDeviceList->lock);
-                                    }
-                                 }
-                              }
-
-                              if (!found) {
-                                 int type = ARGUS_LIVE_DEVICE, mode = 0, status = ARGUS_TYPE_IND;
-                                 struct ArgusDeviceStruct *dev = NULL;
-                                 char *srcid = NULL, *dlt = NULL, *sptr;
-                                 struct ArgusSourceStruct *src = NULL;
-
-                                 ArgusLog(LOG_INFO, "ArgusSourceProcess: new device: %s found\n", ifa->name);
-                                 src = ArgusCloneSource(stask);
-                                 clearArgusDevice(src);
-
-                                 setArgusDevice (src, ifa->name, ARGUS_LIVE_DEVICE, 0);
-
-                                 if (ArgusInitSource (src) > 0) {
-                                       if (new_gid > 0) {
-                                          if (setgid(new_gid) < 0)
-                                             ArgusLog (LOG_ERR, "ArgusInitOutput: setgid error %s", strerror(errno));
-                                       }
-                                       if (new_uid > 0) {
-                                          if (setuid(new_uid) < 0)
-                                             ArgusLog (LOG_ERR, "ArgusInitOutput: setuid error %s", strerror(errno));
-                                       }
-
-                                       src->status |= ARGUS_LAUNCHED;
-                                       if ((pthread_create(&src->thread, NULL, ArgusGetPackets, (void *) src)) != 0)
-                                          ArgusLog (LOG_ERR, "ArgusNewEventProcessor() pthread_create error %s\n", strerror(errno));
-                                       ArgusThreadCount++;
-                                 }
-
-                                 stask->srcs[ArgusSourceCount++] = src;
-
-                                 if ((sptr = strchr (stask->ArgusDeviceStr, '/')) != NULL)
-                                    srcid = sptr;
-
-                                 if ((dev = (struct ArgusDeviceStruct *) ArgusCalloc(1, sizeof(*dev))) == NULL)
-                                    ArgusLog (LOG_ERR, "setArgusDevice ArgusCalloc %s\n", strerror(errno));
-
-                                 dev->name = strdup(ifa->name);
-                                 dev->status = status;
-                                 dev->type = type;
-                                 dev->mode = mode;
-
-                                 if (dlt != NULL) {
-#if defined(HAVE_PCAP_DATALINK_NAME_TO_VAL)
-                                    dev->dlt = pcap_datalink_name_to_val(dlt);
-#endif
-                                    dev->dltname = strdup(dlt);
-                                 }
-
-                                 if (dev != NULL) {
-                                    struct ArgusSourceStruct *src = NULL;
-                        
-                                    if (srcid != NULL) {
-                                       int type = ArgusSourceTask->type;
-
-                                       ArgusParseSourceID (ArgusSourceTask, dev, srcid);
-                                       dev->trans = ArgusSourceTask->trans;
-                                       dev->idtype  = ArgusSourceTask->type;
-
-                                       ArgusSourceTask->type = type;
-
-                                    } else {
-                                       char inf[5] = {0,};
-                                       dev->trans = ArgusSourceTask->trans;
-                                       dev->idtype  = ArgusSourceTask->type;
-                                       if (dev && (dev->name != NULL)) {
-                                          shortname_ethdev_unique(dev->name, inf,
-                                                                  sizeof(inf),
-                                                                  ArgusSourceTask->ArgusDeviceList);
-
-                                          bcopy(inf, dev->trans.srcid.inf, 4);
-                                          dev->trans.hdr.argus_dsrvl8.qual |= ARGUS_TYPE_INTERFACE;
-                                          ArgusLog(LOG_INFO,
-                                                  "mapping interface name %s -> %s\n",
-                                                  dev->name, inf);
-                                       }
-                                    }
-
-                                    src = ArgusCloneSource(stask);
-                                    clearArgusDevice(src);
-                        
-                                    if (dev->trans.srcid.a_un.value != 0) {
-                                       src->trans = dev->trans;
-                                    } else {
-                                       dev->trans  = stask->trans;
-                                       dev->idtype = stask->type;
-                                       src->trans  = stask->trans;
-                                       src->type   = stask->type;
-                                    }
-                        
-                                    src->type    = dev->type;
-                        
-                                    if (ArgusInitSource (src) > 0) {
-                                       if (new_gid > 0) {
-                                          if (setgid(new_gid) < 0)
-                                             ArgusLog (LOG_ERR, "ArgusInitOutput: setgid error %s", strerror(errno));
-                                       }
-                                       if (new_uid > 0) {
-                                          if (setuid(new_uid) < 0)
-                                             ArgusLog (LOG_ERR, "ArgusInitOutput: setuid error %s", strerror(errno));
-                                       }
-                        
-                                       src->status |= ARGUS_LAUNCHED;
-                                       if ((pthread_create(&src->thread, NULL, ArgusGetPackets, (void *) src)) != 0)
-                                          ArgusLog (LOG_ERR, "ArgusNewEventProcessor() pthread_create error %s\n", strerror(errno));
-                                       ArgusThreadCount++;
-                                    }
-
-                                    stask->srcs[ArgusSourceCount++] = src;
-                                    ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *) dev, ARGUS_LOCK);
-                                 }
-                              }
-
-                              lookup_interface(interfacetable, (const u_char *)ifa->name);
-#ifdef ARGUSDEBUG
-                              ArgusDebug (2, "ArgusSourceProcess: Adding Interface %s\n", ifa->name);
-#endif
-                           } else {
-                           }
-                        }
-                     }
-                  }
-                  if (ifap != NULL)
-                     pcap_freealldevs(ifap);
-               }
-               gettimeofday (&stv, 0L);
-               stv.tv_sec += stask->ArgusInterfaceScanInterval;
-            }
-         }
-         if ((retn = pthread_mutex_lock(&stask->lock))) {
-            switch (retn) {
-               case EINVAL:
-                  ArgusLog(LOG_ERR, "ArgusSourceProcess: pthread_mutex_lock() error EINVAL\n");
-                  break;
-               case EDEADLK:
-                  ArgusLog(LOG_ERR, "ArgusSourceProcess: pthread_mutex_lock() error EDEADLK\n");
-                  break;
-            }
-         }
-
-         gettimeofday (tvp, 0L);
-
-         tts->tv_sec  = tvp->tv_sec + 0;
-         tts->tv_nsec = (tvp->tv_usec * 1000) + 250000000;
-         if (tts->tv_nsec >= 1000000000) {
-            tts->tv_sec++;
-            tts->tv_nsec -= 1000000000;
-         }
-         if ((retn = pthread_cond_timedwait(&stask->cond, &stask->lock, tts))) {
-            switch (retn) {
-               case EINVAL:
-                  ArgusLog(LOG_WARNING, "ArgusSourceProcess: pthread_cond_timedwait() error EINVAL\n");
-                  break;
-               case ETIMEDOUT:
-                  break;
-            }
-         }
-
-         for (source_closed = 0, i = 0; i < ArgusSourceCount; i++) {
-            struct ArgusSourceStruct *src = stask->srcs[i];
-
-            if (src != NULL) {
-               if (src->status & ARGUS_SHUTDOWN) {
-                  pthread_t thread = 0;
-                  if (src->status & ARGUS_LAUNCHED) {
-                     if (src->eNflag == 0)
-                        stask->status |= ARGUS_SHUTDOWN;
-
-                     if ((thread = src->thread) != 0) {
-                        /* Prevent ArgusCloseModeler from stopping the output
-                         * process
-                         */
-                        if (src->ArgusModel)
-                           src->ArgusModel->ArgusOutputList = NULL;
-                     }
-                  }
-
-                  pthread_mutex_lock(&src->ArgusDeviceList->lock);
-                  struct ArgusDeviceStruct *device = (struct ArgusDeviceStruct *)ArgusPopFrontList(src->ArgusDeviceList, ARGUS_NOLOCK);
-                  delete_interface((const u_char *) device->name);
-                  ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *) device, ARGUS_NOLOCK);
-                  pthread_mutex_unlock(&src->ArgusDeviceList->lock);
-
-                  ArgusCloseOneSource(src);
-                  stask->srcs[i] = NULL;
-                  if (thread != 0) {
-                     ArgusThreadCount--;
-#ifdef ARGUSDEBUG
-                     ArgusDebug (2, "ArgusSourceProcess: ArgusGetPackets[%d] done ... thread count %d\n", i, ArgusThreadCount);
-#endif
-                  }
-                  source_closed++;
-
-                  if (stask->srcs[i])
-                     src->status &= ~(ARGUS_SHUTDOWN | ARGUS_LAUNCHED);
-                  else
-                     ArgusFree(src);
-
-               } else {
-                  if (!(src->status & (ARGUS_LAUNCHED | ARGUS_NOSOURCES))) {
-                     if (ArgusInitSource (src) > 0) {
-                        if (new_gid > 0) {
-                           if (setgid(new_gid) < 0)
-                              ArgusLog (LOG_ERR, "ArgusInitOutput: setgid error %s", strerror(errno));
-                        }
-                        if (new_uid > 0) {
-                           if (setuid(new_uid) < 0)
-                              ArgusLog (LOG_ERR, "ArgusInitOutput: setuid error %s", strerror(errno));
-                        }
-
-                        src->status |= ARGUS_LAUNCHED;
-                        if ((pthread_create(&src->thread, NULL, ArgusGetPackets, (void *) src)) != 0)
-                           ArgusLog (LOG_ERR, "%s() pthread_create error %s\n", __func__, strerror(errno));
-                        ArgusThreadCount++;
-                     }
-                  }
-               }
-            }
-         }
-
-         /* Compact the source array if one or more sources were closed */
-         if (source_closed) {
-#ifdef ARGUSDEBUG
-            ArgusDebug(2, "%s: compacting stask array\n", __func__);
-#endif
-            /* remove any empty entries from the end */
-            while ((ArgusSourceCount > 0) && (stask->srcs[ArgusSourceCount-1] == NULL))
-               ArgusSourceCount--;
-
-            for (i = 0; i < ArgusSourceCount; i++) {
-               if (stask->srcs[i] == NULL) {
-                  /* swap this empty entry with the last entry */
-                  stask->srcs[i] = stask->srcs[ArgusSourceCount-1];
-                  stask->srcs[ArgusSourceCount-1] = NULL;
-                  ArgusSourceCount--;
-               }
-            }
-         }
-
-         if (stask->ArgusRfileList && ArgusSourceCount == 0)
-            stask->status |= ARGUS_SHUTDOWN;
-
-         pthread_mutex_unlock(&stask->lock);
-      } while (!(stask->status & ARGUS_SHUTDOWN));
-#endif /* ARGUS_THREADS */
+   } else if (!task->ArgusDeviceList || (!task->ArgusDeviceList->count && !task->ArgusMonitorAll)) {
+      setArgusDevice(task, "any", ARGUS_LIVE_DEVICE, 0);
    }
+   if (daemonflag && getArguspidflag() && !(ArgusPidFile = ArgusCreatePIDFile(task, ArgusPidPath, ArgusProgramName)))
+      ArgusLog(LOG_ERR, "daemon cannot create pid file");
+
+#ifdef ARGUS_THREADS
+   struct ArgusSourceManager manager = { .task = task };
+   int monitor = -1, refresh = task->ArgusMonitorAll, inventory_valid = 0;
+   time_t next_scan = 0;
+   if (task->ArgusMonitorAll) {
+      /* Subscribe first: changes during startup are queued by the kernel. */
+      monitor = ArgusOpenInterfaceMonitor();
+      if (monitor < 0)
+         ArgusLog(LOG_INFO, "interface notifications unavailable (%s); using interface scans", strerror(errno));
+   }
+   if (task->ArgusDeviceList->count > ARGUS_MAXINTERFACE)
+      ArgusLog(LOG_ERR, "too many configured sources (maximum %d)", ARGUS_MAXINTERFACE);
+   struct ArgusDeviceStruct *dev;
+   while ((dev = (void *)ArgusPopFrontList(task->ArgusDeviceList, ARGUS_LOCK)))
+      ArgusAddSource(&manager, dev, NULL);
+
+   int startup = 1;
+   while (!(task->status & ARGUS_SHUTDOWN)) {
+      time_t now = time(NULL);
+      if (task->ArgusMonitorAll && (refresh || (next_scan && now >= next_scan))) {
+         int failed = ArgusRefreshInterfaces(&manager);
+         next_scan = (failed || monitor < 0) ? now + task->ArgusInterfaceScanInterval : 0;
+         inventory_valid = !failed;
+         refresh = inventory_valid;
+      }
+      int removed = ArgusReapSources(&manager);
+      if (task->status & ARGUS_SHUTDOWN) break;
+      if (inventory_valid && (refresh || removed))
+         ArgusAddDiscoveredInterfaces(&manager);
+      refresh = 0;
+      if (startup) {
+         ArgusDropCapturePrivileges();
+         startup = 0;
+      }
+      if (task->ArgusRfileList && !manager.count) break;
+      for (unsigned int i = 0; i < manager.count; i++) {
+         struct ArgusSourceStruct *src = task->srcs[i];
+         if (src->thread) continue;
+         if (!src->ArgusModel && src->ArgusManagedInterface && now >= src->ArgusNextOpen) {
+            dev = (void *)src->ArgusDeviceList->start;
+            if (!(dev->status & ARGUS_DONT_OPEN)) {
+               pthread_mutex_lock(&task->lock);
+               ArgusPrepareCapture(src);
+               pthread_mutex_unlock(&task->lock);
+            }
+         }
+         if (src->ArgusModel) {
+            int error = pthread_create(&src->thread, NULL, ArgusGetPackets, src);
+            if (error) ArgusLog(LOG_ERR, "%s: pthread_create: %s", __func__, strerror(error));
+         } else if (task->ArgusRfileList) {
+            __atomic_store_n(&src->ArgusStopCapture, 1, __ATOMIC_RELEASE);
+         }
+      }
+      /* The timeout is for worker completion and shutdown only. */
+      struct pollfd wait = { .fd = monitor, .events = POLLIN };
+      int ready = poll(&wait, 1, 250);
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready < 0) ArgusLog(LOG_ERR, "%s: poll: %s", __func__, strerror(errno));
+      if (ready > 0) {
+         refresh = ArgusReadInterfaceChanges(monitor, ArgusRetireInterface, &manager);
+         if (refresh < 0 || (wait.revents & (POLLHUP | POLLNVAL)) ||
+             ((wait.revents & POLLERR) && !refresh)) {
+            ArgusLog(LOG_WARNING, "interface notification socket failed; using interface scans");
+            close(monitor);
+            monitor = -1;
+            refresh = 1;
+         }
+      }
+   }
+   if (monitor >= 0) close(monitor);
+   if (task->status & ARGUS_SHUTDOWN) ArgusShutDownFlag = 1;
+#else
+   ArgusInitSource(task);
+   ArgusDropCapturePrivileges();
+   ArgusGetPackets(task);
+#endif
 }
 
 void *
@@ -5670,7 +5247,7 @@ ArgusGetPackets (void *arg)
                                                    noerror = 0;
                                              } else {
 #ifdef ARGUSDEBUG
-                                                ArgusDebug (9, "ArgusGetPackets: pcap_dispatch() interface %s %d up\n", src->ArgusInterface[i].ArgusDevice, up);
+                                                 ArgusDebug (9, "ArgusGetPackets: pcap_dispatch() interface %s %d up\n", src->ArgusInterface[i].ArgusDevice->name, up);
 #endif
                                              }
                                              break;
@@ -5754,7 +5331,8 @@ ArgusGetPackets (void *arg)
 #endif
                      }
 
-                  } while (noerror && (src->eNflag != 0) && (!(ArgusShutDownFlag)));
+                  } while (noerror && (src->eNflag != 0) && !ArgusShutDownFlag &&
+                           !__atomic_load_n(&src->ArgusStopCapture, __ATOMIC_ACQUIRE));
                
                } else {
                   long ioffset = 0, offset = 0;
@@ -5894,7 +5472,7 @@ ArgusGetPackets (void *arg)
    ArgusDebug (4, "ArgusGetPackets () returning\n");
 #endif
 
-   if (src != NULL) src->status |= ARGUS_SHUTDOWN;
+   if (src != NULL) __atomic_store_n(&src->ArgusStopCapture, 1, __ATOMIC_RELEASE);
    pthread_exit(retn);
 #endif /* ARGUS_THREADS */
 
@@ -6118,6 +5696,16 @@ ArgusGetInterfaceStatus (struct ArgusSourceStruct *src)
    if (ArgusShutDownFlag)
       return;
 
+#if defined(PCAP_IF_UP) && !defined(CYGWIN)
+   if (src && src->ArgusManagedInterface) {
+      struct ArgusInterfaceStruct *inf = &src->ArgusInterface[0];
+      unsigned int flags = __atomic_load_n(&src->ArgusIfFlags, __ATOMIC_ACQUIRE);
+      inf->ifr.ifr_flags = (flags & PCAP_IF_UP) ? IFF_UP : 0;
+      setArgusInterfaceStatus(src, !!(flags & PCAP_IF_UP));
+      if (inf->ArgusPd) pcap_stats(inf->ArgusPd, &inf->ArgusStat);
+      return;
+   }
+#endif
    if (src && src->ArgusDeviceList) {
 #if defined(ARGUS_THREADS)
       if (pthread_mutex_lock(&src->ArgusDeviceList->lock) == 0) {

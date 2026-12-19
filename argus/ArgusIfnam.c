@@ -110,20 +110,28 @@ shortname_ethdev_check(char *ifnam, struct ArgusListStruct *ArgusDeviceList)
    pthread_mutex_lock(&ArgusDeviceList->lock);
 #endif
    dev = (struct ArgusDeviceStruct *)ArgusDeviceList->start;
-   if (dev) {
-      for (; dev; dev = (struct ArgusDeviceStruct *)dev->nxt) {
-         size_t ifnamlen = strlen(ifnam);
-
-         if (!memcmp(ifnam, dev->trans.srcid.inf,
-                     ifnamlen < __NAMELENGTH ? ifnamlen : __NAMELENGTH)) {
-            /* oops, this name is already on the list */
+   for (; dev; dev = (struct ArgusDeviceStruct *)dev->nxt) {
+      if (!memcmp(ifnam, dev->trans.srcid.inf, __NAMELENGTH)) {
+         ret = -1;
+         break;
+      }
+   }
+#if defined(ARGUS_THREADS)
+   pthread_mutex_unlock(&ArgusDeviceList->lock);
+   /* Running independent workers own their devices after startup. Reserve
+    * those four-byte IDs when assigning a name to a hot-plugged interface. */
+   if (!ret && ArgusSourceTask && ArgusSourceTask->ArgusDeviceList == ArgusDeviceList &&
+       ArgusSourceTask->ArgusMonitorAll) {
+      pthread_mutex_lock(&ArgusSourceTask->lock);
+      for (int i = 0; i < ARGUS_MAXINTERFACE; i++) {
+         struct ArgusSourceStruct *src = ArgusSourceTask->srcs[i];
+         if (src && !memcmp(ifnam, src->trans.srcid.inf, __NAMELENGTH)) {
             ret = -1;
             break;
          }
       }
-    }
-#if defined(ARGUS_THREADS)
-   pthread_mutex_unlock(&ArgusDeviceList->lock);
+      pthread_mutex_unlock(&ArgusSourceTask->lock);
+   }
 #endif
    return ret;
 }
@@ -133,14 +141,12 @@ int
 shortname_ethdev_unique(char *in, char *out, size_t outlen,
                         struct ArgusListStruct *ArgusDeviceList)
 {
-   unsigned count = 0;
-   int done = 0;
-   int ret = 0;
+   int ret;
    char *incopy;
    size_t inlen;
 
    /* Really only needed for Windows Transport Names */
-   while (*in && !isalpha((int)*in))
+   while (*in && !isalpha((unsigned char)*in))
       in++;
 
    incopy = strdup(in);
@@ -148,7 +154,7 @@ shortname_ethdev_unique(char *in, char *out, size_t outlen,
       return -1;
 
    inlen = strlen(incopy);
-   while (inlen > 0 && !isalnum((int)incopy[inlen-1]))
+   while (inlen > 0 && !isalnum((unsigned char)incopy[inlen-1]))
       incopy[--inlen] = '\0';
 
    ret = shortname_ethdev(incopy, out, outlen);
@@ -157,13 +163,18 @@ shortname_ethdev_unique(char *in, char *out, size_t outlen,
    if (ret < 0)
       return ret;
 
-   do {
-      ret = shortname_ethdev_check(out, ArgusDeviceList);
-      if (++count < 25 && ret < 0)
-         __shortname_next(out);
-      else
-         done = 1;
-   } while (!done);
+   for (unsigned i = 0; out[0] && i < 26; i++) {
+      if (!shortname_ethdev_check(out, ArgusDeviceList)) return 0;
+      __shortname_next(out);
+   }
 
-   return ret;
+   for (unsigned i = 0; i <= 0xfff; i++) {
+      char candidate[__NAMELENGTH + 1];
+      snprintf(candidate, sizeof(candidate), "i%03x", i);
+      if (!shortname_ethdev_check(candidate, ArgusDeviceList)) {
+         memcpy(out, candidate, __NAMELENGTH);
+         return 0;
+      }
+   }
+   return -ENOSPC;
 }
