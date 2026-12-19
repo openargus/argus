@@ -65,6 +65,8 @@
 #include <stdio.h>
 
 #include <sys/time.h>
+#include <time.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <net/if.h>
 
@@ -105,8 +107,6 @@ static int fsnaplen;
 
 #define JMP(c) ((c)|NFF_JMP|NFF_K)
 
-#define ARGUSFORKFILTER   1
-
 static u_int off_nl = 0;
 
 static int alloc_reg(void);
@@ -132,10 +132,6 @@ static struct ablock *new_block(int);
 static struct slist *new_stmt(int);
 static struct ablock *Argusgen_retblk(int);
 static void syntax(void);
-
-#if defined(ARGUSFORKFILTER)
-static void deadman(pid_t);
-#endif
 
 static void backpatch(struct ablock *, struct ablock *);
 static void merge(struct ablock *, struct ablock *);
@@ -188,7 +184,6 @@ static u_int net_mask(u_int *);
 #endif
 
 extern void ArgusLog (int, char *, ...);
-extern float RaDeltaFloatTime (struct timeval *, struct timeval *);
 
 static void *
 newchunk(u_int n)
@@ -289,278 +284,149 @@ Argusgen_retblk(int v)
 }
 
 
-#if defined(ARGUSFORKFILTER)
-
-static void
-deadman(pid_t pid)
+static int64_t
+ArgusFilterTimeMillis(void)
 {
-// extern struct ArgusParserStruct *ArgusParser;
-   char *errormsg = "ERROR: compiler timed out";
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile deadman() %s\n", errormsg);
-#endif
-   kill(pid, SIGTERM);
-
-/*
-   if (ArgusParser->ArgusFilterFiledes[1] != -1) {
-      if ((len = write (ArgusParser->ArgusFilterFiledes[1], errormsg, strlen(errormsg))) < 0)
-         ArgusLog (LOG_ERR, "ArgusFilterCompile: write retn %s\n", strerror(errno));
-      if ((len = read (ArgusParser->ArgusControlFiledes[0], &response, 1)) < 0)
-         ArgusLog (LOG_ERR, "ArgusFilterCompile: read retn %s\n", strerror(errno));
-   } else
-*/
-   ArgusLog (LOG_INFO, errormsg);
+   struct timespec now;
+   if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+      return -1;
+   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-#endif
-
-static void
-syntax()
+/* A pipe read can return only part of a valid instruction array. Use one
+ * deadline for the header and body; never install a partial program. */
+static int
+ArgusReadFilterBytes(int fd, void *data, size_t size, int64_t deadline)
 {
-   extern struct ArgusParserStruct *ArgusParser;
-   char response, *errormsg = "SYNTAX ERROR: filter expression";
-   int len;
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile syntax() %s\n", errormsg);
-#endif
-
-   if (ArgusParser->ArgusFilterFiledes[1] != -1) {
-      if ((len = write (ArgusParser->ArgusFilterFiledes[1], errormsg, 4)) < 0)
-         ArgusLog (LOG_ERR, "ArgusFilterCompile: write retn %s\n", strerror(errno));
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile () syntax error routine wrote %d bytes of error message\n", len);
-#endif
-
-      if ((len = read (ArgusParser->ArgusControlFiledes[0], &response, 1)) < 0)
-         ArgusLog (LOG_ERR, "ArgusFilterCompile: read retn %s\n", strerror(errno));
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile () syntax error routine read %d bytes of response\n", len);
-#endif
-
-   } else
-      ArgusLog (LOG_ERR, errormsg);
-
-   exit (1);
+   unsigned char *next = data;
+   struct pollfd pipefd = {.fd = fd, .events = POLLIN};
+   while (size) {
+      int64_t now = ArgusFilterTimeMillis();
+      if (now < 0)
+         return -1;
+      int remaining = now < deadline ? (int)(deadline - now) : 0;
+      int ready = remaining ? poll(&pipefd, 1, remaining) : 0;
+      if (ready == 0) {
+         errno = ETIMEDOUT;
+         return -1;
+      }
+      ssize_t n = ready < 0 ? -1 : read(fd, next, size);
+      if (n < 0 && errno == EINTR)
+         continue;
+      if (n <= 0) {
+         if (n == 0)
+            errno = EPIPE;
+         return -1;
+      }
+      next += n;
+      size -= n;
+   }
+   return 0;
 }
 
+static int
+ArgusReceiveFilterProgram(int fd, struct nff_program *program)
+{
+   const int timeout_ms = 1500;
+   int64_t start = ArgusFilterTimeMillis();
+   int64_t deadline = start + timeout_ms;
+   unsigned int count;
+   if (start < 0 || ArgusReadFilterBytes(fd, &count, sizeof(count), deadline) < 0)
+      return -1;
+   if (!count)
+      return 0;
+
+   program->bf_insns = calloc(count, sizeof(*program->bf_insns));
+   if (!program->bf_insns)
+      return -1;
+   program->bf_len = count;
+   return ArgusReadFilterBytes(fd, program->bf_insns, count * sizeof(*program->bf_insns), deadline);
+}
+
+/* Only the compiler subprocess runs the parser and code generator. */
+enum { ARGUS_FILTER_SYNTAX_EXIT = 2 };
+static void
+syntax(void)
+{
+   _exit(ARGUS_FILTER_SYNTAX_EXIT);
+}
+
+static void
+ArgusWriteFilterBytes(int fd, const void *data, size_t size)
+{
+   const unsigned char *next = data;
+   while (size) {
+      ssize_t n = write(fd, next, size);
+      if (n < 0 && errno == EINTR)
+         continue;
+      if (n <= 0)
+         _exit(EXIT_FAILURE);
+      next += n;
+      size -= n;
+   }
+}
 
 char *
 ArgusFilterCompile(struct nff_program *program, char *buf, int optimize)
 {
    extern int argus_n_errors;
-   char *retn = NULL;
-   int len;
+   struct nff_program result = {0};
+   int fds[2], status;
+   pid_t pid, waited;
 
-#if defined(ARGUSFORKFILTER)
-   extern struct ArgusParserStruct *ArgusParser;
-   int width, status = 0;
-   char response;
-   pid_t pid;
-
-   if ((pipe (ArgusParser->ArgusFilterFiledes)) < 0)
-      ArgusLog (LOG_ERR, "pipe %s", strerror(errno));
-   if ((pipe (ArgusParser->ArgusControlFiledes)) < 0)
-      ArgusLog (LOG_ERR, "pipe %s", strerror(errno));
+   if (pipe(fds) < 0)
+      return NULL;
 
    if ((pid = fork()) == 0) {
-#endif
+      int count = 0;
+      close(fds[0]);
       fsnaplen = 96;
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile () calling argus_lex_init(%s)\n", buf);
-#endif
       argus_lex_init(buf ? buf : "");
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile () calling argus_parse()\n");
-#endif
-      argus_parse();
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile () argus_parse() done\n");
-#endif
-      if (argus_n_errors) {
-         retn = "SYNTAX ERROR: in filter expression";
-         len = strlen(retn);
-
-#if defined(ARGUSDEBUG)
-         ArgusDebug (4, "ArgusFilterCompile syntax() %s\n", retn);
-#endif  
-       } else {
-         if (root == NULL)
-            root = Argusgen_retblk(fsnaplen);
-
-         if (optimize)
-            Argusnff_optimize(&root);
-
-         if (!(root == NULL || (root->s.code == (NFF_RET|NFF_K) && root->s.data.k == 0))) {
-            program->bf_insns = Argusicode_to_fcode(root, &len);
-            program->bf_len = len;
-            freechunks();
-
-            retn = (char *)&program->bf_len;
-
-         } else {
-            ArgusLog (LOG_ALERT, "ArgusFilterCompile: expression rejects all records");
-            retn = NULL;
-            len = 0;
-         }
-      }
-
-#if defined(ARGUSFORKFILTER)
-         if ((len = write (ArgusParser->ArgusFilterFiledes[1], retn, sizeof(program->bf_len))) < 0)
-            ArgusLog (LOG_ERR, "ArgusFilterCompile: write retn %s\n", strerror(errno));
-#if defined(ARGUSDEBUG)
-         ArgusDebug (4, "ArgusFilterCompile () wrote %d bytes of program header", len);
-#endif
-      if (!(argus_n_errors)) {
-         if (program->bf_len > 0) {
-            if ((len = write (ArgusParser->ArgusFilterFiledes[1], program->bf_insns, program->bf_len * sizeof(*program->bf_insns))) < 0)
-               ArgusLog (LOG_ERR, "ArgusFilterCompile: write filter retn %s", strerror(errno));
-#if defined(ARGUSDEBUG)
-            ArgusDebug (4, "ArgusFilterCompile () wrote %d bytes of program body", len);
-#endif
-         }
-      }
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile () waiting for response from requestor");
-#endif
-      if ((len = read (ArgusParser->ArgusControlFiledes[0], &response, 1)) < 0)
-         ArgusLog (LOG_ERR, "ArgusFilterCompile: read retn %s\n", strerror(errno));
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile () received response");
-#endif
-      _exit(EXIT_SUCCESS);
-
-   } else {
-      struct timeval wait, now, then;
-      float deltatime = 0.0;
-      fd_set readmask;
-
-      gettimeofday(&now, NULL);
-      then = now;
-
-      wait.tv_sec  = 0;
-      wait.tv_usec = 500000;
-
-      FD_ZERO (&readmask);
-      FD_SET (ArgusParser->ArgusFilterFiledes[0], &readmask);
-      width = ArgusParser->ArgusFilterFiledes[0] + 1;
-
-#if defined(ARGUSDEBUG)
-      ArgusDebug (4, "ArgusFilterCompile () waiting for filter process %d on pipe %d\n", pid, ArgusParser->ArgusFilterFiledes[0]);
-#endif
-
-#define ARGUS_COMPILER_TIMEOUT  1.5
-
-      while (((deltatime = RaDeltaFloatTime(&now, &then)) <= ARGUS_COMPILER_TIMEOUT) && (select (width, &readmask, NULL, NULL, &wait) >= 0)) {
-         if (deltatime >= ARGUS_COMPILER_TIMEOUT) {
-            deadman(pid);
-            retn = "TI";
-
-         } else {
-            if (FD_ISSET (ArgusParser->ArgusFilterFiledes[0], &readmask)) {
-               if ((len = read (ArgusParser->ArgusFilterFiledes[0], &program->bf_len, sizeof(program->bf_len))) > 0) {
-                  if ((!(strstr ((char *)&program->bf_len, "ERR"))) && (!(strstr ((char *)&program->bf_len, "SYN")))) {
-#if defined(ARGUSDEBUG)
-                     ArgusDebug (4, "ArgusFilterCompile () read filter length %d\n", program->bf_len);
-#endif
-                     if (program->bf_len > 0) {
-                        if ((program->bf_insns = (void *) calloc (program->bf_len, sizeof(*program->bf_insns))) != NULL) {
-                           if ((len = read (ArgusParser->ArgusFilterFiledes[0], program->bf_insns, (program->bf_len * sizeof(*program->bf_insns)))) > 0) {
-#if defined(ARGUSDEBUG)
-                              ArgusDebug (4, "ArgusFilterCompile () read filter body %d\n", len);
-#endif
-                              retn = 0;
-                              status++;
-                           }
-                        } else
-                           ArgusLog(LOG_ERR, "ArgusFilterCompile: calloc error %s\n", strerror(errno));
-                     } else {
-                        status++;
-#if defined(ARGUSDEBUG)
-                        ArgusDebug (4, "ArgusFilterCompile () no filter body %d\n", len);
-#endif
-                     }
-
-                  } else {
-                     if ((strstr ((char *)&program->bf_len, "SYN")))
-                       retn = "SY";
-                     else
-                       retn = "ER";
-#if defined(ARGUSDEBUG)
-                     ArgusDebug (4, "ArgusFilterCompile () received Error from compiler\n");
-#endif
-                  }
-               }
-            }
-         }
-
-         if (status || (retn != NULL))
-            break;
-
-         FD_SET (ArgusParser->ArgusFilterFiledes[0], &readmask);
-         width = ArgusParser->ArgusFilterFiledes[0] + 1; 
-
-         wait.tv_sec  = 0; 
-         wait.tv_usec = 200000;
-
-         gettimeofday(&now, NULL);
-      }
-
-      if (!status) {
-         len = waitpid(pid, &status, WNOHANG);
-         if ((len == pid)  || (len == -1)) {
-#if defined(ARGUSDEBUG)
-            ArgusDebug (4, "ArgusFilterCompile () filter process %d terminated\n", pid);
-
-            if (WIFEXITED(status)) {
-               ArgusDebug (4, "ArgusFilterCompile () child %d exited %d\n", pid, WEXITSTATUS(status));
-            } else 
-            if (WIFSIGNALED(status)) {
-               ArgusDebug (4, "ArgusFilterCompile () child %d signaled %d\n", pid, WTERMSIG(status));
-            } else {
-               ArgusDebug (4, "ArgusFilterCompile () filter process %d terminated\n", pid);
-               return (NULL);
-            }
-#endif
-            if (len == -1)
-               return (NULL);
-         }
-
+      if (argus_parse() || argus_n_errors)
+         syntax();
+      if (!root)
+         root = Argusgen_retblk(fsnaplen);
+      if (optimize)
+         Argusnff_optimize(&root);
+      if (root && !(root->s.code == (NFF_RET|NFF_K) && root->s.data.k == 0)) {
+         result.bf_insns = Argusicode_to_fcode(root, &count);
+         result.bf_len = count;
       } else {
-         if (retn == NULL)
-            retn = "OK";
+         ArgusLog(LOG_ALERT, "ArgusFilterCompile: expression rejects all records");
       }
-
-      if ((len = write (ArgusParser->ArgusControlFiledes[1], retn, 2)) < 0)
-         ArgusLog (LOG_ERR, "ArgusFilterCompile: write retn %s\n", strerror(errno));
-
-// now block and wait for the child to be done
-      len = waitpid(pid, &status, 0);
+      freechunks();
+      ArgusWriteFilterBytes(fds[1], &result.bf_len, sizeof(result.bf_len));
+      ArgusWriteFilterBytes(fds[1], result.bf_insns, result.bf_len * sizeof(*result.bf_insns));
+      _exit(EXIT_SUCCESS);
+   }
+   close(fds[1]);
+   if (pid < 0) {
+      close(fds[0]);
+      return NULL;
    }
 
-   close(ArgusParser->ArgusFilterFiledes[0]);
-   close(ArgusParser->ArgusFilterFiledes[1]);
-   close(ArgusParser->ArgusControlFiledes[0]);
-   close(ArgusParser->ArgusControlFiledes[1]);
-   ArgusParser->ArgusFilterFiledes[0] = 0;
-   ArgusParser->ArgusFilterFiledes[1] = 0;
-   ArgusParser->ArgusControlFiledes[0] = 0;
-   ArgusParser->ArgusControlFiledes[1] = 0;
-#endif /* ARGUSFORKFILTER */
+   int error = ArgusReceiveFilterProgram(fds[0], &result) < 0 ? errno : 0;
+   /* EOF means the child is already exiting. On timeout or a local read or
+    * allocation error it may still be compiling or blocked on a pipe write. */
+   if (error && error != EPIPE)
+      kill(pid, SIGKILL);
+   close(fds[0]);
+   do {
+      waited = waitpid(pid, &status, 0);
+   } while (waited < 0 && errno == EINTR);
 
-#if defined(ARGUSDEBUG)
-   ArgusDebug (2, "ArgusFilterCompile () done %d\n", retn);
-#endif
-
-   return (retn);
+   if (!error && waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS) {
+      if (!result.bf_len)
+         return "ER";
+      *program = result;
+      return "OK";
+   }
+   free(result.bf_insns);
+   if (error == ETIMEDOUT)
+      return "TI";
+   if (waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == ARGUS_FILTER_SYNTAX_EXIT)
+      return "SY";
+   return NULL;
 }
 
 /*

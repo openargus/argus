@@ -46,11 +46,11 @@ fail() {
 # From the repository root, link a fixture against the configured daemon
 # objects (including its optional libraries and sanitizer flags).
 run_sensor_fixture() {
-   make -s -C argus -f Makefile -f - FIXTURE="$1" TEST_DIR="$2" check-fixture <<'MAKE' || return 1
+   make -s -C argus -f Makefile -f - FIXTURE="$1" TEST_DIR="$2" FIXTURE_OBJ="${3:-}" check-fixture <<'MAKE' || return 1
 check-fixture: $(OBJ) ../lib/argus_common.a
 	$(CC) $(CFLAGS) -Dmain=argus_sensor_main -c argus.c -o "$(TEST_DIR)/sensor.o"
 	$(CC) $(CFLAGS) ../security-review/regression-tests/fixtures/$(FIXTURE).c \
-	    "$(TEST_DIR)/sensor.o" $(filter-out argus.o,$(OBJ)) $(LDFLAGS) $(LIB) -o "$(TEST_DIR)/check"
+	    "$(TEST_DIR)/sensor.o" $(filter-out argus.o,$(OBJ)) $(if $(FIXTURE_OBJ),"$(FIXTURE_OBJ)") $(LDFLAGS) $(LIB) -o "$(TEST_DIR)/check"
 MAKE
    "$2/check"
 }

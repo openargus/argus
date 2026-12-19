@@ -98,6 +98,8 @@ SRC = $(COMMONSRC)
 
 all: $(LIBS)
 
+$(COMMONOBJ): ../include/argus_out.h
+
 @INSTALL_LIB@/argus_common.a: $(COMMONOBJ)
 	rm -f $@; ar qc $@ $(COMMONOBJ)
 	-$(RANLIB) $@

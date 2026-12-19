@@ -85,7 +85,9 @@ ArgusControlPlaneProtocol (struct ArgusModelerStruct *model, struct ArgusFlowStr
       unsigned short proto, sport, dport;
       unsigned char ip_p;
 
-      if (cps != NULL) {
+      /* IPv4 fragment keys carry an ID in place of transport ports. */
+      if (cps != NULL && !((flow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT) &&
+                            (model->ArgusThisNetworkFlowType & 0xffff) == ETHERTYPE_IP)) {
          switch (proto = (model->ArgusThisNetworkFlowType & 0xFFFF)) {
             case ETHERTYPE_IPV6:
             case ETHERTYPE_IP: {
@@ -221,6 +223,47 @@ ArgusRtpHeaderLength(const struct ArgusModelerStruct *model)
    return length <= available ? length : 0;
 }
 
+/* Both packet capture and completed fragment prefixes use the same directional
+ * buffer and report-window limit. */
+void
+ArgusAppendUserData(struct ArgusFlowStruct *flow, int index, const unsigned char *bytes,
+                    int count, unsigned char state)
+{
+   struct ArgusDataStruct *user = (void *)flow->dsrs[index];
+   int size = flow->userlen;
+   int words = 2 + (size + 3) / 4;
+
+   if (!size)
+      return;
+   if (user && state == ARGUS_START) {
+      if (user->size != size) {
+         ArgusFree(user);
+         flow->dsrs[index] = NULL;
+         flow->dsrindex &= ~(1U << index);
+         user = NULL;
+      } else {
+         user->count = 0;
+         memset(user->array, 0, size);
+      }
+   }
+   if (!user) {
+      if ((user = ArgusCalloc(words, 4)) == NULL)
+         return;
+      user->size = size;
+      user->hdr.type = ARGUS_DATA_DSR;
+      user->hdr.subtype = ARGUS_LEN_16BITS | (index == ARGUS_SRCUSERDATA_INDEX ? ARGUS_SRC_DATA : ARGUS_DST_DATA);
+      user->hdr.argus_dsrvl16.len = words;
+      flow->dsrs[index] = &user->hdr;
+      flow->dsrindex |= 1U << index;
+   }
+   if (count > user->size - user->count)
+      count = user->size - user->count;
+   if (count > 0) {
+      memcpy(user->array + user->count, bytes, count);
+      user->count += count;
+   }
+}
+
 void
 ArgusUpdateAppState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flowstr, unsigned char state)
 {
@@ -231,7 +274,6 @@ ArgusUpdateAppState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
       if (flow != NULL) {
          unsigned short proto, sport = 0, dport = 0;
          unsigned char ip_p;
-         int len;
 
          if (!(model->ArgusThisFlow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT)) {
             switch (proto = (model->ArgusThisNetworkFlowType & 0xFFFF)) {
@@ -374,66 +416,19 @@ ArgusUpdateAppState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
          if (model->ArgusThisStats)
             model->ArgusThisStats->appbytes += model->ArgusThisLength;
 
-         if ((len = flowstr->userlen) != 0) {
-            struct ArgusDataStruct *user = NULL;
-            int ind, tlen;
-
-            if (model->ArgusThisDir)
-               ind = ARGUS_SRCUSERDATA_INDEX;
-            else
-               ind = ARGUS_DSTUSERDATA_INDEX;
-
-            if (len == -1) 
-               len = model->ArgusThisLength;
-
-            tlen = ((len + 3)/4) + 2;
-
-            if (state == ARGUS_START) {
-               if ((user = (struct ArgusDataStruct *) flowstr->dsrs[ind]) != NULL) {
-                  if (len != user->size) {
-                     ArgusFree(flowstr->dsrs[ind]);
-                     flowstr->dsrs[ind] = NULL;
-                  } else {
-                     user->count = 0;
-                     memset(user->array, 0, len);
-                  }
-               }
+         if (flowstr->userlen) {
+            struct ip *ip = model->ArgusThisIpHdr;
+            /* For the first IPv4 fragment the parent uses this application
+             * cursor after looking up the child. Later bytes use IP offsets. */
+            if ((model->ArgusFlowKey & ARGUS_FLOW_KEY_CLASSIC5TUPLE) && ip &&
+                (model->ArgusThisNetworkFlowType & 0xffff) == ETHERTYPE_IP) {
+               if ((ntohs(ip->ip_off) & (IP_MF | 0x1fff)) == IP_MF ||
+                   (flowstr->canon.net.hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG &&
+                    flowstr->canon.net.net_union.frag.parent != NULL))
+                  return;
             }
-
-            if ((user = (struct ArgusDataStruct *) flowstr->dsrs[ind]) == NULL) {
-               if ((user = (void *) ArgusCalloc(tlen, 4)) != NULL) {
-                  flowstr->dsrs[ind] = (void *) user;
-                  user->size                 = len;
-                  user->hdr.type             = ARGUS_DATA_DSR;
-                  user->hdr.subtype          = ARGUS_LEN_16BITS;
-                  user->hdr.argus_dsrvl16.len = tlen;
-
-                  if (ind == ARGUS_SRCUSERDATA_INDEX)
-                     user->hdr.subtype |= ARGUS_SRC_DATA;
-                  else
-                     user->hdr.subtype |= ARGUS_DST_DATA;
-
-                  flowstr->dsrindex |= (0x1 << ind);
-               }
-            }
-
-            if (user && (user->count < user->size)) {
-               int thislen = user->size - user->count;
-               int bytes = 0, ArgusThisUserLength = (model->ArgusThisLength < model->ArgusSnapLength) ? 
-                                                     model->ArgusThisLength : model->ArgusSnapLength;
-
-               if ((thislen > 0) && (ArgusThisUserLength > 0)) {
-
-                  if (ArgusThisUserLength < thislen)
-                     thislen = ArgusThisUserLength;
-
-                  if ((bytes = model->ArgusThisSnapEnd - model->ArgusThisUpHdr) > 0) {
-                     thislen = (thislen > bytes) ? bytes : thislen;
-                     bcopy (model->ArgusThisUpHdr, &((char *)&user->array)[user->count], thislen);
-                     user->count += thislen;
-                  }
-               }
-            }
+            ArgusAppendUserData(flowstr, model->ArgusThisDir ? ARGUS_SRCUSERDATA_INDEX : ARGUS_DSTUSERDATA_INDEX,
+                                model->ArgusThisUpHdr, ArgusAvailableBytes(model, model->ArgusThisUpHdr), state);
          }
       }
    }

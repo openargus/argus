@@ -190,6 +190,30 @@ static const struct sasl_callback argus_cb[] = {
 
 
 
+static char *
+ArgusSetClientFilter(struct ArgusClientData *client, char *expression)
+{
+   struct nff_program candidate = {0};
+   char *reply = ArgusFilterCompile(&candidate, expression, 1);
+
+   if (reply && !strcmp(reply, "OK")) {
+      free(client->ArgusNFFcode.bf_insns);
+      client->ArgusNFFcode = candidate;
+      client->ArgusFilterInitialized = 1;
+#ifdef ARGUSDEBUG
+      if (Argusdflag >= 5) {
+         char *code = ArgusCalloc(1, MAXSTRLEN);
+         if (code == NULL)
+            ArgusLog(LOG_ERR, "ArgusSetClientFilter: ArgusCalloc error %s", strerror(errno));
+         nff_dump(&client->ArgusNFFcode, code, MAXSTRLEN, 1);
+         ArgusDebug(5, "ArgusSetClientFilter: compiled filter:\n%s", code);
+         ArgusFree(code);
+      }
+#endif
+   }
+   return reply;
+}
+
 void
 ArgusInitOutput (struct ArgusOutputStruct *output)
 {
@@ -359,51 +383,9 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
             }
 
             if (wfile->filter != NULL) {
-               char *reply = NULL;
-               /*
-                * ArgusFilterCompile() returns char *, not an int status code,
-                * and its non-error return value is not a fixed sentinel:
-                *   - NULL on a hard failure (e.g. the compiler subprocess
-                *     died or the control pipe broke).
-                *   - The 2-byte strings "SY" (syntax error), "ER" (compiler
-                *     error) or "TI" (compiler timeout) when argus_parse()
-                *     rejected the filter expression.
-                *   - "OK" (or, in the non-forked code path, a pointer to
-                *     program->bf_len) on success.
-                * The original code compared this pointer with "< 0", which
-                * is always false, so no error here -- NULL or otherwise --
-                * was ever detected: client->ArgusFilterInitialized still got
-                * set even though client->ArgusNFFcode.bf_insns was left NULL
-                * (its zero-initialized default; ArgusFilterCompile() never
-                * populates it on any error path). Downstream,
-                * ArgusFilterRecord() treats a NULL instruction pointer as "no
-                * filter" and unconditionally passes every record through --
-                * i.e. a mistyped -w file:filter destination filter failed
-                * open, silently writing every record to that output instead
-                * of rejecting the malformed filter at startup.
-                *
-                * Fixed by checking both the NULL case and the "OK" string,
-                * matching the already-correct handling of this same
-                * ArgusFilterCompile() contract in the RADIUM_FILTER case
-                * below (this file).
-                */
-               if ((reply = ArgusFilterCompile (&client->ArgusNFFcode, wfile->filter, 1)) == NULL)
+               char *reply = ArgusSetClientFilter(client, wfile->filter);
+               if (reply == NULL || strcmp(reply, "OK"))
                   ArgusLog (LOG_ERR, "ArgusInitOutput: ArgusFilter syntax error: %s", wfile->filter);
-
-               if (strcmp(reply, "OK"))
-                  ArgusLog (LOG_ERR, "ArgusInitOutput: ArgusFilter syntax error: %s", wfile->filter);
-
-               client->ArgusFilterInitialized++;
-#ifdef ARGUSDEBUG
-               {
-                  char *code = NULL;
-                  if ((code = ArgusCalloc (1, MAXSTRLEN)) == NULL)
-                     ArgusLog (LOG_ERR, "ArgusInitOutput:ArgusCalloc error %s\n", strerror(errno));
-                  nff_dump(&client->ArgusNFFcode, code, MAXSTRLEN, 1);
-                  ArgusDebug (5, "ArgusInitOutput: ArgusFilterCompile returned: \n%s\n", code);
-                  ArgusFree (code);
-               }
-#endif
             }
 
             if ((client->sock = ArgusNewSocket(client->fd)) == NULL)
@@ -463,6 +445,18 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
 }
 
 
+static void
+ArgusCloseOutputClients(struct ArgusOutputStruct *output)
+{
+   struct ArgusClientData *client;
+   while ((client = (void *)ArgusPopQueue(output->ArgusClients, ARGUS_LOCK)) != NULL) {
+      if (client->fd != -1 && client->sock != NULL)
+         ArgusWriteOutSocket(output, client);
+      ArgusDeleteSocket(output, client);
+      ArgusFree(client);
+   }
+}
+
 void
 ArgusCloseOutput(struct ArgusOutputStruct *output)
 {
@@ -491,6 +485,7 @@ ArgusCloseOutput(struct ArgusOutputStruct *output)
    }
 #endif /* ARGUS_THREADS */
 
+   ArgusCloseOutputClients(output);
    ArgusDeleteList(output->ArgusInputList, ARGUS_OUTPUT_LIST);
    ArgusDeleteList(output->ArgusOutputList, ARGUS_OUTPUT_LIST);
    ArgusDeleteList(output->ArgusBindAddrs, ARGUS_BIND_ADDR_LIST);
@@ -966,18 +961,7 @@ ArgusOutputProcess(void *arg)
 #endif
 
 #if defined(ARGUS_THREADS)
-   {
-      struct ArgusClientData *client;
-      while ((client = (void *) output->ArgusClients->start) != NULL) {
-         if ((client->fd != -1) && (client->sock != NULL))
-            ArgusWriteOutSocket (output, client);
-
-         ArgusDeleteSocket(output, client);
-         if (ArgusRemoveFromQueue(output->ArgusClients, &client->qhdr, ARGUS_LOCK) != NULL)
-            ArgusFree(client);
-      }
-   }
-
+   ArgusCloseOutputClients(output);
 #ifdef ARGUSDEBUG
    ArgusDebug (1, "ArgusOutputProcess(%p) exiting\n", output);
 #endif
@@ -1503,48 +1487,14 @@ ArgusCheckClientMessage (struct ArgusOutputStruct *output, struct ArgusClientDat
                            break; 
                         }
                         case RADIUM_FILTER: {
-                           char *reply = NULL;
-                           if ((reply = ArgusFilterCompile (&client->ArgusNFFcode, &ptr[7], 1)) == NULL) {
-                              retn = -2;
-                              if ((cnt = send (fd, "ER", 2, 0)) != 2) {
+                           char *reply = ArgusSetClientFilter(client, &ptr[7]);
+                           if (send(fd, reply ? reply : "ER", 2, 0) != 2)
+                              retn = -3;
+                           else if (!client->ArgusFilterInitialized)
+                              retn = reply ? -3 : -2; /* No previous filter: fail closed. */
 #ifdef ARGUSDEBUG
-                                 ArgusDebug (4, "ArgusCheckClientMessage: send error %s\n", strerror(errno));
+                           ArgusDebug(3, "ArgusCheckClientMessage: FILTER reply %s\n", reply ? reply : "ER");
 #endif
-                              } 
-#ifdef ARGUSDEBUG
-                              ArgusDebug (3, "ArgusCheckClientMessage: ArgusFilter filter error: %s\n", &ptr[7]);
-#endif
-                           } else {
-                              if (strcmp(reply, "OK")) {
-                                 retn = -3;
-                                 if ((cnt = send (fd, reply, 2, 0)) != 2)  {
-#ifdef ARGUSDEBUG
-                                    ArgusDebug (4, "ArgusCheckClientMessage: send error %s\n", strerror(errno));
-#endif
-                                 }
-                              } else {
-#ifdef ARGUSDEBUG
-                                 char *code = NULL;
-                                 if ((code = ArgusCalloc (1, MAXSTRLEN)) == NULL)
-                                    ArgusLog (LOG_ERR, "ArgusInitOutput:ArgusCalloc error %s\n", strerror(errno));
-                                 nff_dump(&client->ArgusNFFcode, code, MAXSTRLEN, 1);
-                                 ArgusDebug (5, "ArgusInitOutput: ArgusFilterCompile returned: \n%s\n", code);
-                                 ArgusFree (code);
-#endif
-                                 client->ArgusFilterInitialized++;
-                                 if ((cnt = send (fd, "OK", 2, 0)) != 2) {
-                                    retn = -3;
-#ifdef ARGUSDEBUG
-                                    ArgusDebug (4, "ArgusCheckClientMessage: send error %s\n", strerror(errno));
-#endif
-                                 } else {
-                                    retn = 0;
-#ifdef ARGUSDEBUG
-                                    ArgusDebug (4, "ArgusCheckClientMessage: ArgusFilter %s initialized.\n", &ptr[7]);
-#endif
-                                 }
-                              }
-                           }
                            break;
                         }
 

@@ -779,6 +779,7 @@ struct ArgusGeneveStruct {
 struct ArgusIPAttrStruct {
    struct ArgusDSRHeader hdr;
    struct ArgusIPAttrObject src, dst;
+   uint32_t invalid_fragment; /* observed IPv4 ID (high 16), flags/offset (low 16) */
 };
 
 struct ArgusMetricStruct {

@@ -295,6 +295,14 @@ document for why the split exists.
 | 24 | `ARGUS_GENEVE_DSR` | `0x45` | `ArgusGeneveStruct` | **Sensor** | Geneve VNI/options + inner flow |
 | 25 | `ARGUS_CONTEXT_DSR` | `0x52` | `ArgusContextStruct` | **Sensor** | Persistent flow creation timestamp (`ctime`, sticky across status-window resets; see §4.3) |
 
+For IPv4 fragment flows and their parents, IP Attribute qualifier `0x40` records an overlap
+observed in the reporting interval. `0x80` records a fragment with no usable byte range and
+adds one trailing network-order word after the ordinary IP attributes: a sampled IPv4 ID
+(high 16 bits) and flags/offset field (low 16 bits). Such packets count toward traffic totals
+but cannot fill a gap or complete a datagram. Capture truncation alone is not an invalid range.
+With user-data capture enabled, the parent receives the contiguous captured application prefix
+in the appropriate direction, up to its capture limit. Missing bytes are never zero-filled.
+
 **Note on `ARGUS_ASN_DSR` (index 20):** the sensor's `ArgusNetflow.c` (NetFlow v9/IPFIX *import* path) also
 writes this DSR. This is not a counterexample to the sensor/client rule above — it's consistent with it: a
 NetFlow v9 exporter (typically a router) can embed an ASN value that it derived from its own routing table

@@ -710,6 +710,9 @@ ArgusDeleteObject(struct ArgusFlowStruct *obj)
          obj->htblhdr = NULL;
       }
 
+      if (obj->frag_capture)
+         ArgusFreeFragmentCapture(obj);
+
       if ((net = (struct ArgusNetworkStruct *) obj->dsrs[ARGUS_FRAG_INDEX]) != NULL) {
          if (net->hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG) {
             struct ArgusFragObject *frag = &net->net_union.frag;
@@ -1016,10 +1019,12 @@ ArgusCreateFlowKey (struct ArgusModelerStruct *model, struct ArgusSystemFlow *fl
 {
    unsigned int *key = hstruct->key;
    int len = flow->hdr.argus_dsrvl8.len - 1;
+   int ipv4_fragment = len == 4 && (flow->hdr.argus_dsrvl8.qual & (ARGUS_FRAGMENT | 0x1f)) ==
+                                   (ARGUS_FRAGMENT | ARGUS_TYPE_IPV4);
 
    /* No VLAN/MPLS/MAC suffix or padding for a classic IPv4 or IPv6 tuple. */
    if (model->ArgusFlowKey == ARGUS_FLOW_KEY_CLASSIC5TUPLE) {
-      if (len == 4) {
+      if (len == 4 && !ipv4_fragment) {
          memcpy(key, &flow->flow_un, 4 * sizeof(*key));
          ArgusSetTableHash(model, hstruct, 4);
          return 0;
@@ -1037,6 +1042,18 @@ ArgusCreateFlowKey (struct ArgusModelerStruct *model, struct ArgusSystemFlow *fl
       memcpy(key, &flow->flow_un, len * sizeof(*key));
       key += len;
       hstruct->len = len;
+      if (ipv4_fragment) {
+         /* IPv4 IDs are assigned by the sender. Opposite directions of
+          * one parent can have the same ID at the same time. */
+         if (flow->hdr.argus_dsrvl8.qual & ARGUS_DIRECTION) {
+            hstruct->key[0] = flow->frag_flow.ip_dst;
+            hstruct->key[1] = flow->frag_flow.ip_src;
+         }
+         /* Distinguish a fragment key from a four-word transport tuple.
+          * A zero word and swapping addresses leave the exported XOR hash alone. */
+         *key++ = 0;
+         hstruct->len++;
+      }
 
       if (model->ArgusFlowKey & ARGUS_FLOW_KEY_VLAN) {
          *key++ = model->ArgusThisPacket8021QEncaps & 0x0FFF;
@@ -1226,7 +1243,9 @@ ArgusZeroRecord (struct ArgusFlowStruct *flow)
 
             case ARGUS_FLOW_INDEX: {
                struct ArgusFlow *tflow = (struct ArgusFlow *)flow->dsrs[i];
-               tflow->hdr.argus_dsrvl8.qual &= ~ARGUS_FRAGMENT;
+               if (flow->canon.net.hdr.subtype != ARGUS_NETWORK_SUBTYPE_FRAG ||
+                   (tflow->hdr.argus_dsrvl8.qual & 0x1f) != ARGUS_TYPE_IPV4)
+                  tflow->hdr.argus_dsrvl8.qual &= ~ARGUS_FRAGMENT;
                break;
             }
 
@@ -1263,7 +1282,9 @@ ArgusZeroRecord (struct ArgusFlowStruct *flow)
 
             case ARGUS_IPATTR_INDEX: {
                struct ArgusIPAttrStruct *attr = (void *)flow->dsrs[i];
-               attr->hdr.argus_dsrvl8.qual &= ~(ARGUS_IPATTR_SRC_FRAGMENTS | ARGUS_IPATTR_DST_FRAGMENTS);
+               attr->hdr.argus_dsrvl8.qual &= ~(ARGUS_IPATTR_SRC_FRAGMENTS | ARGUS_IPATTR_DST_FRAGMENTS |
+                                                ARGUS_IPATTR_FRAG_OVERLAP | ARGUS_IPATTR_FRAG_INVALID);
+               attr->invalid_fragment = 0;
                attr->src.status = 0; attr->src.options = 0;
                attr->dst.status = 0; attr->dst.options = 0;
                break;
@@ -1291,6 +1312,13 @@ ArgusZeroRecord (struct ArgusFlowStruct *flow)
                             case ARGUS_NETWORK_SUBTYPE_FRAG: {
                                struct ArgusFragObject *frag = &net->net_union.frag;
                                struct ArgusFragOffsetStruct *fragOffset = frag->offsets.nxt;
+
+                               /* A report consumes counters, not the IPv4 datagram.
+                                * An orphan can still acquire a parent before expiry. */
+                               if ((flow->canon.flow.hdr.argus_dsrvl8.qual & 0x1f) == ARGUS_TYPE_IPV4) {
+                                  frag->fragnum = frag->totbytes = frag->maxfraglen = 0;
+                                  break;
+                               }
 
                               while ((fragOffset = frag->offsets.nxt) != NULL) {
                                  frag->offsets.nxt = fragOffset->nxt;
@@ -1431,6 +1459,10 @@ void
 ArgusDeleteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *client)
 {
    struct ArgusSocketStruct *asock = client->sock;
+
+   free(client->ArgusNFFcode.bf_insns);
+   client->ArgusNFFcode = (struct nff_program){0};
+   client->ArgusFilterInitialized = 0;
 
    if (asock != NULL) {
       struct ArgusListStruct *list = asock->ArgusSocketList;

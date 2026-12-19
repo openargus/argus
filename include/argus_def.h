@@ -1825,6 +1825,8 @@ extern "C" {
 #define ARGUS_IPATTR_DST_OPTIONS         0x08
 #define ARGUS_IPATTR_SRC_FRAGMENTS       0x10 
 #define ARGUS_IPATTR_DST_FRAGMENTS       0x20
+#define ARGUS_IPATTR_FRAG_OVERLAP        0x40
+#define ARGUS_IPATTR_FRAG_INVALID        0x80  /* trailing IPv4 ID + flags/offset word */
 
 /* Argus Data DSR Type */
 #define ARGUS_DATA_DSR			0x50

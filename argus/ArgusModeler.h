@@ -331,6 +331,7 @@ struct ArgusModelerStruct {
    int ArgusGeneratePacketSizeHisto;
 
    int ArgusThisLength;
+   int ArgusThisIPv4FragmentLength; /* validated wire coverage, before transport parsing */
    int ArgusThisBytes;
  
    struct timeval ArgusGlobalTime;
@@ -419,6 +420,19 @@ struct ArgusModelerStruct {
 
 void ArgusInitFlowHash(struct ArgusModelerStruct *, const uint64_t secret[4]);
 
+/* Coverage is in IPv4 payload bytes, independent of the capture snaplen. */
+static inline int
+ArgusIPv4FragmentLength(const struct ip *ip, int wire)
+{
+   int header = ip->ip_hl * 4;
+   int total = ntohs(ip->ip_len);
+   int length = total - header;
+   int offset = (ntohs(ip->ip_off) & 0x1fff) * 8;
+   if (header < ARGUS_MINIPHDRLEN || length <= 0 || total > wire ||
+       offset + length > UINT16_MAX - ARGUS_MINIPHDRLEN)
+      return 0;
+   return length;
+}
 
 /* The length counters are relative to the current protocol header. */
 static inline int
@@ -489,6 +503,7 @@ struct ArgusFlowStruct {
    struct ArgusHashTableHeader *htblhdr;
    struct ArgusDSRHeader *dsrs[ARGUSMAXDSRTYPE];
    struct ArgusQueueStruct frag;
+   struct ArgusFragmentCapture *frag_capture; /* private to the sensor; never serialized */
 
 
    unsigned short trans, timeout;
@@ -504,6 +519,9 @@ struct ArgusFlowStruct {
 };
 
 void setArgusFlowLimit(unsigned int);
+void ArgusAppendUserData(struct ArgusFlowStruct *, int, const unsigned char *, int, unsigned char);
+void ArgusCaptureFirstIPv4Fragment(struct ArgusModelerStruct *, struct ArgusFlowStruct *, struct ArgusFlowStruct *, const struct ip *, int);
+void ArgusFreeFragmentCapture(struct ArgusFlowStruct *);
 struct ArgusFlowCacheStats ArgusGetFlowCacheStats(void);
 struct ArgusFlowStruct *ArgusAllocFlow(void);
 

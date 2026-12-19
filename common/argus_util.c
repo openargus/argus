@@ -590,6 +590,8 @@ ArgusHtoN (struct ArgusRecord *argus)
                         *dsrptr = htonl(*dsrptr);
                         dsrptr++;
                      }
+                     if (attr->hdr.argus_dsrvl8.qual & ARGUS_IPATTR_FRAG_INVALID)
+                        *dsrptr = htonl(*dsrptr);
                      break;
                   }
 
