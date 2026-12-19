@@ -86,6 +86,7 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
 | `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Seconds between checks for new/changed interfaces (1–60, default 1). |
 | `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum logical exporter sources created per `sflow:<pcap>` or `sflow://` input (1–128, default 8). Once full, datagrams from new exporter identities are dropped without allocating another source/model. |
+| `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |
 | `ARGUS_BIND_IP` | `-B` | Select the local IP address or addresses for an enabled `ARGUS_ACCESS_PORT`, comma-separated. Without this setting, an enabled access port listens only on `::1` and `127.0.0.1`; specify a non-loopback address explicitly for external TCP access. |
 | `ARGUS_PCAP_BUF_SIZE` | none | libpcap capture buffer size; accepts `K`/`M`/`G` suffixes, e.g. `1G`. |
@@ -95,6 +96,8 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | `ARGUS_PACKET_CAPTURE_FILE` | none | Write raw captured packets to a file in addition to generating flow records. |
 | `ARGUS_PACKET_CAPTURE_ON_PROTO` | none | Limit raw packet capture to specific protocols. |
 | `ARGUS_PACKET_CAPTURE_ON_ERROR` | none | Trigger raw packet capture on error conditions. |
+
+Each `cisco:` input has 256 exporter slots. Existing sessions can refresh templates at capacity; a slot is reclaimed when all its templates have expired (30 minutes without a template refresh). Template count and byte limits still apply. Admission warnings distinguish sender and input-pool limits, with cumulative counts and a final summary when the input closes. NetFlow UDP sender addresses are not authenticated: restrict `cisco:` capture filters to expected exporters and enforce source-address filtering on the monitoring network. Exporters behind one NAT share a sender quota.
 
 `bond`/`dup`/`ind` are Argus's own interface-combination keywords — they are unrelated to OS-level
 bonding or VLAN subinterfaces, which Argus treats as ordinary interface names if the OS exposes them

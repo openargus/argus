@@ -1111,7 +1111,7 @@ getArguspidflag ()
    return (pidflag);
 }
 
-#define ARGUS_RCITEMS				72
+#define ARGUS_RCITEMS				73
 
 #define ARGUS_MONITOR_ID			0
 #define ARGUS_MONITOR_ID_INCLUDE_INF		1
@@ -1185,6 +1185,7 @@ getArguspidflag ()
 #define ARGUS_GENERATE_CREATION_TIME		69
 #define ARGUS_PRP0_HEURISTIC                    70
 #define ARGUS_FLOW_CACHE_MAX_FLOWS              71
+#define ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER  72
 
 char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_MONITOR_ID=",
@@ -1258,7 +1259,8 @@ char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_SFLOW_MAX_EXPORTERS=",
    "ARGUS_GENERATE_CREATION_TIME=",
    "ARGUS_PRP0_HEURISTIC=",
-   "ARGUS_FLOW_CACHE_MAX_FLOWS="
+   "ARGUS_FLOW_CACHE_MAX_FLOWS=",
+   "ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER="
 };
 
 
@@ -2014,17 +2016,22 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            setArgusHashTableSize (model, atoi(optarg));
                            break;
                         }
-                        case ARGUS_FLOW_CACHE_MAX_FLOWS: {
+                        case ARGUS_FLOW_CACHE_MAX_FLOWS:
+                        case ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER: {
                            char *end;
                            long count;
+                           int max = (i == ARGUS_FLOW_CACHE_MAX_FLOWS) ? INT_MAX : ARGUS_CISCO_TEMPLATE_SOURCE_MAX;
                            errno = 0;
                            count = strtol(optarg, &end, 10);
                            while (isspace((unsigned char)*end))
                               end++;
-                           if (errno == ERANGE || count < 1 || count > INT_MAX || *end != '\0')
-                              ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_CACHE_MAX_FLOWS must be an integer from 1 to %d",
-                                       file, linenum, INT_MAX);
-                           setArgusFlowLimit((unsigned int)count);
+                           if (errno == ERANGE || count < 1 || count > max || *end != '\0')
+                              ArgusLog(LOG_ERR, "%s:%d: %.*s must be an integer from 1 to %d",
+                                       file, linenum, len - 1, str, max);
+                           if (i == ARGUS_FLOW_CACHE_MAX_FLOWS)
+                              setArgusFlowLimit((unsigned int)count);
+                           else
+                              model->ArgusCiscoSenderLimit = (unsigned int)count;
                            break;
                         }
                         case ARGUS_SFLOW_MAX_EXPORTERS: {
@@ -2112,6 +2119,7 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
 {
    daemonflag = 0;
    setArgusFlowLimit(ARGUS_DEFAULT_FLOW_LIMIT);
+   model->ArgusCiscoSenderLimit = ARGUS_DEFAULT_CISCO_SENDER_LIMIT;
    setArgusID (ArgusSourceTask, 0, 0, 0);
    clearArgusWfile ();
    clearArgusDevice (ArgusSourceTask);

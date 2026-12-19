@@ -279,8 +279,17 @@ def write_session_capture(name, frame, sender, collector, other):
 write_session_capture("v9_ipv4_sessions", ethernet_ipv4_udp, collector, exporter_a, exporter_b)
 write_session_capture("v9_ipv6_sessions", ethernet_ipv6_udp, collector_v6, exporter_v6_a, exporter_v6_b)
 
-# The default cache admits 256 active exporters and rejects a new source
-# without evicting an existing exporter's template state.
+# With one slot per sender, a refresh must keep the first session usable until
+# its new expiry time. The same sender can then use the slot for another ID.
+write_pcap_frames("v9_sender_slot_reuse", [
+    (ethernet_ipv4_udp(v9_header(1, source_id) + body), timestamp)
+    for timestamp, source_id, body in [(0, 1, v9_template), (900, 1, v9_template),
+                                      (1800, 2, v9_template), (1801, 1, v9_data),
+                                      (2700, 2, v9_template), (2701, 2, v9_data)]
+])
+
+# The input pool holds 256 active exporters. Replay the same capture with
+# different sender limits to check which quota refused a new session.
 overflow_templates = [v9_header(1, source_id) + v9_template for source_id in range(1, 258)]
 write_pcap("v9_template_source_cache_overflow", overflow_templates + [v9_header(1, 257) + v9_data])
 write_pcap("v9_template_source_cache_retains_existing", overflow_templates + [v9_header(1, 1) + v9_data])
@@ -435,8 +444,9 @@ run_offline_case() {
    expected_records="${4:-}"
    pcap_path="$WORKDIR/$case_name.pcap"
    config="${5:-}"
-   output_path="$WORKDIR/$case_name${config:+_configured}.argus"
-   log_path="$WORKDIR/$case_name${config:+_configured}.log"
+   config_name="${config##*/}"
+   output_path="$WORKDIR/$case_name${config_name:+_$config_name}.argus"
+   log_path="$WORKDIR/$case_name${config_name:+_$config_name}.log"
 
    set --
    if [ -n "$config" ]; then
@@ -555,16 +565,35 @@ run_offline_case "NetFlow v9 reverse IPv4 exporter template isolation" "v9_ipv4_
 run_offline_case "NetFlow v9 IPv6 exporter template isolation" "v9_ipv6_exporter_isolation" yes
 run_offline_case "NetFlow v9 reverse IPv6 exporter template isolation" "v9_ipv6_exporter_isolation_reverse" yes
 printf 'ARGUS_FLOW_TYPE=Unidirectional\n' > "$WORKDIR/unidirectional.conf"
+printf 'ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER=1\n' > "$WORKDIR/one-slot.conf"
 for family in ipv4 ipv6; do
    run_offline_case "NetFlow v9 $family UDP sessions" "v9_${family}_sessions" yes 7
    run_offline_case "NetFlow v9 $family unidirectional UDP sessions" "v9_${family}_sessions" yes 7 "$WORKDIR/unidirectional.conf"
+   run_offline_case "NetFlow v9 $family one session per sender IP" "v9_${family}_sessions" yes 3 "$WORKDIR/one-slot.conf"
+   if ! grep -q 'sender_denials=4 pool_denials=0' "$log_path"; then
+      fail "$family: expected four sender-quota denials and no input-pool denials"
+   fi
 done
-run_offline_case "NetFlow v9 cache limit rejects new exporter" "v9_template_source_cache_overflow" no
-run_offline_case "NetFlow v9 cache limit retains existing exporter" "v9_template_source_cache_retains_existing" yes
-run_offline_case "NetFlow v9 overwide template does not fill cache" "v9_overwide_template_does_not_fill_cache" yes
+run_offline_case "NetFlow v9 sender slot refresh and expiry" "v9_sender_slot_reuse" yes 2 "$WORKDIR/one-slot.conf"
+if ! grep -q 'sender_denials=1 pool_denials=0' "$log_path"; then
+   fail "expected one refused sender admission between refresh and expiry"
+fi
+run_offline_case "NetFlow v9 default sender quota" "v9_template_source_cache_retains_existing" yes 1 /dev/null
+if ! grep -q 'sender_denials=225 pool_denials=0' "$log_path"; then
+   fail "expected the default sender quota to admit 32 of 257 sessions"
+fi
+# Exercise the independent global limit with the existing single-sender fixtures.
+pool_config="$WORKDIR/full-pool.conf"
+printf 'ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER=256\n' > "$pool_config"
+run_offline_case "NetFlow v9 cache limit rejects new exporter" "v9_template_source_cache_overflow" no 0 "$pool_config"
+if ! grep -q 'sender_denials=0 pool_denials=1' "$log_path"; then
+   fail "expected one input-pool denial at capacity"
+fi
+run_offline_case "NetFlow v9 cache limit retains existing exporter" "v9_template_source_cache_retains_existing" yes 1 "$pool_config"
+run_offline_case "NetFlow v9 overwide template does not fill cache" "v9_overwide_template_does_not_fill_cache" yes 1 "$pool_config"
 run_offline_case "NetFlow v9 FlowSet staging limit" "v9_template_flowset_limit" no
 run_offline_case "NetFlow v9 datagram staging limit" "v9_template_datagram_limit" no
-run_offline_case "NetFlow v9 cache expiry reclaims exporter slot" "v9_template_cache_expiry" yes
+run_offline_case "NetFlow v9 cache expiry reclaims exporter slot" "v9_template_cache_expiry" yes 1 "$pool_config"
 run_offline_case "NetFlow v9 template-count cache limit" "v9_template_count_cache_limit" no
 run_offline_case "NetFlow v9 template-byte cache limit" "v9_template_byte_cache_limit" no
 run_offline_case "NetFlow v9 data record limit" "v9_data_record_limit" yes 1024

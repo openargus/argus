@@ -54,6 +54,10 @@
 #define ARGUS_MINIPHDRLEN	20
 #define ARGUS_HASHTABLESIZE	0x1000000
 #define ARGUS_DEFAULT_FLOW_LIMIT 1000000U
+#ifndef ARGUS_CISCO_TEMPLATE_SOURCE_MAX
+#define ARGUS_CISCO_TEMPLATE_SOURCE_MAX 256
+#endif
+#define ARGUS_DEFAULT_CISCO_SENDER_LIMIT ((ARGUS_CISCO_TEMPLATE_SOURCE_MAX >= 8) ? ARGUS_CISCO_TEMPLATE_SOURCE_MAX / 8 : 1)
 
 #define ARGUS_REQUEST		0x01
 #define ARGUS_REPLY		0x02
@@ -416,6 +420,8 @@ struct ArgusModelerStruct {
    struct ArgusSipState ArgusFlowHashInit;  /* Inherited by each source model. */
    uint32_t ArgusAesRoundKeys[11][4];
    int ArgusUseAesHash;
+   unsigned int ArgusCiscoSenderLimit;
+   uint64_t ArgusCiscoSenderDenials, ArgusCiscoPoolDenials;
 };
 
 void ArgusInitFlowHash(struct ArgusModelerStruct *, const uint64_t secret[4]);

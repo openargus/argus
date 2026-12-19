@@ -1201,5 +1201,22 @@ be between 1 and 128; the default is 8.
 \fBARGUS_SFLOW_MAX_EXPORTERS=\fP8
 .fi
 
+.SH ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER
+
+Limits the active NetFlow v9 exporter entries from one sender IP address on each
+\fBcisco:\fP input. The default is 32; the range is 1 to 256. Source IDs,
+UDP ports and collector addresses do not grant a sender additional slots.
+At the sender or input-wide limit, existing entries can still refresh their
+templates. A slot is reclaimed after all its templates expire (30 minutes
+since their last refresh). Template count and byte limits apply separately.
+Warnings report refused admissions by limit, with totals at input close.
+Restrict input to trusted exporters with capture filters and network source
+validation; UDP source addresses are not authenticated. Senders behind one NAT
+share the limit.
+
+.nf
+\fBARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER=\fP32
+.fi
+
 .SH SEE ALSO
 .BR argus (8)

@@ -152,6 +152,7 @@ ArgusCloneModeler(struct ArgusModelerStruct *src)
    retn->hstruct            = NULL;
    retn->ArgusStatusQueue   = NULL;
    retn->ArgusCiscoTemplateQueue = NULL;
+   retn->ArgusCiscoSenderDenials = retn->ArgusCiscoPoolDenials = 0;
    retn->ArgusTimeOutQueues = NULL;
    retn->ArgusThisFlow      = NULL;
    retn->ArgusOutputList    = NULL;
@@ -203,6 +204,7 @@ ArgusNewModeler()
       ArgusLog (LOG_ERR, "ArgusNewModeler () ArgusCalloc error %s\n", strerror(errno));
 
    retn->ArgusHashTableSize = ARGUS_HASHTABLESIZE;
+   retn->ArgusCiscoSenderLimit = ARGUS_DEFAULT_CISCO_SENDER_LIMIT;
    ArgusSeedFlowHash(retn);
    setArgusFlowKey (retn, ARGUS_FLOW_KEY_CLASSIC5TUPLE);
    setArgusFlowType (retn, ARGUS_BIDIRECTIONAL);

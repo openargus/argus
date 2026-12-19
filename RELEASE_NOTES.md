@@ -37,7 +37,7 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
   - Bounded reverse-direction initial MAC DSR copies to `sizeof(struct ether_addr)`, guarded `NULL` endpoint header dereferences on mixed L3/L2 flows, and reset per-packet header/protocol state on entry to `ArgusProcessIpPacket()`.
   - Fixed heap overread, use-after-free, and double-free bugs in encapsulated capture buffers, plus a stack-buffer pointer reset bug when parsing multi-line `argus.conf` entries.
 - **NetFlow & sFlow Ingestion Hardening**:
-  - Hardened **NetFlow (v1/v5/v6/v7/v8/v9)** datagram parsing against truncated headers/FlowSets and malformed templates, with per-exporter template isolation, template expiry, and bounded staging/work limits (`ARGUS_NETFLOW_MAX_EXPORTERS`, template count/byte caps, and per-datagram record limits).
+  - Hardened **NetFlow (v1/v5/v6/v7/v8/v9)** datagram parsing against truncated headers/FlowSets and malformed templates, with per-exporter template isolation, template expiry, template count/byte caps, and per-datagram record limits. NetFlow v9 now limits each sender IP to 32 of an input's 256 exporter slots by default (`ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER`).
   - Hardened **sFlow v5** datagram/XDR parsing against truncated headers, IPv6 agent addresses, oversized strings, and short sampled headers, and wired both offline capture replay and live `sflow://` UDP listeners into a bounded per-source exporter registry (`ARGUS_SFLOW_MAX_EXPORTERS`, default `4096`).
 
 ### Reliability, Concurrency & Bug Fixes
