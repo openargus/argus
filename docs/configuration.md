@@ -85,7 +85,7 @@ variable is not in this list, the sensor's config-file parser does not recognize
 |---|---|---|
 | `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
 | `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Seconds between checks for new/changed interfaces (1–60, default 1). |
-| `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum logical exporter sources created per `sflow:<pcap>` or `sflow://` input (1–128, default 8). Once full, datagrams from new exporter identities are dropped without allocating another source/model. |
+| `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). New pairs are dropped at capacity. The source ID's `inf` field carries the numeric sFlow sub-agent ID; this limit does not restrict its value. |
 | `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |
 | `ARGUS_BIND_IP` | `-B` | Select the local IP address or addresses for an enabled `ARGUS_ACCESS_PORT`, comma-separated. Without this setting, an enabled access port listens only on `::1` and `127.0.0.1`; specify a non-loopback address explicitly for external TCP access. |

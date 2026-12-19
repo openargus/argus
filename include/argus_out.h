@@ -591,7 +591,7 @@ struct ArgusAddrStruct {
       unsigned char uuid[16];
       unsigned int ipv6[4];
    } a_un;
-   unsigned char inf[4];
+   unsigned char inf[4];  /* Interface name, or a big-endian ID with ARGUS_SFLOW_SUBAGENT. */
 };
 
 struct ArgusV3AddrStruct {

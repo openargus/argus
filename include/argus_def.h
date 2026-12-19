@@ -532,6 +532,7 @@ extern "C" {
 /* Argus Transport DSR SubType */
 #define ARGUS_SRCID				0x01
 #define ARGUS_SEQ				0x02
+#define ARGUS_SFLOW_SUBAGENT                    0x04  /* srcid.inf is a network-order uint32_t */
 
 /* Argus Transport DSR Qualifier */
 /*

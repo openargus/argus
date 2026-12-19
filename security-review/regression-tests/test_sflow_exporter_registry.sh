@@ -2,8 +2,8 @@
 # Regression test for bounded offline and live sFlow exporter registration.
 #
 # Exporters are owned by each sFlow input. A configured capacity must retain
-# known IPv4/IPv6 exporters (along with per-exporter "sfl0" transport source
-# IDs) while safely dropping a new exporter without allocating another
+# known IPv4/IPv6 exporters (including their numeric sub-agent IDs) while
+# safely dropping a new exporter without allocating another
 # source/model or indexing beyond the registry.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -56,9 +56,9 @@ def flow_sample(header):
     body += u32(1) + u32(len(record)) + pad(record)
     return u32(1) + u32(len(body)) + body
 
-def sflow_v5(agent_type, agent, sequence, header):
+def sflow_v5(agent_type, agent, sequence, header, sub_agent=0):
     datagram = u32(5) + u32(agent_type) + agent
-    datagram += u32(0) + u32(sequence) + u32(sequence) + u32(1)
+    datagram += u32(sub_agent) + u32(sequence) + u32(sequence) + u32(1)
     return datagram + flow_sample(header)
 
 def ethernet_ipv4_udp(source, destination, sport, dport):
@@ -109,6 +109,9 @@ agent_v6_right = bytes.fromhex("20010db8000000000000000000000002")
 agent_overflow_right = b"\xc0\x00\x02\x1b"
 
 capacity_payloads = [
+    # v2/v4 have no sub-agent field. These empty datagrams share the v5 zero slot.
+    u32(2) + u32(1) + agent_v4 + u32(1) + u32(1) + u32(0),
+    u32(4) + u32(1) + agent_v4 + u32(1) + u32(1) + u32(0),
     sflow_v5(1, agent_v4, 1, headers[0]),
     sflow_v5(2, agent_v6, 2, headers[1]),
     sflow_v5(1, agent_overflow, 3, headers[2]),
@@ -141,6 +144,18 @@ write_datagrams("live_capacity", capacity_payloads)
 write_datagrams("live_ipv6_identity", ipv6_identity_payloads)
 write_datagrams("live_concurrent_left", concurrent_left_payloads)
 write_datagrams("live_concurrent_right", concurrent_right_payloads)
+
+# Interleave identical inner tuples from two sub-agents at one address. A
+# third sub-agent is over quota, but the first keeps accumulating samples.
+for family, agent, first, second in [(1, agent_v4, 1, 0x80000001),
+                                     (2, agent_v6, int.from_bytes(b"sfl0", "big"), 0xffffffff)]:
+    samples = [sflow_v5(family, agent, 1, headers[0], first),
+               sflow_v5(family, agent, 1, headers[0], second),
+               sflow_v5(family, agent, 1, headers[2], 5000),
+               sflow_v5(family, agent, 2, headers[0], first)]
+    name = f"subagents_{family}"
+    write_pcap(name, samples)
+    write_datagrams(name, samples)
 PY
 
 check_log() {
@@ -155,7 +170,9 @@ check_log() {
 }
 
 assert_flow_tuples() {
-   python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+   python3 - "$1" "$2" "$3" "$4" <<'PY'
+from collections import Counter
+from ipaddress import ip_address
 import socket
 import struct
 import sys
@@ -167,30 +184,60 @@ def flow_signature(spec):
     return (socket.inet_aton(source) + socket.inet_aton(destination) +
             bytes((17, 0)) + struct.pack("!HH", int(sport), int(dport)))
 
-def exporter_signature(spec):
-    if ":" in spec:
-        return socket.inet_pton(socket.AF_INET6, spec) + b"sfl0"
-    return socket.inet_pton(socket.AF_INET, spec) + b"sfl0"
-
-for spec in filter(None, sys.argv[2].split(",")):
-    if data.count(flow_signature(spec)) != 1:
-        print(f"missing or duplicate expected flow {spec}", file=sys.stderr)
-        sys.exit(1)
-
 for spec in filter(None, sys.argv[3].split(",")):
     if flow_signature(spec) in data:
         print(f"unexpected overflow flow {spec}", file=sys.stderr)
         sys.exit(1)
 
-for spec in filter(None, sys.argv[4].split(",")):
-    if exporter_signature(spec) not in data:
-        print(f"missing expected exporter transport srcid {spec}/sfl0", file=sys.stderr)
-        sys.exit(1)
+def flow_dsrs(data):
+    offset = 0
+    while offset < len(data):
+        kind, _, words = struct.unpack_from("!BBH", data, offset)
+        end = offset + words * 4
+        assert offset < end <= len(data), "invalid record length"
+        offset += 4
+        if kind & 0xf0 == 0x10:  # flow audit record
+            fields = {}
+            while offset < end:
+                kind, subtype, qual, words = struct.unpack_from("!4B", data, offset)
+                if kind & 0x80:
+                    words = 1
+                elif subtype & 0x80:
+                    words = struct.unpack_from("!H", data, offset + 2)[0]
+                following = offset + words * 4
+                assert offset < following <= end, "invalid DSR length"
+                fields[kind] = data[offset:following]
+                offset = following
+            yield fields
+        offset = end
 
-for spec in filter(None, sys.argv[5].split(",")):
-    if exporter_signature(spec) in data:
-        print(f"unexpected overflow exporter transport srcid {spec}/sfl0", file=sys.stderr)
-        sys.exit(1)
+packets = Counter()
+flows = Counter()
+for fields in flow_dsrs(data):
+    trans = fields.get(0x01)
+    if trans is None or not trans[1] & 0x04:  # Offline input also models the outer UDP flow.
+        continue
+    assert trans[1] & 0x01 and trans[2] in (0x11, 0x12), "expected agent address + inf"
+    address_end = 8 if trans[2] == 0x11 else 20
+    assert len(trans) == address_end + 4 + (4 if trans[1] & 0x02 else 0)
+    agent = ip_address(trans[4:address_end])
+    sub_agent = struct.unpack_from("!I", trans, address_end)[0]
+    # The fixtures send short, one-way UDP flows (16-bit packet and byte counts).
+    meter = fields[0x10]
+    assert meter[2] in (6, 10), "expected one-way packet count"
+    packets[f"{agent}/{sub_agent}"] += struct.unpack_from("!H", meter, 4)[0]
+    flows[fields[0x02][4:18]] += 1  # IPv4 addresses, protocol and ports
+
+expected_flows = Counter(flow_signature(spec) for spec in sys.argv[2].split(","))
+if flows != expected_flows:
+    sys.exit(f"sampled flow tuples: got {flows}, expected {expected_flows}")
+
+expected = {}
+for spec in sys.argv[4].split(","):
+    identity, count = spec.split("=")
+    expected[identity] = int(count)
+if packets != expected:
+    sys.exit(f"packets by exporter: got {dict(packets)}, expected {expected}")
 PY
 }
 
@@ -202,7 +249,6 @@ verify_case_results() {
    expected_flows="$5"
    rejected_flows="$6"
    expected_exporters="$7"
-   rejected_exporters="$8"
 
    check_log "$label" "$log_path"
 
@@ -217,8 +263,8 @@ verify_case_results() {
       return
    elif [ ! -f "$output_path" ]; then
       fail "$label did not create an Argus output file (see $log_path)"
-   elif assert_flow_tuples "$output_path" "$expected_flows" "$rejected_flows" "$expected_exporters" "$rejected_exporters"; then
-      pass "$label retained registered exporters and sfl0 srcids while excluding overflow exporters"
+   elif assert_flow_tuples "$output_path" "$expected_flows" "$rejected_flows" "$expected_exporters"; then
+      pass "$label matched flow records and per-sub-agent packet counts"
    else
       fail "$label did not retain exactly the expected exporter flows and srcids (see $log_path)"
    fi
@@ -231,8 +277,7 @@ run_case() {
    expected_flows="$4"
    rejected_flows="$5"
    expected_exporters="$6"
-   rejected_exporters="$7"
-   extra_args="$8"
+   extra_args="$7"
    output_path="$WORKDIR/$label.argus"
    log_path="$WORKDIR/$label.log"
 
@@ -257,7 +302,7 @@ run_case() {
    fi
 
    verify_case_results "$label" "$log_path" "$output_path" "$expected_limit_logs" \
-      "$expected_flows" "$rejected_flows" "$expected_exporters" "$rejected_exporters"
+      "$expected_flows" "$rejected_flows" "$expected_exporters"
 }
 
 find_udp_port() {
@@ -298,7 +343,6 @@ run_live_case() {
    expected_flows="$4"
    rejected_flows="$5"
    expected_exporters="$6"
-   rejected_exporters="$7"
    output_path="$WORKDIR/$label.argus"
    log_path="$WORKDIR/$label.log"
    input_args=""
@@ -346,44 +390,38 @@ run_live_case() {
    PID=""
 
    verify_case_results "$label" "$log_path" "$output_path" "$expected_limit_logs" \
-      "$expected_flows" "$rejected_flows" "$expected_exporters" "$rejected_exporters"
+      "$expected_flows" "$rejected_flows" "$expected_exporters"
 }
 
 run_case "sflow_exporter_capacity" "sflow:$WORKDIR/capacity.pcap" 1 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
     "10.0.0.3:1003:10.0.1.3:2003" \
-    "192.0.2.10,2001:db8::1" \
-    "192.0.2.11"
+    "192.0.2.10/0=1,2001:db8::1/0=2"
 run_case "sflow_exporter_realtime" "sflow:$WORKDIR/capacity.pcap" 1 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
     "10.0.0.3:1003:10.0.1.3:2003" \
-    "192.0.2.10,2001:db8::1" \
-    "192.0.2.11" \
+    "192.0.2.10/0=1,2001:db8::1/0=2" \
     "-T 1"
 run_case "sflow_exporter_ipv6_identity" "sflow:$WORKDIR/ipv6_identity.pcap" 1 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
     "10.0.0.3:1003:10.0.1.3:2003" \
-    "2001:db8::1,2001:db8::2" \
-    "192.0.2.11"
+    "2001:db8::1/0=2,2001:db8::2/0=1"
 run_case "sflow_exporter_concurrent" "sflow:$WORKDIR/concurrent_left.pcap sflow:$WORKDIR/concurrent_right.pcap" 2 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004,10.0.0.5:1005:10.0.1.5:2005" \
     "10.0.0.3:1003:10.0.1.3:2003,10.0.0.6:1006:10.0.1.6:2006" \
-    "192.0.2.10,2001:db8::1,192.0.2.26,2001:db8::2" \
-    "192.0.2.11,192.0.2.27"
+    "192.0.2.10/0=1,2001:db8::1/0=1,192.0.2.26/0=1,2001:db8::2/0=1"
 
 LIVE_PORT_CAPACITY="$(find_udp_port)"
 run_live_case "sflow_live_exporter_capacity" "${LIVE_PORT_CAPACITY}=live_capacity" 1 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
     "10.0.0.3:1003:10.0.1.3:2003" \
-    "192.0.2.10,2001:db8::1" \
-    "192.0.2.11"
+    "192.0.2.10/0=1,2001:db8::1/0=2"
 
 LIVE_PORT_IPV6="$(find_udp_port)"
 run_live_case "sflow_live_exporter_ipv6_identity" "${LIVE_PORT_IPV6}=live_ipv6_identity" 1 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
     "10.0.0.3:1003:10.0.1.3:2003" \
-    "2001:db8::1,2001:db8::2" \
-    "192.0.2.11"
+    "2001:db8::1/0=2,2001:db8::2/0=1"
 
 LIVE_PORT_LEFT="$(find_udp_port)"
 LIVE_PORT_RIGHT="$(find_udp_port)"
@@ -393,8 +431,20 @@ done
 run_live_case "sflow_live_exporter_concurrent" "${LIVE_PORT_LEFT}=live_concurrent_left ${LIVE_PORT_RIGHT}=live_concurrent_right" 2 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004,10.0.0.5:1005:10.0.1.5:2005" \
     "10.0.0.3:1003:10.0.1.3:2003,10.0.0.6:1006:10.0.1.6:2006" \
-    "192.0.2.10,2001:db8::1,192.0.2.26,2001:db8::2" \
-    "192.0.2.11,192.0.2.27"
+    "192.0.2.10/0=1,2001:db8::1/0=1,192.0.2.26/0=1,2001:db8::2/0=1"
+
+tuple="10.0.0.1:1001:10.0.1.1:2001"
+overflow="10.0.0.3:1003:10.0.1.3:2003"
+for family in 1 2; do
+   if [ "$family" = 1 ]; then
+      counts="192.0.2.10/1=2,192.0.2.10/2147483649=1"
+   else
+      counts="2001:db8::1/1936092208=2,2001:db8::1/4294967295=1"
+   fi
+   name="subagents_$family"
+   run_case "sflow_$name" "sflow:$WORKDIR/$name.pcap" 1 "$tuple,$tuple" "$overflow" "$counts"
+   run_live_case "sflow_live_$name" "$(find_udp_port)=$name" 1 "$tuple,$tuple" "$overflow" "$counts"
+done
 
 if [ -s "$REGRESSION_FAIL_MARKER" ]; then
    exit 1

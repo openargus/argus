@@ -305,24 +305,23 @@ ArgusSflowAddressPointer(const SFLAddress *address)
 
 static void
 ArgusSetSflowExporterID(struct ArgusSourceStruct *src, const SFLAddress *address,
-                        size_t address_len)
+                        size_t address_len, uint32_t sub_agent_id)
 {
-   unsigned char source_id[sizeof(struct ArgusAddrStruct)];
-   const void *address_ptr = ArgusSflowAddressPointer(address);
+   uint32_t source_id[5];  /* Up to four address words followed by the interface word. */
 
-   bzero(source_id, sizeof(source_id));
-   bcopy(address_ptr, source_id, address_len);
-   bcopy("sfl0", source_id + address_len, 4);
-   setArgusID(src, source_id, address_len + 4,
+   memcpy(source_id, ArgusSflowAddressPointer(address), address_len);
+   source_id[address_len / sizeof(*source_id)] = htonl(sub_agent_id);
+   setArgusID(src, source_id, address_len + sizeof(sub_agent_id),
               address->type == SFLADDRESSTYPE_IP_V4 ?
               ARGUS_TYPE_IPV4 | ARGUS_TYPE_INTERFACE :
               ARGUS_TYPE_IPV6 | ARGUS_TYPE_INTERFACE);
+   src->trans.hdr.subtype |= ARGUS_SFLOW_SUBAGENT;
 }
 
 static struct ArgusSourceStruct *
 ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
                          unsigned int input_index,
-                         const SFLAddress *address, size_t address_len)
+                         const SFLAddress *address, size_t address_len, uint32_t sub_agent_id)
 {
    struct ArgusSourceStruct *src;
    struct ArgusDeviceStruct *input_device, *device;
@@ -358,7 +357,7 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
     */
    src->mode = 0;
 
-   ArgusSetSflowExporterID(src, address, address_len);
+   ArgusSetSflowExporterID(src, address, address_len, sub_agent_id);
    device->trans = src->trans;
    device->idtype = src->type;
 
@@ -373,7 +372,7 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
 static struct ArgusSourceStruct *
 ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
                       unsigned int input_index,
-                      const SFLAddress *address)
+                      const SFLAddress *address, uint32_t sub_agent_id)
 {
    struct ArgusSourceStruct *src = NULL;
    struct ArgusSflowExporterStruct *exporter;
@@ -402,6 +401,7 @@ ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
       for (i = 0; i < registry->count; i++) {
          exporter = &registry->exporters[i];
          if (exporter->source != NULL && exporter->type == address->type &&
+             exporter->sub_agent_id == sub_agent_id &&
              !memcmp(exporter->address, address_ptr, address_len)) {
             src = exporter->source;
             break;
@@ -421,9 +421,10 @@ ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
                registry->limitLogged = 1;
             }
          } else if ((src = ArgusCreateSflowExporter(stask, input_index, address,
-                                                      address_len)) != NULL) {
+                                                   address_len, sub_agent_id)) != NULL) {
             exporter = &registry->exporters[registry->count++];
             exporter->type = address->type;
+            exporter->sub_agent_id = sub_agent_id;
             bzero(exporter->address, sizeof(exporter->address));
             bcopy(address_ptr, exporter->address, address_len);
             exporter->source = src;
@@ -549,13 +550,13 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
       sptr->agentSubId = SFGetData32 (sptr);
    }
 
-   src = ArgusGetSflowExporter(stask, model->ArgusThisInterface, &sptr->agent_addr);
-   if (src == NULL)
-      return;
-
    sptr->sequenceNo = SFGetData32 (sptr);
    sptr->sysUpTime = SFGetData32 (sptr);
    count = SFGetData32 (sptr);
+
+   src = ArgusGetSflowExporter(stask, model->ArgusThisInterface, &sptr->agent_addr, sptr->agentSubId);
+   if (src == NULL)
+      return;
 
    for (i = 0; i < count; i++) {
       if ((u_char *)sptr->datap < sptr->endp) {
@@ -648,13 +649,13 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *stask, struct ArgusInterfac
       sptr->agentSubId = SFGetData32 (sptr);
    }
 
-   src = ArgusGetSflowExporter(stask, input_index, &sptr->agent_addr);
-   if (src == NULL)
-      return (retn);
-
    sptr->sequenceNo = SFGetData32 (sptr);
    sptr->sysUpTime = SFGetData32 (sptr);
    count = SFGetData32 (sptr);
+
+   src = ArgusGetSflowExporter(stask, input_index, &sptr->agent_addr, sptr->agentSubId);
+   if (src == NULL)
+      return (retn);
 
    for (i = 0; i < count; i++) {
       if ((u_char *)sptr->datap < sptr->endp) {

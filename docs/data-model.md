@@ -295,6 +295,16 @@ document for why the split exists.
 | 24 | `ARGUS_GENEVE_DSR` | `0x45` | `ArgusGeneveStruct` | **Sensor** | Geneve VNI/options + inner flow |
 | 25 | `ARGUS_CONTEXT_DSR` | `0x52` | `ArgusContextStruct` | **Sensor** | Persistent flow creation timestamp (`ctime`, sticky across status-window resets; see §4.3) |
 
+**sFlow source IDs (Transport DSR, index 0):** The address is the IPv4 or IPv6 agent address
+from the sFlow datagram. With the `ARGUS_SFLOW_SUBAGENT` subtype bit (`0x04`) and the
+`ARGUS_TYPE_INTERFACE` qualifier set, the four `inf` bytes immediately following the address
+are the unsigned 32-bit sFlow `agentSubId` in network byte order. For example, `00 00 13 88`
+means sub-agent 5000. Zero is a valid ID; Argus also uses zero for sFlow v2/v4, which omit
+this field. Decode all four bytes as a number, even when they look printable. Without the
+subtype bit, interface names retain their existing text interpretation. Older sFlow records
+used the literal `sfl0` and do not identify the original sub-agent. Clients that assume `inf`
+is always text may show an empty or incorrect interface for new sFlow records.
+
 For IPv4 fragment flows and their parents, IP Attribute qualifier `0x40` records an overlap
 observed in the reporting interval. `0x80` records a fragment with no usable byte range and
 adds one trailing network-order word after the ordinary IP attributes: a sampled IPv4 ID

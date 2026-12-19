@@ -73,9 +73,10 @@ Each fix falls into one of two categories:
 
 - **sFlow exporter registry bounds**: `test_sflow_exporter_registry.sh` configures a two-exporter
   source limit across both offline `sflow:<pcap>` and live `sflow://` inputs, retains IPv4 and full
-  IPv6 identities with per-exporter `"sfl0"` transport source IDs, drops a third identity before
-  source allocation, verifies realtime offline replay, and verifies independent capacity across
-  multiple offline and live sFlow inputs. The ASan/UBSan CI job runs this test, and the
+  IPv6 agent addresses, and checks the numeric sub-agent ID in each sampled flow's Transport DSR.
+  Sub-agents reporting identical tuples must produce independent records and packet counts, even
+  at capacity. It also verifies realtime offline replay and independent capacity across multiple
+  offline and live sFlow inputs. The ASan/UBSan CI job runs this test, and the
   `sflow-no-threads-regression` CI job repeats it after `./configure --without-threads`.
 
 - **Cisco NetFlow datagram bounds**: `test_netflow_datagram_bounds.sh` sends malformed Ethernet,

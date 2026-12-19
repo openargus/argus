@@ -171,6 +171,7 @@ int pcap_offline_read(pcap_t *, int, pcap_handler, u_char *);
 struct ArgusSflowExporterStruct {
    unsigned int type;
    unsigned char address[16];
+   uint32_t sub_agent_id;
    struct ArgusSourceStruct *source;
 };
 
