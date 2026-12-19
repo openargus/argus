@@ -1186,8 +1186,7 @@ Maximum number of live flow objects across all sources in the sensor process.
 The default is 1000000. Specify a decimal integer from 1 to 2147483647.
 Objects are allocated on demand, including fragment flows. At capacity Argus
 continues updating existing flows and declines new allocations until normal
-expiry or closure frees a slot. A supplement to each status MAR reports the current count, limit,
-and cumulative number of admissions refused at the limit. Hash bucket count and the pool
+expiry or closure frees a slot. Hash bucket count and the pool
 of records waiting for output are independent of this limit.
 
 .nf
