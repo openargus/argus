@@ -36,7 +36,8 @@ import sys
 workdir = sys.argv[1]
 
 def ethernet_ipv4_udp(payload, udp_length=None,
-                      source=b"\xc0\x00\x02\x01", destination=b"\xc0\x00\x02\x02"):
+                      source=b"\xc0\x00\x02\x01", destination=b"\xc0\x00\x02\x02",
+                      sport=2055, dport=2055):
     ethernet = b"\x02\x00\x00\x00\x00\x02" + b"\x02\x00\x00\x00\x00\x01" + b"\x08\x00"
     total_length = 20 + 8 + len(payload)
     if udp_length is None:
@@ -46,16 +47,16 @@ def ethernet_ipv4_udp(payload, udp_length=None,
         0x45, 0, total_length, 0, 0, 64, 17, 0,
         source, destination,
     )
-    udp = struct.pack("!HHHH", 2055, 2055, udp_length, 0)
+    udp = struct.pack("!HHHH", sport, dport, udp_length, 0)
     return ethernet + ipv4 + udp + payload
 
-def ethernet_ipv6_udp(payload, source, destination, udp_length=None):
+def ethernet_ipv6_udp(payload, source, destination, udp_length=None, sport=2055, dport=2055):
     ethernet = b"\x02\x00\x00\x00\x00\x02" + b"\x02\x00\x00\x00\x00\x01" + b"\x86\xdd"
     if udp_length is None:
         udp_length = 8 + len(payload)
     ipv6 = struct.pack("!IHBB16s16s", 0x60000000, 8 + len(payload), 17, 64,
                        source, destination)
-    udp = struct.pack("!HHHH", 2055, 2055, udp_length, 0)
+    udp = struct.pack("!HHHH", sport, dport, udp_length, 0)
     return ethernet + ipv6 + udp + payload
 
 def write_pcap_frames(name, frames):
@@ -207,8 +208,7 @@ write_pcap(
     "v9_template_source_cache",
     [v9_header(1, source_id) + v9_template for source_id in range(1, 21)] + [v9_header(1, 20) + v9_data],
 )
-# NetFlow v9 template IDs are scoped to exporter address and source ID. A
-# second exporter with the same source ID must not replace the first template.
+# Different exporter addresses can use the same source ID and template ID.
 exporter_a = b"\xc0\x00\x02\x01"
 exporter_b = b"\xc0\x00\x02\x02"
 collector = b"\xc0\x00\x02\xfe"
@@ -253,6 +253,32 @@ write_pcap_frames(
                           bytes.fromhex("20010db80000000000000000000000fe"), exporter_v6_a),
     ],
 )
+# Each session advertises template 256, then sends one matching record. The
+# first session uses the four-field template; the others also export ports.
+def write_session_capture(name, frame, sender, collector, other):
+    port_template = flowset(0, struct.pack("!HH", 256, 6) + v9_template_body[4:] +
+                            struct.pack("!HHHH", 7, 2, 11, 2))
+    port_data = v9_data_for_id(256, v9_data[4:] + struct.pack("!HH", 12345, 443))
+    sessions = [
+        (sender, collector, 31000, 2055, 7),
+        (sender, collector, 31001, 2055, 7),
+        (sender, collector, 31000, 2056, 7),
+        (sender, other,     31000, 2055, 7),
+        (other, collector,  31000, 2055, 7),
+        (collector, sender, 2055, 31000, 7),
+        (sender, collector, 31000, 2055, 8),
+    ]
+    templates, records = [], []
+    for index, (src, dst, sport, dport, source_id) in enumerate(sessions):
+        endpoints = dict(source=src, destination=dst, sport=sport, dport=dport)
+        header = v9_header(1, source_id)
+        templates.append(frame(header + (v9_template if index == 0 else port_template), **endpoints))
+        records.append(frame(header + (v9_data if index == 0 else port_data), **endpoints))
+    write_pcap_frames(name, templates + records)
+
+write_session_capture("v9_ipv4_sessions", ethernet_ipv4_udp, collector, exporter_a, exporter_b)
+write_session_capture("v9_ipv6_sessions", ethernet_ipv6_udp, collector_v6, exporter_v6_a, exporter_v6_b)
+
 # The default cache admits 256 active exporters and rejects a new source
 # without evicting an existing exporter's template state.
 overflow_templates = [v9_header(1, source_id) + v9_template for source_id in range(1, 258)]
@@ -408,10 +434,15 @@ run_offline_case() {
    expect_output="$3"
    expected_records="${4:-}"
    pcap_path="$WORKDIR/$case_name.pcap"
-   output_path="$WORKDIR/$case_name.argus"
-   log_path="$WORKDIR/$case_name.log"
+   config="${5:-}"
+   output_path="$WORKDIR/$case_name${config:+_configured}.argus"
+   log_path="$WORKDIR/$case_name${config:+_configured}.log"
 
-   HOME=/tmp "$ARGUS_BIN" -r "cisco:$pcap_path" -w "$output_path" -P 0 -D 0 >"$log_path" 2>&1 &
+   set --
+   if [ -n "$config" ]; then
+      set -- -F "$config"
+   fi
+   HOME=/tmp "$ARGUS_BIN" "$@" -r "cisco:$pcap_path" -w "$output_path" -P 0 -D 0 >"$log_path" 2>&1 &
    PID=$!
 
    if wait_for_exit "$PID" 50; then
@@ -523,6 +554,11 @@ run_offline_case "NetFlow v9 IPv4 exporter template isolation" "v9_ipv4_exporter
 run_offline_case "NetFlow v9 reverse IPv4 exporter template isolation" "v9_ipv4_exporter_isolation_reverse" yes
 run_offline_case "NetFlow v9 IPv6 exporter template isolation" "v9_ipv6_exporter_isolation" yes
 run_offline_case "NetFlow v9 reverse IPv6 exporter template isolation" "v9_ipv6_exporter_isolation_reverse" yes
+printf 'ARGUS_FLOW_TYPE=Unidirectional\n' > "$WORKDIR/unidirectional.conf"
+for family in ipv4 ipv6; do
+   run_offline_case "NetFlow v9 $family UDP sessions" "v9_${family}_sessions" yes 7
+   run_offline_case "NetFlow v9 $family unidirectional UDP sessions" "v9_${family}_sessions" yes 7 "$WORKDIR/unidirectional.conf"
+done
 run_offline_case "NetFlow v9 cache limit rejects new exporter" "v9_template_source_cache_overflow" no
 run_offline_case "NetFlow v9 cache limit retains existing exporter" "v9_template_source_cache_retains_existing" yes
 run_offline_case "NetFlow v9 overwide template does not fill cache" "v9_overwide_template_does_not_fill_cache" yes

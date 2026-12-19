@@ -5781,6 +5781,13 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
                tflow->ipv6_flow.sport    = sport;
                tflow->ipv6_flow.dport    = dport;
             }
+         } else if (!(tflow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT)) {
+            /* Unidirectional transport tuples keep wire order. Fragment keys
+             * use the port slots for the fragment ID instead. */
+            memcpy(tflow->ipv6_flow.ip_src, saddr, sizeof(saddr));
+            memcpy(tflow->ipv6_flow.ip_dst, daddr, sizeof(daddr));
+            tflow->ipv6_flow.sport = sport;
+            tflow->ipv6_flow.dport = dport;
          }
 
       } else {
