@@ -47,6 +47,7 @@
 #include <ArgusModeler.h>
 #include <ArgusUtil.h>
 #include <ArgusSflow.h>
+#include "ArgusGetTimeOfDay.h"
 
 
 void ArgusParseSFlowRecord (struct ArgusModelerStruct *, void *);
@@ -117,15 +118,11 @@ static void SFDecodeIPLayer4(SFSample *, u_char *);
 
 int ArgusProcessSflowDatagram (struct ArgusSourceStruct *, struct ArgusInterfaceStruct *, int);
 
-static void ArgusParseSFFlowSample(struct ArgusSourceStruct *, SFSample *, int);
 static void ArgusParseSFCountersSample(struct ArgusSourceStruct *, SFSample *, int);
 
 static void 
-ArgusParseSFFlowSample(struct ArgusSourceStruct *src, SFSample *sptr, int state)
+ArgusParseSFFlowSample(struct ArgusSourceStruct *src, SFSample *sptr, int state, struct timeval *tvp)
 {
-   struct timeval tvbuf, *tvp = &tvbuf;
-   gettimeofday(tvp, 0L);
-
    if (sptr->datagramVersion >= 5) {
       u_char *start, *outer_end, *sample_end;
       uint32_t i, len, num;
@@ -356,6 +353,8 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
     * rather than re-entering ArgusParseSflowRecord() via ArgusApp.c.
     */
    src->mode = 0;
+   /* Only the enclosing capture drives playback, once per datagram. */
+   setArgusRealTime(src, 0);
 
    ArgusSetSflowExporterID(src, address, address_len, sub_agent_id);
    device->trans = src->trans;
@@ -517,6 +516,8 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
       return;
 
    stask = model->ArgusSrc;
+   /* All samples inherit the enclosing packet's normalized capture time. */
+   struct timeval captured = model->ArgusGlobalTime;
    cnt = model->ArgusThisSnapEnd - (u_char *)ptr;
 
    bzero(sptr, sizeof (sample));
@@ -564,13 +565,13 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
          if (sptr->datagramVersion >= 5) {
             switch (sptr->sampleType) {
                case SFLFLOW_SAMPLE:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE, &captured);
                   break;
                case SFLCOUNTERS_SAMPLE:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_FALSE);
                   break;
                case SFLFLOW_SAMPLE_EXPANDED:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_TRUE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_TRUE, &captured);
                   break;
                case SFLCOUNTERS_SAMPLE_EXPANDED:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_TRUE);
@@ -582,7 +583,7 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
          } else {
             switch (sptr->sampleType) {
                case FLOWSAMPLE:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE, &captured);
                   break;
                case COUNTERSSAMPLE:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_FALSE);
@@ -605,6 +606,7 @@ int
 ArgusProcessSflowDatagram (struct ArgusSourceStruct *stask, struct ArgusInterfaceStruct *inf, int cnt)
 {
    struct ArgusSourceStruct *src = NULL;
+   struct timeval received;
    SFSample sample, *sptr = &sample;
    unsigned int input_index;
    uint32_t count;
@@ -615,6 +617,8 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *stask, struct ArgusInterfac
        (inf >= &stask->ArgusInterface[stask->ArgusInterfaces]))
       return (retn);
 
+   if (ArgusGetTimeOfDay(stask, &received) < 0)
+      return (retn);
    input_index = (unsigned int)(inf - stask->ArgusInterface);
 
    bzero(sptr, sizeof (sample));
@@ -663,13 +667,13 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *stask, struct ArgusInterfac
          if (sptr->datagramVersion >= 5) {
             switch (sptr->sampleType) {
                case SFLFLOW_SAMPLE:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE, &received);
                   break;
                case SFLCOUNTERS_SAMPLE:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_FALSE);
                   break;
                case SFLFLOW_SAMPLE_EXPANDED:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_TRUE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_TRUE, &received);
                   break;
                case SFLCOUNTERS_SAMPLE_EXPANDED:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_TRUE);
@@ -681,7 +685,7 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *stask, struct ArgusInterfac
          } else {
             switch (sptr->sampleType) {
                case FLOWSAMPLE:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE, &received);
                   break;
                case COUNTERSSAMPLE:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_FALSE);

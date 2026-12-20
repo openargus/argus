@@ -466,7 +466,11 @@ retains `ARGUS_CONTEXT_INDEX` alongside `ARGUS_FLOW_INDEX` and `ARGUS_TRANSPORT_
 |---:|---:|---|
 | 0 | 4 | DSR header (`type=0x52`, `subtype=0x01` `ARGUS_TIME_ABSOLUTE_TIMESTAMP`, `qual=0x00`, `len=3`) |
 | 4 | 4 | `ctime.tv_sec` (32-bit seconds, network byte order on wire) |
-| 8 | 4 | `ctime.tv_usec` (32-bit fractional timestamp from `ArgusGlobalTime` — microseconds by default, nanoseconds when built with `ARGUS_NANOSECONDS` — network byte order on wire) |
+| 8 | 4 | `ctime.tv_usec` (32-bit fraction in the same units as the Time DSR: nanoseconds by default, microseconds with `--without-nanoseconds`, network byte order) |
+
+All samples in an sFlow datagram share one observation time. For `sflow:<pcap>` this is the
+capture timestamp of the enclosing UDP packet, even during `-T` replay. For a live `sflow://`
+listener it is the sensor's receive time for that datagram.
 
 Generation is enabled by default (`ARGUS_GENERATE_CREATION_TIME=yes`) and can be disabled with
 `ARGUS_GENERATE_CREATION_TIME=no` in `argus.conf` (there is no command-line flag equivalent).

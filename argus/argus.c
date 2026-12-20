@@ -152,6 +152,7 @@ usage(void)
    fprintf (stdout, "         -s <bytes>              set the packet snaplen size.\n");
    fprintf (stdout, "         -S <secs>               set FAR Status Report Time Interval (60s).\n");
    fprintf (stdout, "         -t                      indicate that packetfile is MOAT Tsh format. \n");
+   fprintf (stdout, "         -T <timescale>          replay input at a multiple of capture speed (1 = real time).\n");
    fprintf (stdout, "         -u <userid>             specify user id for daemon.\n");
    fprintf (stdout, "         -g <groupid>            specify group id for daemon.\n");
    fprintf (stdout, "         -U <bytes>              specify the number of user bytes to capture.\n");
@@ -984,7 +985,7 @@ ArgusScheduleShutDown (int sig)
     * ArgusShutDownSig/ArgusShutDownFlag must always be set, in every build
     * configuration -- they are the flag every capture/read loop actually
     * polls to notice a requested shutdown (see e.g. ArgusModeler.c's
-    * ArgusProcessPacket() stall loop and ArgusSource.c's several capture
+    * ArgusPaceReplay() wait loop and ArgusSource.c's several capture
     * read loops). Previously these two assignments were nested inside
     * "#ifdef ARGUSDEBUG", which is only defined in local developer builds
     * (via the gitignored ".debug" marker file, consumed by configure) and
@@ -2120,6 +2121,8 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
    daemonflag = 0;
    setArgusFlowLimit(ARGUS_DEFAULT_FLOW_LIMIT);
    model->ArgusCiscoSenderLimit = ARGUS_DEFAULT_CISCO_SENDER_LIMIT;
+   setArgusSflowExporterLimit(ArgusSourceTask, ARGUS_DEFAULT_SFLOW_EXPORTERS);
+   setArgusCreationTime(model, 1);
    setArgusID (ArgusSourceTask, 0, 0, 0);
    clearArgusWfile ();
    clearArgusDevice (ArgusSourceTask);

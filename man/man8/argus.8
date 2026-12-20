@@ -256,7 +256,9 @@ Indicate that the expected packet capture input file is a
 (tsh) packet capture file.
 .TP 5 5
 .B \-T timescale
-Specify a playback timescale for realtime processing of input packets.
+Replay a capture at a multiple of its original speed. Use 1 for real time,
+2 for twice the original speed, or 0.5 for half speed. Replay preserves
+capture timestamps. By default, input files are processed without pacing.
 .TP 5 5
 .B \-u
 <user>

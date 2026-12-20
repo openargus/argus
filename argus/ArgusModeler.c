@@ -47,6 +47,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <ctype.h>
+#include <time.h>
 
 #include <argus.h>
 #include <ArgusNetflow.h>
@@ -236,6 +237,7 @@ ArgusInitModeler(struct ArgusModelerStruct *model)
    model->ArgusMajorVersion = VERSION_MAJOR;
    model->ArgusMinorVersion = VERSION_MINOR;
    model->ArgusSnapLen = ARGUS_MINSNAPLEN;
+   model->ArgusReplayStartNs = 0;
 
    ArgusGetTimeOfDay(model->ArgusSrc, &model->ArgusGlobalTime);
 
@@ -2223,6 +2225,70 @@ ArgusProcessUDToEHdr (struct ArgusModelerStruct *model, char *p, int length)
 }
 
 
+/* Anchor the capture timeline to one monotonic clock reading per model.
+ * Processing time and oversleep count toward subsequent packet deadlines.
+ * The capture time may alias ArgusGlobalTime, which advances during gaps. */
+static void
+ArgusPaceReplay(struct ArgusModelerStruct *model, const struct timeval *tvp)
+{
+   if (!tvp || !model->ArgusSrc->ArgusReadingOffLine)
+      return;
+
+   const double speed = getArgusRealTime(model->ArgusSrc);
+   if (speed <= 0 || !isfinite(speed))
+      return;
+
+#if defined(ARGUS_NANOSECONDS)
+   const int64_t ticks_per_sec = 1000000000;
+#else
+   const int64_t ticks_per_sec = 1000000;
+#endif
+   const double ticks_per_ns = speed * ticks_per_sec / 1e9;
+   const struct timeval packet = *tvp;
+   const int64_t target = model->ArgusReplayStartNs ?
+                          ArgusTimeDiff(&model->ArgusReplayOrigin, &packet) : 0;
+
+   while (!ArgusShutDownFlag) {
+      struct timespec now;
+      if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+         ArgusLog(LOG_ERR, "ArgusPaceReplay: clock_gettime: %s", strerror(errno));
+         break;
+      }
+      int64_t ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+      if (!model->ArgusReplayStartNs) {
+         model->ArgusReplayOrigin = packet;
+         model->ArgusReplayStartNs = ns;
+         break;
+      }
+
+      double elapsed = (ns - model->ArgusReplayStartNs) * ticks_per_ns;
+      if (elapsed >= target)
+         break;
+
+      /* Service status/expiry queues and check shutdown during long gaps. */
+      int64_t ticks = (int64_t)elapsed;
+      int64_t fraction = model->ArgusReplayOrigin.tv_usec + ticks % ticks_per_sec;
+      model->ArgusGlobalTime.tv_sec = model->ArgusReplayOrigin.tv_sec +
+                                      ticks / ticks_per_sec + fraction / ticks_per_sec;
+      model->ArgusGlobalTime.tv_usec = fraction % ticks_per_sec;
+      if (ArgusUpdateTime(model)) {
+         ArgusQueueManager(model);
+         ArgusModelerStats(model);
+#if !defined(ARGUS_THREADS)
+         ArgusOutputProcess(ArgusOutputTask);
+#endif
+      }
+
+      double remaining = (target - elapsed) / ticks_per_ns;
+      struct timespec pause = {0, (long)ceil(fmin(remaining, 100000000.0))};
+      if (nanosleep(&pause, NULL) < 0 && errno != EINTR) {
+         ArgusLog(LOG_ERR, "ArgusPaceReplay: nanosleep: %s", strerror(errno));
+         break;
+      }
+   }
+   model->ArgusGlobalTime = packet;
+}
+
 int ArgusProcessLcpPacket (struct ArgusSourceStruct *, struct lcp_hdr *, int, struct timeval *);
 
 int
@@ -2234,6 +2300,7 @@ ArgusProcessLcpPacket (struct ArgusSourceStruct *src, struct lcp_hdr *lcp, int l
    int retn = 0, status = 0;
 
    model->ArgusTotalPacket++;
+   ArgusPaceReplay(model, tvp);
    ArgusResetPrpPacketState(model);
    model->ArgusThisPacket = (unsigned char *)lcp;
    model->ArgusThisEncapsLength = 0;
@@ -2317,7 +2384,6 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
    struct ArgusSystemFlow *tflow = NULL;
    struct ArgusFlowStruct *flow = NULL;
    char *ptr = p;
-   float value;
    int retn = 0;
 
    model->ArgusTotalPacket++;
@@ -2335,77 +2401,7 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
    model->ArgusThisPacket8021QEncaps = 0;
    model->ArgusInProtocol = 1;
 
-   if ((value = getArgusRealTime (model->ArgusSrc)) > 0) {
-      long long tdiff, rtdiff;
-      int tvalue;
-
-      gettimeofday(&model->ArgusNowTime, 0L);
-/*
-#ifdef ARGUSDEBUG
-      ArgusDebug (3, "ArgusProcessPacket: now %d.%06d global %d.%06d \n",
-                          model->ArgusNowTime.tv_sec, model->ArgusNowTime.tv_usec,
-                          model->ArgusGlobalTime.tv_sec, model->ArgusGlobalTime.tv_usec);
-#endif 
-*/
-      if (model->ArgusLastPacketTimer.tv_sec) {
-         tdiff  = ArgusTimeDiff (&model->ArgusLastPacketTimer, tvp);
-         rtdiff = ArgusTimeDiff (&model->ArgusAdjustedTimer, &model->ArgusNowTime);
-         tvalue = (int)(rtdiff * value);
-
-         if (tvalue > 0) {
-            struct timespec tsbuf, *ts = &tsbuf;
-            if (tvalue < 100000) {
-               ts->tv_sec  = 0;
-               ts->tv_nsec = tvalue * 1000;
-            } else {
-               ts->tv_sec  = 0;
-               ts->tv_nsec = 100000000;
-            }
-            nanosleep (ts, NULL);
-
-            while (((tdiff - tvalue) > 0) && !(ArgusShutDownFlag)) {
-#ifdef ARGUSDEBUG
-               ArgusDebug (8, "ArgusProcessPacket: stalling tdiff %lld  rtdiff %lld  tvalue %d\n", tdiff, rtdiff, tvalue);
-#endif 
-               model->ArgusGlobalTime = model->ArgusLastPacketTimer;
-
-               if (model->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) {
-                  model->ArgusGlobalTime.tv_sec  += (tvalue / 1000000000);
-                  model->ArgusGlobalTime.tv_usec += (tvalue % 1000000000);
-
-                  while (model->ArgusGlobalTime.tv_usec >= 1000000000) {
-                     model->ArgusGlobalTime.tv_sec++;
-                     model->ArgusGlobalTime.tv_usec -= 1000000000;
-                  }
-               } else {
-                  model->ArgusGlobalTime.tv_sec  += (tvalue / 1000000);
-                  model->ArgusGlobalTime.tv_usec += (tvalue % 1000000);
-
-                  while (model->ArgusGlobalTime.tv_usec >= 1000000) {
-                     model->ArgusGlobalTime.tv_sec++;
-                     model->ArgusGlobalTime.tv_usec -= 1000000;
-                  }
-               }
-
-               if (ArgusUpdateTime (model)) {
-                  ArgusQueueManager(model);
-                  ArgusModelerStats(model);
-#if !defined(ARGUS_THREADS)
-                  ArgusOutputProcess(ArgusOutputTask);
-#endif
-               }
-
-               gettimeofday(&model->ArgusNowTime, 0L);
-               rtdiff = ArgusTimeDiff (&model->ArgusAdjustedTimer, &model->ArgusNowTime);
-               tvalue = (long long)(rtdiff * value);
-            }
-         }
-      }
-
-      model->ArgusGlobalTime = *tvp;
-      model->ArgusLastPacketTimer = *tvp;
-      model->ArgusAdjustedTimer   = model->ArgusNowTime;
-   }
+   ArgusPaceReplay(model, tvp);
 
    if (!(length) && !(tvp) && !(p) && !(ArgusShutDownFlag))
       ArgusModelerCleanUp (model); 
@@ -2525,6 +2521,7 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
    if (model->ArgusSrc->sNflag >= model->ArgusTotalPacket)
       return (retn);
 
+   ArgusPaceReplay(model, tvp);
    model->state &= ~ARGUS_DIRECTION;
 
    if (!(length) && !(tvp) && !(ip))
@@ -2627,6 +2624,7 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
    if (model->ArgusSrc->sNflag >= model->ArgusTotalPacket)
       return (retn);
 
+   ArgusPaceReplay(model, tvp);
    model->state &= ~ARGUS_DIRECTION;
 
    if (!(length) && !(tvp) && !(ep))

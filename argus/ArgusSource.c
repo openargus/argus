@@ -625,7 +625,11 @@ ArgusOpenInterface(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *devi
       case ARGUS_SFLOW_DATA_SOURCE: {
 
          inf->ArgusDevice = device;
+#if defined(ARGUS_NANOSECONDS)
+         src->timeStampType = ARGUS_TYPE_UTC_NANOSECONDS;
+#else
          src->timeStampType = ARGUS_TYPE_UTC_MICROSECONDS;
+#endif
          inf->hostname = device->name;
          inf->mode = device->mode;
          hostname = inf->hostname;
@@ -4652,8 +4656,7 @@ ArgusPppBsdosPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    unsigned int snaplen = caplen;
    unsigned short ptype = 0;
 
-   tvp->tv_sec  = h->ts.tv_sec;
-   tvp->tv_usec = h->ts.tv_usec;
+   ArgusGetPcapPkthdrTime(src, h, tvp);
 
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
@@ -4741,8 +4744,7 @@ ArgusSlipPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    unsigned int length = h->len;
    unsigned int caplen = h->caplen;
 
-   tvp->tv_sec  = h->ts.tv_sec;
-   tvp->tv_usec = h->ts.tv_usec;
+   ArgusGetPcapPkthdrTime(src, h, tvp);
 
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
@@ -4793,8 +4795,7 @@ ArgusSllPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    struct ether_header *ep = (struct ether_header *)src->ArgusSllPkt;
    u_short pkttype;
 
-   tvp->tv_sec  = h->ts.tv_sec;
-   tvp->tv_usec = h->ts.tv_usec;
+   ArgusGetPcapPkthdrTime(src, h, tvp);
 
    if (src->ArgusReadingOffLine)
       src->ArgusInputOffset = ftell(src->ArgusPacketInput);
@@ -5987,6 +5988,8 @@ pcap_open_offline_with_tstamp_precision() takes an  additional  precision  argum
        SION_NANO is specified, packet time stamps will be supplied in seconds and nanoseconds. 
 */
 
+      /* Older libpcap readers always return microseconds. */
+      src->timeStampType = ARGUS_TYPE_UTC_MICROSECONDS;
 #if defined(HAVE_PCAP_FOPEN_OFFLINE)
 # if defined(HAVE_PCAP_FOPEN_OFFLINE_WITH_TSTAMP_PRECISION)
 #  if defined(ARGUS_NANOSECONDS)

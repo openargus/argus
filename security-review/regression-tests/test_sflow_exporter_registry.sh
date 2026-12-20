@@ -34,6 +34,8 @@ cat >"$WORKDIR/argus.conf" <<'EOF'
 ARGUS_HASHTABLE_SIZE=2
 ARGUS_SFLOW_MAX_EXPORTERS=2
 EOF
+cp "$WORKDIR/argus.conf" "$WORKDIR/no-ctime.conf"
+echo ARGUS_GENERATE_CREATION_TIME=no >>"$WORKDIR/no-ctime.conf"
 
 python3 - "$WORKDIR" <<'PY'
 import struct
@@ -170,14 +172,16 @@ check_log() {
 }
 
 assert_flow_tuples() {
-   python3 - "$1" "$2" "$3" "$4" <<'PY'
+   python3 - "$1" "$2" "$3" "$4" "$label" "$live_start" <<'PY'
 from collections import Counter
 from ipaddress import ip_address
 import socket
 import struct
 import sys
+import time
 
 data = open(sys.argv[1], "rb").read()
+label, live_start = sys.argv[5], int(sys.argv[6])
 
 def flow_signature(spec):
     source, sport, destination, dport = spec.split(":")
@@ -222,6 +226,24 @@ for fields in flow_dsrs(data):
     assert len(trans) == address_end + 4 + (4 if trans[1] & 0x02 else 0)
     agent = ip_address(trans[4:address_end])
     sub_agent = struct.unpack_from("!I", trans, address_end)[0]
+    # The first absolute Time DSR timestamp and the flow creation timestamp
+    # must describe the same first observation, in the advertised units.
+    timing = fields[0x03]
+    assert timing[2] in (0x18, 0x19)
+    scale = 1000 if timing[2] == 0x19 else 1
+    sec, fraction = struct.unpack_from("!II", timing, 4)
+    if label == "sflow_explicit_config":
+        assert 0x52 not in fields, "creation time should be disabled after -X -F"
+    else:
+        assert fields[0x52][4:] == timing[4:12], "unexpected creation timestamp"
+    if live_start:
+        received = sec * 1000000 + fraction // scale
+        assert live_start <= received <= time.time_ns() // 1000, (live_start, received)
+    elif label in ("sflow_exporter_capacity", "sflow_exporter_realtime",
+                   "sflow_explicit_config", "sflow_reset_config", "sflow_clean_config"):
+        # Two empty datagrams precede the four sampled packets in capacity.pcap.
+        sample = fields[0x02][7]  # last byte of sampled IPv4 source
+        assert (sec, fraction) == (1, (sample + 1) * 1000 * scale), (sample, sec, fraction)
     # The fixtures send short, one-way UDP flows (16-bit packet and byte counts).
     meter = fields[0x10]
     assert meter[2] in (6, 10), "expected one-way packet count"
@@ -264,9 +286,9 @@ verify_case_results() {
    elif [ ! -f "$output_path" ]; then
       fail "$label did not create an Argus output file (see $log_path)"
    elif assert_flow_tuples "$output_path" "$expected_flows" "$rejected_flows" "$expected_exporters"; then
-      pass "$label matched flow records and per-sub-agent packet counts"
+      pass "$label matched timestamps, flow records and per-sub-agent packet counts"
    else
-      fail "$label did not retain exactly the expected exporter flows and srcids (see $log_path)"
+      fail "$label produced unexpected timestamps, flows or exporter IDs (see $log_path)"
    fi
 }
 
@@ -277,12 +299,16 @@ run_case() {
    expected_flows="$4"
    rejected_flows="$5"
    expected_exporters="$6"
-   extra_args="$7"
+   shift 6
+   if [ "$#" -eq 0 ]; then
+      set -- -F "$WORKDIR/argus.conf"
+   fi
+   live_start=0
    output_path="$WORKDIR/$label.argus"
    log_path="$WORKDIR/$label.log"
 
    # shellcheck disable=SC2086
-   HOME=/tmp "$ARGUS_BIN" -F "$WORKDIR/argus.conf" $extra_args -r $input_args \
+   HOME=/tmp "$ARGUS_BIN" "$@" -r $input_args \
       -w "$output_path" -P 0 -D 0 >"$log_path" 2>&1 &
    PID=$!
 
@@ -365,6 +391,7 @@ run_live_case() {
       return
    fi
 
+   live_start="$(python3 -c 'import time; print(time.time_ns() // 1000)')"
    for entry in $targets; do
       port="${entry%%=*}"
       bin_name="${entry#*=}"
@@ -393,15 +420,20 @@ run_live_case() {
       "$expected_flows" "$rejected_flows" "$expected_exporters"
 }
 
-run_case "sflow_exporter_capacity" "sflow:$WORKDIR/capacity.pcap" 1 \
-    "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
-    "10.0.0.3:1003:10.0.1.3:2003" \
-    "192.0.2.10/0=1,2001:db8::1/0=2"
-run_case "sflow_exporter_realtime" "sflow:$WORKDIR/capacity.pcap" 1 \
-    "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
-    "10.0.0.3:1003:10.0.1.3:2003" \
-    "192.0.2.10/0=1,2001:db8::1/0=2" \
-    "-T 1"
+capacity="sflow:$WORKDIR/capacity.pcap"
+accepted="10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004"
+third="10.0.0.3:1003:10.0.1.3:2003"
+exporters="192.0.2.10/0=1,2001:db8::1/0=2"
+run_case "sflow_exporter_capacity" "$capacity" 1 "$accepted" "$third" "$exporters"
+run_case "sflow_exporter_realtime" "$capacity" 1 "$accepted" "$third" "$exporters" \
+    -F "$WORKDIR/argus.conf" -T 1
+run_case "sflow_explicit_config" "$capacity" 1 "$accepted" "$third" "$exporters" \
+    -X -F "$WORKDIR/no-ctime.conf"
+# Clearing the file must restore both creation timestamps and admission of the third exporter.
+run_case "sflow_clean_config" "$capacity" 0 "$accepted,$third" "" "$exporters,192.0.2.11/0=1" \
+    -X -H 16
+run_case "sflow_reset_config" "$capacity" 0 "$accepted,$third" "" "$exporters,192.0.2.11/0=1" \
+    -F "$WORKDIR/no-ctime.conf" -X -H 16
 run_case "sflow_exporter_ipv6_identity" "sflow:$WORKDIR/ipv6_identity.pcap" 1 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
     "10.0.0.3:1003:10.0.1.3:2003" \

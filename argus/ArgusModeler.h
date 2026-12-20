@@ -340,7 +340,6 @@ struct ArgusModelerStruct {
  
    struct timeval ArgusGlobalTime;
    struct timeval ArgusStartTime;
-   struct timeval ArgusNowTime;
    struct timeval ArgusUpdateInterval;
    struct timeval ArgusUpdateTimer;
 
@@ -375,8 +374,8 @@ struct ArgusModelerStruct {
    long long ArgusTotalUpdates;
    long long ArgusLastUpdates;
 
-   struct timeval ArgusLastPacketTimer;
-   struct timeval ArgusAdjustedTimer;
+   struct timeval ArgusReplayOrigin;
+   int64_t ArgusReplayStartNs;
  
    int ArgusMajorVersion;
    int ArgusMinorVersion;

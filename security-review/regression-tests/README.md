@@ -65,6 +65,10 @@ Each fix falls into one of two categories:
   processing, and confirms that a pcap filename merely containing `.erf` remains on the libpcap
   path. The ASan/UBSan CI job runs this test.
 
+- **Replay timing**: `test_replay_timing.sh` compares `-T 1` with unpaced input, checks faster
+  and slower replay on Ethernet and raw IP captures, verifies the original timestamp range,
+  and sends SIGTERM during a long packet gap.
+
 - **sFlow datagram bounds**: `test_sflow_datagram_bounds.sh` sends malformed datagrams through
   both offline `sflow:<pcap>` and live `sflow://` sources. It covers a truncated version field,
   IPv6 agent address, oversized encoded string, sampled-header record, and sampled IPv4, IPv6,
@@ -75,9 +79,9 @@ Each fix falls into one of two categories:
   source limit across both offline `sflow:<pcap>` and live `sflow://` inputs, retains IPv4 and full
   IPv6 agent addresses, and checks the numeric sub-agent ID in each sampled flow's Transport DSR.
   Sub-agents reporting identical tuples must produce independent records and packet counts, even
-  at capacity. It also verifies realtime offline replay and independent capacity across multiple
-  offline and live sFlow inputs. The ASan/UBSan CI job runs this test, and the
-  `sflow-no-threads-regression` CI job repeats it after `./configure --without-threads`.
+  at capacity. It also checks capture and live receive timestamps, creation time, real-time
+  replay, independent limits across inputs, and `-X` before and after `-F`. The ASan/UBSan CI job
+  runs this test. The `sflow-no-threads-regression` job repeats it after `./configure --without-threads`.
 
 - **Cisco NetFlow datagram bounds**: `test_netflow_datagram_bounds.sh` sends malformed Ethernet,
    IPv4, and UDP payloads through the offline `cisco:<pcap>` path. It covers short version headers,
