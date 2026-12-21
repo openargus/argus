@@ -33,9 +33,10 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
   For each IP endpoint, `0` means the interface itself, `1` its subnet and `2` elsewhere
   or no assignment. Default: off. See [configuration and fallback examples](docs/configuration.md#endpoint-locality).
 - The numeric ordering differs from legacy client locality scores and symbolic names.
-  Pipelines using client labeling with overwrite disabled will retain the sensor's values.
-  With current clients, use `RA_RECORD_CORRECTION=no` for numeric `ralabel` round trips:
-  IPv4 direction correction can otherwise re-emit scores on the wrong endpoints.
+  Default direction correction in `ralabel` 5.0.4 can swap IPv4 and IPv6 endpoint
+  scores even with `RALABEL_LOCALITY_OVERWRITE=no`. To preserve the sensor's
+  numeric scores, set `RA_RECORD_CORRECTION=no` in the client configuration
+  passed to `ralabel -F`.
 - Compact IPv4 ARP flow DSRs now include the complete hardware address and word padding,
   even with locality disabled. A six-byte MAC requires **seven** words, previously six;
   existing readers could skip the short record.

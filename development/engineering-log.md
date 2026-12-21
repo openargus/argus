@@ -94,3 +94,16 @@ the three-minute paced check. Updated the RC workflow and client handoff.
 Keep release on hold until a clean candidate has cross-platform evidence.
 Linux CI with libwrap (005), Linux performance (006), physical interface
 changes, extended live operation and final artifact sign-off remain open.
+
+## 2026-12-21 — Codex — macOS qualification of `a7acf86`
+
+[V010](releases/5.2.0/verification.md#v010) ties the saved results to the
+committed sensor. Added a raw IPv6 replay case and documented the IPv4
+and IPv6 locality issue in `ralabel` 5.0.4. With the new test, the macOS
+suites passed 35/35 and 34/34 [in V011](releases/5.2.0/verification.md#v011).
+[V012](releases/5.2.0/verification.md#v012) confirms the staged RC, paced
+drain and 500,000-packet replay at the pre-locality memory footprint.
+
+Skipped remaining Linux checks by request. Findings 005 and 006 remain
+open. Next, verify physical interface changes and extended live operation
+on a dedicated sensor. Release approval and final packaging are pending.

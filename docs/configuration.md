@@ -192,6 +192,12 @@ live sFlow listener use its full `sflow://...` input name. Explicit assignments
 on an import input apply to all its exporters; neither imports nor file replay
 inherit addresses from the collector host. `-X` resets both settings.
 
+When rewriting sensor records with `ralabel` 5.0.4, default direction correction
+can swap the IPv4 or IPv6 endpoint scores even with `RALABEL_LOCALITY_OVERWRITE=no`.
+To preserve the scores, put `RA_RECORD_CORRECTION=no` in the client configuration
+passed to `ralabel -F`. Check `sloc` and `dloc` against `saddr` and `daddr`
+after rewriting.
+
 ### Output
 
 | Variable | CLI equiv. | Purpose |

@@ -29,7 +29,7 @@ zero FARs for four packets each.
 equivalents. Verify distinct flows, reverse-direction counts and explicit
 matrix behavior.
 
-**Local change on `1316f3a`** ([V007](verification.md#v007))
+**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
 
 The parser supplies a classic base only after checking the entire key.
 Both matrix bases retain their grouping, including with VLAN listed first.
@@ -47,7 +47,7 @@ returning the expected failure status. The healthy output checks did not run the
 the default disposition. Check controlled failure status, no duplicate writes
 and complete delivery to a healthy output such as a pipe.
 
-**Local change on `1316f3a`** ([V007](verification.md#v007))
+**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
 
 The daemon ignores `SIGXFSZ` before starting workers so the existing
 write-error path can finish healthy outputs. Both modes returned status 1,
@@ -66,7 +66,7 @@ clamps the index in `ArgusProcessQueueTimeout()`.
 limit. Verify valid queue selection and preserve the separate TCP fallow limit
 of 65533.
 
-**Local change on `1316f3a`** ([V007](verification.md#v007))
+**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
 
 Ordinary timeouts now have a queue at index 65534. The fixture checks
 retention at 65533 seconds and expiration at 65534. The separate TCP fallow
@@ -82,7 +82,7 @@ The parser at `1316f3a` used decimal `ArgusConfigInteger()` for
 **Acceptance** Verify effective intervals of 16 seconds for `0x10`, eight for
 `010` and ten for `10`. Cover trailing junk, overflow and range handling.
 
-**Local change on `1316f3a`** ([V007](verification.md#v007))
+**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
 
 Only the scan interval uses base autodetection. Effective values,
 clamping and rejection of malformed input passed in both modes.
@@ -99,11 +99,12 @@ when checked on 2026-12-21 ([V005](verification.md#v005)).
 **Acceptance** Link CI results for the release candidate or record equivalent
 Linux and macOS checks with exact revisions and any differences in coverage.
 
-**Local change on `1316f3a`** ([V007](verification.md#v007))
+**Workflow update in `13ead87`** · [V007](verification.md#v007)
 
 The updated workflow includes pushes and pull requests targeting
-`argus-5.2.0.rc` and runs the full suite on both operating systems. The
-workflow parsed locally. A linked Linux run with libwrap is still required.
+`argus-5.2.0.rc` and runs the full suite on both operating systems.
+[V010](verification.md#v010) records local macOS coverage for `a7acf86`.
+Hosted results or equivalent Linux evidence including libwrap remain open.
 
 ## ARGUS-520-006
 
@@ -113,8 +114,9 @@ On macOS arm64, [V006](verification.md#v006) measured 238.2 ms and
 183.2 MiB for `1316f3a` versus 212.5 ms and 157.0 MiB for `2507d13`.
 Both builds emitted the same decoded UDP rows. [V008](verification.md#v008) traces
 the memory increase to a larger allocator size class. Removing two unused
-return-address slots restored the prior peak RSS and replay performance
-on macOS. Linux performance confirmation remains open.
+return-address slots in `13ead87` restored the prior peak RSS and replay
+performance on macOS. [V012](verification.md#v012) confirms the result
+on `a7acf86`. Linux performance confirmation remains open.
 
 **Acceptance** Repeat the matched workload with comparable optimized builds.
 Separate allocation, lookup and output costs, including peak live flows and

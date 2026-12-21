@@ -16,7 +16,7 @@ them.
 - **Configuration and source IDs**: `test_sensor_configuration.sh` checks TCP fallow timeout
   limits (F-2), link addresses (F-3), file groups (F-5), configuration error messages and
   four-byte string IDs in the transport structure and initial and status management records
-  (F-32, F-33).
+  (F-32, F-33). It also checks the expanded hostname in the initial management record.
 - **Shutdown, resource files and output filters**: `test_shutdown_signal_handling.sh` (F-38,
   F-48), `test_resource_file_parser.sh` (F-39) and `test_output_filter_fail_closed.sh` (F-40)
   exercise the sensor process directly.
@@ -75,7 +75,9 @@ them.
   and a regular file for 8,209 pending flows, including fractional reporting intervals
   and default and explicit hash indices. It checks flow and management totals for eight
   inputs and raw ERF data, a single final STOP (including a full output pipe), a file
-  size limit during a write, and `-f` when a packet spans two appends. TCP and SSH
+  size limit during a write, and `-f` when a packet spans two appends. A raw IPv6
+  (`DLT_IPV6`) exchange checks the UDP tuple, directional packet and byte counts,
+  endpoint locality and management totals for three packets without Ethernet headers. TCP and SSH
   tracking must preserve Behavior DSR counts. CI runs it under ASan/UBSan and without threads.
 
 - **sFlow datagram bounds**: `test_sflow_datagram_bounds.sh` sends malformed datagrams through

@@ -372,6 +372,128 @@ A separate optimized run matched both streams and the same totals. These
 bounded tests leave real interface turnover and a long live soak open.
 The RC keeps its existing version until the final release decision.
 
+## V010
+
+**2026-12-21 · Codex · Committed sensor on macOS · findings 001–005**
+
+`13ead87` contains the V007 corrections. The SHA-256 of
+`git diff --binary 1316f3a 13ead87 -- argus common include` matches V007.
+The next commit, `a7acf86b9db7f12b827b44fb5a7bbc8df9fed4cb`, keeps expanded
+monitor IDs in the parser's local buffer through conversion and updates the
+configuration, concurrent replay and output filter fixtures.
+
+Checked the saved macOS build and test logs against their source trees.
+The decompressed Git archive matched `git archive a7acf86` byte for byte.
+All 1,023 tracked files in each build matched the export. Both used
+Apple clang 21 on Darwin 27.3.0 arm64 with allocation tracking. In separate
+exports use `make -j4` after configuration, set the V005 reader variables
+and run `sh security-review/regression-tests/run_all.sh`.
+
+| Configuration | Saved result |
+| --- | --- |
+| `touch .memory && ./configure`, threaded nanoseconds | 35/35 scripts, including 20/20 eight-source stress iterations |
+| `CFLAGS="-O2 -g" ./configure --without-threads --without-nanoseconds` | 34/34 scripts with `SKIP_STRESS_TEST=1` |
+
+Both passed the V007 acceptance cases for 001–004, the expanded hostname
+check in the initial MAR and the partial filter read test. The stress build
+used ASan/UBSan. These results do not establish leak detection or cover
+enabled SASL, libwrap or hosted CI. Remaining Linux checks were skipped
+at the maintainer's request. Findings 005 and 006 remain open.
+
+## V011
+
+**2026-12-21 · Codex · Raw IPv6 replay and client interpretation · `a7acf86`**
+
+Used the V010 host and fresh exports with the local
+[batch replay script](../../../security-review/regression-tests/test_replay_batches.sh)
+(SHA-256 `4ecb3bc2b69519c7ab3568d852d625743c0b55239b5b0343838dd57b841abeaa`).
+Sensor sources were unchanged. Set `CC=clang` and `CFLAGS="-O2 -g"`, then
+repeat V005 for all four combinations of default or `--without-threads`
+and default or `--without-nanoseconds`. Run the following after each build
+with the V005 reader variables.
+
+```sh
+for name in replay_batches sensor_configuration locality flow_cache_limit output_filter_lifetime
+do
+    sh "security-review/regression-tests/test_$name.sh" || exit 1
+done
+```
+
+All five passed in each combination and again with the V005 ASan/UBSan
+flags and exclusions. The separate `test_interface_status.sh` could not open
+the notification monitor inside the sandbox. It passed with monitor access
+using native inventory and synthetic changes. No host interfaces changed.
+
+Reran `sh security-review/regression-tests/run_all.sh` with the new test,
+monitor access and local loopback. Threaded nanoseconds passed 35/35
+including 20/20 stress iterations. Non-threaded microseconds passed 34/34
+with `SKIP_STRESS_TEST=1`. Both runs included the optional numeric reader
+and labeler round trip.
+
+- **Raw IPv6** The new `DLT_IPV6` case writes a 226-byte pcap with link
+  type 229 and three UDP packets. It assigns `2001:db8:1::10/64` to the
+  replay path. The single FAR reported `2001:db8:1::99` port 12000 to
+  `2001:db8:1::10` port 9000 with 2 packets / 100 bytes forward, 1 packet /
+  54 bytes reverse and locality `1,0`. Status and STOP MARs totaled
+  3 packets, 154 bytes, one new flow and zero drops. One STOP came last.
+  For a reader check, save `data` from the raw IPv6 block before the next
+  replay. With the staged sensor, `ra` 5.0.4 confirmed the tuple and metrics using
+  `-F /dev/null -n -r "$stream" -c , -s proto,saddr,sport,daddr,dport,spkts,dpkts,sbytes,dbytes,sloc,dloc`.
+- **Client caveat** Repeated the [handoff procedure](client-handoff.md#endpoint-locality-client-release-action)
+  with `ra` and `ralabel` 5.0.4. Direct numeric display and the rewrite
+  with correction disabled preserved the scores. Default correction
+  reproduced the V005 IPv4 and IPv6 swaps even with overwrite disabled.
+  Updated the release notes, configuration guide and manual. Full client
+  qualification follows the sensor release.
+
+## V012
+
+**2026-12-21 · Codex · Staged RC and matched replay · `a7acf86` · finding 006**
+
+Repeated the V009 distribution build, staged installation and `babel.pcap`
+replay on the V010 host, first from the clean export and then with the
+three V011 documentation changes. Both produced 1,840-byte smoke outputs
+and passed the V011 script with `ARGUS_BIN` pointing at the installed
+sensor. This selects the replay cases only. The build-tree runs also
+exercise the C output drain fixture.
+
+| `argus-5.2.0.rc.tar.gz` build | SHA-256 |
+| --- | --- |
+| Clean `a7acf86` | `735755a77a15632da4c5883927cadc14506cc9f9fdf93b6a3e9f6c065e679ee7` |
+| Same sensor with documentation updates | `90a285efccdd5545ecb178586fc898bdbcef4359cab856eeb5c375e3aa1338f3` |
+
+Compared all 202 regular file paths and contents in the archives. Only
+`RELEASE_NOTES.md`, `docs/configuration.md` and `man/man5/argus.conf.5`
+differed. Verified the updated staged notes and manual. `mandoc -T lint`
+reported the same 27 style messages on both versions of `argus.conf.5`.
+The clean staged sensor passed the V009 three-minute replay with a five-second
+reader pause. The streams matched byte for byte with 36,000 unique ports,
+36,000 packets, 1,512,000 bytes, 179 intact events and a single final STOP.
+
+Repeated V006 on the four V011 optimized builds, both staged binaries
+and a fresh optimized `2507d13`. All seven streams had 40,000 distinct
+UDP keys, correct per-port counters, first and last timestamps and creation
+times. MARs totaled 40,000 created flows, 500,000 packets, 21,000,000 bytes
+and zero drops through one final STOP. Sorted `ra` 5.0.4 output for the
+optimized threaded nanosecond candidate matched the V007 digest.
+
+For timing use the V006 alternating order, one warm-up and 11 measured
+rounds per build and metric, with locality disabled. Both used threaded
+nanoseconds and `CC=clang CFLAGS="-O2 -g"`.
+
+| Revision | Median wall ms | CPU ms | Peak RSS MiB | Stdin close to exit ms |
+| --- | ---: | ---: | ---: | ---: |
+| `2507d13` | 206.32 | 202.46 | 157.03 | 59.15 |
+| `a7acf86` | 193.83 | 190.02 | 157.02 | 59.89 |
+
+The macOS memory result agrees with V008. Both optimized threaded builds
+with nanosecond timestamps reported 40,000 flows on the status queue.
+The largest output queue snapshots were 27,666 records for `2507d13` and
+36,865 for `a7acf86`. These samples from the correctness runs can miss the
+peak. Timings are specific to this shared host. Linux, live interface
+turnover, an extended live soak and final artifact approval remain outside
+these results.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

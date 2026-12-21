@@ -17,6 +17,8 @@ compatibility.
 | PRP supervision | [Supervision records](../../../security-review/regression-tests/test_prp_supervision.sh) | Decode Network DSR subtype `0x46`. Keep Node A, Node B, RedBox and VDAN claims separate and retain conflict flags. |
 | Flow-cache reporting | [One-flow limit](../../../security-review/regression-tests/test_flow_cache_limit.sh); replay through the final STOP MAR. | Status and STOP MARs remain 128 bytes. Readers must not require a preceding `ARGUS_DATASUP` flow-cache supplement. |
 | Interface discovery | On macOS or Linux, use `-i ind:all` and observe loopback and an unnumbered interface; [inventory and notification fixture](../../../tests/interface-status.c). | Expect flows from eligible loopback and unnumbered devices when traffic is observed. Keep independent sources distinct by their four-byte transport interface IDs. |
+| Raw IPv6 capture (`08de383`) | [Batch replay](../../../security-review/regression-tests/test_replay_batches.sh) uses link type 229 and three UDP packets from a single exchange. | For `2001:db8:1::99` port 12000 to `2001:db8:1::10` port 9000, expect 2 packets / 100 bytes forward, 1 packet / 54 bytes reverse and locality `1,0`. See [V011](verification.md#v011). |
+| Expanded monitor ID (`a7acf86`) | [Sensor configuration](../../../security-review/regression-tests/test_sensor_configuration.sh) expands the hostname. | Expect the first four bytes of the name after removing a trailing `.local`, zero-padded for shorter names. The initial MAR keeps its 16-byte ID union. |
 | Sensor endpoint locality (`aacbb89`) | [Locality fixture](../../../security-review/regression-tests/fixtures/locality.py): `192.0.2.10/24` to `192.0.2.77` emits `6a 00 03 03 00 00 00 01 00 00 00 00`. | See [client release action](#endpoint-locality-client-release-action). Check `0` as a qualified score, `2,2` as a present DSR and disabled as absent. |
 | Compact IPv4 ARP flow length (`aacbb89`) | Same fixture: six-byte MAC, seven-word flow DSR including two pad bytes. | Read the complete hardware address and subsequent DSRs. Check request and reply orientation. |
 | Flow hash and final accounting | [Batch replay](../../../security-review/regression-tests/test_replay_batches.sh) with default and explicit table sizes | Compare exported hashes for the same key and table size. Include the final STOP MAR once when totaling interval counts. |
@@ -38,11 +40,12 @@ string formatter maps 0/1/2 to empty/`wan`/`man`; the same v5 type also carries
 older site-defined scores. Check migration of mixed streams, ordering, `loc`,
 direction correction, grouping, and explicit overwrite versus fill-if-empty.
 
-**Observed compatibility issue:** direct numeric `ra` display associates the
-sensor scores with the right endpoints. With current `ralabel` and default record
-correction, a rewritten IPv4 record can associate them with the opposite endpoints
-even with `RALABEL_LOCALITY_OVERWRITE=no`. With `RA_RECORD_CORRECTION=no` the
-round trip passes. Reproduce on both `ralabel` and `radium` during qualification.
+**Observed compatibility issue** · [V011](verification.md#v011) on `a7acf86`
+confirmed that direct numeric `ra` 5.0.4 display associates the sensor scores
+with the right endpoints. Default record correction in `ralabel` 5.0.4 can
+swap IPv4 and IPv6 scores even with `RALABEL_LOCALITY_OVERWRITE=no`.
+With `RA_RECORD_CORRECTION=no` the round trip passes. Reproduce on both
+`ralabel` and `radium` during qualification.
 
 [V005](verification.md#v005) on `1316f3a` also reproduced reversed IPv6
 scores with the commands below. For `2001:db8:1::99` to `2001:db8:1::10`,

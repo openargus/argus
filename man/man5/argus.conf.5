@@ -803,6 +803,11 @@ scores 1, and all other addresses score 2. With no assignment for the address
 family both endpoints score 2. Independent inputs use their own assignments;
 bond and duplex inputs use the union of their members. Each report uses the
 current assignments. Older client symbolic locality names use a different scale.
+.PP
+Default direction correction in \fBralabel\fP 5.0.4 can swap IPv4 and IPv6
+endpoint scores even with \fBRALABEL_LOCALITY_OVERWRITE=no\fP.
+To preserve the scores, set \fBRA_RECORD_CORRECTION=no\fP in the client
+configuration passed to \fBralabel \-F\fP.
 .SH ARGUS_INTERFACE_ADDRESS
 Repeat this setting to supply fallback host addresses with CIDR prefix lengths.
 Live addresses take precedence separately for each interface and IP family.
