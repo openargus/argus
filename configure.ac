@@ -168,11 +168,13 @@ AC_CHECK_HEADERS([rpc/xdr.h], ,
 
 LIBS="$LIB_XDR $LIBS"
 
-AC_CHECK_FUNCS(xdrmem_create,
-   AC_DEFINE([HAVE_XDR], [], [Using system XDR library]),
-   LIB_XDR=""
-   XDR_INCLS=""
-   )
+if test "$ac_cv_header_rpc_xdr_h" = yes; then
+   AC_CHECK_FUNCS(xdrmem_create,
+      AC_DEFINE([HAVE_XDR], [], [Using system XDR library]),
+      LIB_XDR=""
+      XDR_INCLS=""
+      )
+fi
 
 CPPFLAGS=${saved_CPPFLAGS}
 LIBS=${saved_LIBS}

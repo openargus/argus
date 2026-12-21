@@ -7,10 +7,11 @@ identifies the clean commit. [V011](verification.md#v011) and
 [V012](verification.md#v012) cover the additional test and documentation
 changes with the same sensor sources.
 
-**Next action** Exercise real interface changes and sustained live capture
-on a dedicated sensor. Complete Linux CI coverage for 005 and disposition the
-Linux replay timing in [V014](verification.md#v014) for 006. The maintainer
-retains the release decision.
+**Linux replay complete; Linux release qualification not reached.**
+The hosted Ubuntu suite on `7fcc05f` passed 33/35 ([V015](verification.md#v015)).
+Rerun the corrected candidate on CI for 005. For 006, the maintainer must
+disposition the timing in [V014](verification.md#v014) or repeat it on a
+dedicated host. Physical interface changes and sustained live capture also remain.
 
 | Area | State | Evidence and remaining work |
 | --- | --- | --- |
@@ -18,7 +19,7 @@ retains the release decision.
 | Flow identity and accounting | Verified locally | [001](findings.md#argus-520-001), [V011](verification.md#v011) and [V012](verification.md#v012) cover modifier and matrix keys, raw IPv6 direction and 500,000 packets across all four build combinations. |
 | Output and concurrency | Verified locally | [002](findings.md#argus-520-002) passed file-limit and final drain checks. [V012](verification.md#v012) matched paced file and socket output through STOP. |
 | Configuration compatibility | Verified locally | [003](findings.md#argus-520-003), [004](findings.md#argus-520-004) and hostname expansion passed in all four [V011 builds](verification.md#v011). |
-| Build coverage | Partial | [005](findings.md#argus-520-005) needs hosted results or equivalent Linux evidence with libwrap. [V013](verification.md#v013) covers Linux SASL and libwrap on the older `1316f3a` only. |
+| Build coverage | Partial | Hosted Ubuntu SASL/libwrap and both precision jobs passed. [005](findings.md#argus-520-005) tracks the two regression failures and [local retest](verification.md#v016). |
 | Memory and regression tests | Verified locally | [V011](verification.md#v011) confirms 35/35 threaded, 34/34 alternate and 20/20 stress iterations with the new test. The 735-input replay was on [V007](verification.md#v007). |
 | v5 compatibility | Partial | [V012](verification.md#v012) matched 40,000 decoded rows. Default `ralabel` 5.0.4 correction can [swap IPv4 and IPv6 locality scores](client-handoff.md#endpoint-locality-client-release-action). |
 | Performance | Partial | [V012](verification.md#v012) and [V014](verification.md#v014) match pre-locality peak RSS on macOS and Linux. [006](findings.md#argus-520-006) remains open for the Linux timing decision. |

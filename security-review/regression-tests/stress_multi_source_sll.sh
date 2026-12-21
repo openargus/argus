@@ -66,7 +66,8 @@ if ! CC=clang \
    CFLAGS="-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=all -g -O1" \
    LDFLAGS="-fsanitize=address,undefined" \
    ./configure >"$BUILD_DIR/configure.log" 2>&1; then
-   echo "error: ASan configure failed -- see $BUILD_DIR/configure.log" >&2
+   echo "error: ASan configure failed" >&2
+   cat "$BUILD_DIR/configure.log" >&2
    exit 2
 fi
 
@@ -79,7 +80,8 @@ done
 echo "Confirmed thread support and allocation tracking in the stress build."
 
 if ! make -j4 >"$BUILD_DIR/build.log" 2>&1; then
-   echo "error: ASan build failed -- see $BUILD_DIR/build.log" >&2
+   echo "error: ASan build failed" >&2
+   cat "$BUILD_DIR/build.log" >&2
    exit 2
 fi
 

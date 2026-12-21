@@ -109,8 +109,11 @@ The updated workflow includes pushes and pull requests targeting
 `argus-5.2.0.rc` and runs the full suite on both operating systems.
 [V010](verification.md#v010) records local macOS coverage for `a7acf86`.
 [V013](verification.md#v013) covers SASL, libwrap and non-threaded sFlow on
-`1316f3a`, not the updated candidate. Hosted results or equivalent Linux
-evidence including libwrap remain open.
+`1316f3a`, not the updated candidate. [V015](verification.md#v015) covers
+hosted SASL/libwrap and both non-threaded precision jobs on `7fcc05f`, but
+the Ubuntu regression job passed only 33/35. [V016](verification.md#v016)
+records local investigation and corrections. Verify the revised candidate
+on the hosted runner before sign-off.
 
 ## ARGUS-520-006
 

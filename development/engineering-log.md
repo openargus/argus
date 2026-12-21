@@ -144,3 +144,16 @@ or 3.1% higher in a two-build repeat. No sensor changes or full CI run.
 
 **Next:** Maintainer timing disposition or a dedicated-host repeat for 006;
 current-candidate Linux CI for 005 is separate and remains open.
+
+## 2026-12-21 — Codex — Ubuntu regression blockers (ARGUS-520-005)
+
+[V015](releases/5.2.0/verification.md#v015) records the 33/35 hosted result
+on `7fcc05f`. [V016](releases/5.2.0/verification.md#v016) reproduces both
+symptoms without XDR: an unrelated jitter request stopped the parser test,
+and an ASan interceptor fooled the configure probe. The corrected local
+Ubuntu suite passed 35/35 both with and without XDR, including stress in
+each build. No record format change.
+
+Verify the committed correction on hosted Ubuntu before release sign-off.
+Linux replay measurement is complete, not timing parity; 006 still needs
+a maintainer decision or dedicated-host repeat. No performance rerun.

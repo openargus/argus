@@ -9491,6 +9491,7 @@ done
 
 LIBS="$LIB_XDR $LIBS"
 
+if test "$ac_cv_header_rpc_xdr_h" = yes; then
 
   for ac_func in xdrmem_create
 do :
@@ -9503,12 +9504,13 @@ printf "%s\n" "#define HAVE_XDR /**/" >>confdefs.h
 
 else case e in #(
   e) LIB_XDR=""
-   XDR_INCLS=""
-    ;;
+      XDR_INCLS=""
+       ;;
 esac
 fi
 
 done
+fi
 
 CPPFLAGS=${saved_CPPFLAGS}
 LIBS=${saved_LIBS}

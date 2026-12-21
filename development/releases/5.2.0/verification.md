@@ -661,6 +661,54 @@ tradeoff or repeat on a dedicated host with an agreed tolerance before closing
 006. No comparison to `v5.0.4`, alternate feature builds, full Linux CI (005),
 sanitizers, live capture, soak or packaging in this 006-only run.
 
+## V015
+
+**2026-12-21 · Hosted Ubuntu · `7fcc05f` (005)**
+
+[Workflow 50926098710](https://github.com/openargus/argus/actions/runs/50926098710)
+passed the Ubuntu SASL/libwrap build and both non-threaded precision jobs.
+The maintainer reports 33/35 scripts passed in the threaded regression job,
+including file-limit delivery to the healthy output through the final STOP.
+The multiline resource-file test exited 1 with no records, and the SLL stress
+test failed at the ASan build, not during concurrent replay. Neither script
+printed its underlying diagnostic before deleting the log. The hosted job
+status is public; the job-log download required repository privileges.
+
+## V016
+
+**2026-12-21 · Codex · Ubuntu 24.04 x86-64 · `7fcc05f` plus local corrections (005)**
+
+- Before the patch, the original indented resource file and
+  `fixtures/lsp-ping-timestamp.pcap` replayed with XDR present. Configuring
+  with `ac_cv_func_xdrmem_create=no` instead produced status 1 and
+  `Jitter data generation not supported` before opening the output. The
+  fixture now sets jitter to `no`; indentation and replay assertions remain.
+- With the RPC/XDR headers unavailable, the original Clang 18.1.3 stress
+  configure reported `rpc/xdr.h: no` but `xdrmem_create: yes`. The ASan
+  archive exports a weak interceptor of that name. `common/argus_util.c`
+  then failed to compile at `rpc/types.h`. Configure now requires the header
+  before testing the function. Both scripts print failure diagnostics before
+  cleanup. These local reproductions explain both symptoms without proving
+  the hosted runner had the same configuration.
+- Rerun profile: fresh `git archive 7fcc05f` plus the changes to `configure.ac`,
+  `configure` and the two regression scripts. GCC 13.3, Clang 18.1.3 for
+  stress, default threads and precision. In a private mount namespace, an
+  empty file covered the host's `/etc/argus.conf` and an empty directory
+  covered `/usr/include/tirpc` to exercise the missing-header case. Run
+  `touch .memory && ./configure && make -j4` followed by
+  `sh security-review/regression-tests/run_all.sh` without skip overrides.
+- Without XDR: **35/35** scripts passed. The indented fixture wrote 388
+  bytes, the healthy pipe drained through STOP under the file-size limit,
+  and all 20 eight-source stress iterations completed without ASan/UBSan
+  diagnostics. With the system TI-RPC headers restored, `HAVE_XDR` was
+  defined and the original jitter-enabled fixture also wrote 388 bytes.
+  The full suite repeated **35/35** with XDR enabled, including **20/20**
+  stress iterations. The final `configure` matches Autoconf 2.72 output.
+- No change to v5 fields, client decoding or jitter configuration semantics.
+  No new hosted run, performance measurement, physical capture or soak.
+  The local default build tested the non-SASL/non-libwrap paths; enabled
+  optional-library coverage on the unpatched RC is in V015.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.
