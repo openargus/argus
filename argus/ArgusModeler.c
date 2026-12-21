@@ -5821,15 +5821,23 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
             tflow->ipv6_flow.dport = dport;
          }
 
-      } else {
-         if (model->ArgusFlowKey & ARGUS_FLOW_KEY_LAYER_3_MATRIX) {
-            tflow->hdr.subtype          = ARGUS_FLOW_LAYER_3_MATRIX;
-            tflow->hdr.argus_dsrvl8.qual = ARGUS_TYPE_IPV6;
-            tflow->hdr.argus_dsrvl8.len  = 9;
-            tflow->ipv6_flow.sport = 0;
-            tflow->ipv6_flow.dport = 0;
-            tflow->ipv6_flow.ip_p = 0;
+      } else if (model->ArgusFlowKey & ARGUS_FLOW_KEY_LAYER_3_MATRIX) {
+         tflow->hdr.subtype           = ARGUS_FLOW_LAYER_3_MATRIX;
+         tflow->hdr.argus_dsrvl8.qual = ARGUS_TYPE_IPV6;
+         tflow->hdr.argus_dsrvl8.len  = 9;
+
+         /* A matrix key contains only the two network-order addresses. */
+         if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL && memcmp(saddr, daddr, sizeof(saddr)) > 0) {
+            sp = daddr;
+            dp = saddr;
+            model->state |= ARGUS_DIRECTION;
+            tflow->hdr.subtype |= ARGUS_REVERSE;
          }
+         memcpy(tflow->ipv6_flow.ip_src, sp, sizeof(saddr));
+         memcpy(tflow->ipv6_flow.ip_dst, dp, sizeof(daddr));
+         tflow->ipv6_flow.sport = 0;
+         tflow->ipv6_flow.dport = 0;
+         tflow->ipv6_flow.ip_p = 0;
       }
    }
 

@@ -115,6 +115,50 @@ for value in ("en0,192.0.2.10/33", "en0,::1/-1", "en0,::1/64junk", "en0,garbage/
     assert run("-F", invalid, check=False).returncode != 0
 print("PASS: v5 locality, both directions and families, IPv4 ARP, non-IP, missing assignments and -X")
 
+# Linux cooked capture: two port pairs share one IPv6 address pair, and a
+# third endpoint must have its own matrix key even with the same ports.
+matrix_capture = directory / "matrix6.pcap"
+other6 = "2001:db8:2::99"
+with matrix_capture.open("xb") as f:
+    f.write(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 113))
+    for tick, (src, dst, sport, dport) in enumerate([
+        (neighbor6, host6, 1600, 2600), (host6, neighbor6, 2600, 1600),
+        (neighbor6, host6, 1700, 2700), (host6, other6, 2600, 1600),
+    ]):
+        frame = packet(src, dst, sport, dport, bytes(16))
+        cooked = struct.pack("!HHH8sH", 0, 1, 6, ether[6:], 0x86dd) + frame[14:]
+        f.write(struct.pack("<4I", 100, tick, len(cooked), len(cooked)) + cooked)
+
+for direction in ("Bidirectional", "Unidirectional"):
+    rc = directory / f"matrix6-{direction}.conf"
+    rc.write_text(enable + f"ARGUS_FLOW_TYPE={direction}\nARGUS_FLOW_KEY=LAYER_3_MATRIX\n"
+                  f"ARGUS_INTERFACE_ADDRESS={matrix_capture},{host6}/64\n")
+    stream = directory / f"matrix6-{direction}.argus"
+    subprocess.run([sensor, "-X", "-F", rc, "-H", "16", "-P", "0", "-r", matrix_capture,
+                    "-w", stream], check=True, timeout=10)
+    # (sloc, dloc, spkts, dpkts), in reported direction.
+    expected = {(neighbor6, host6): (1, 0, 2, 1), (host6, other6): (0, 2, 1, 0)}
+    if direction == "Unidirectional":
+        expected[neighbor6, host6] = (1, 0, 2, 0)
+        expected[host6, neighbor6] = (0, 1, 1, 0)
+    for dsrs in records(stream.read_bytes()):
+        flow = dsrs[2]
+        assert (flow[1] & 63, flow[2] & 31, flow[3]) == (3, 2, 9)
+        src, dst = (str(ipaddress.ip_address(flow[i:i+16])) for i in (4, 20))
+        if flow[1] & 0x40:
+            src, dst = dst, src
+        metric = dsrs[0x10]
+        if metric[2] == 1:  # both directions, byte counters
+            spkts, dpkts = metric[4], metric[6]
+        else:
+            assert metric[2] == 6  # source only, short counters
+            spkts, dpkts = struct.unpack_from("!H", metric, 4)[0], 0
+        sloc, dloc = dsrs[0x6a][6:8]
+        assert (src, dst) in expected, (src, dst, direction)
+        assert (sloc, dloc, spkts, dpkts) == expected.pop((src, dst))
+    assert not expected, expected
+print("PASS: IPv6 matrix addresses, grouping, direction and locality on Linux cooked input")
+
 # Each imported inner flow uses the input's explicit assignment. Its exporter
 # address and the addresses of the enclosing UDP packet are unrelated.
 inner = packet(host, neighbor, 1400, 2400)
