@@ -4,7 +4,7 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 
 ---
 
-## Argus 5.2.0 (2026-12-04)
+## Argus 5.2.0 (release candidate)
 
 **Argus 5.2.0** improves the cyber resilience of the Argus passive network audit sensor. Argus produces records for network operations, performance analysis and security monitoring. It preserves **Argus v5** wire-header compatibility (`ARGUS_VERSION_5`, MAR `5.2`) and adds IEC 62439-3 Parallel Redundancy Protocol (PRP) trailer and supervision telemetry, persistent flow creation-time tracking for long-lived flows and raw IPv6 (`DLT_IPV6`) capture support.
 
@@ -41,6 +41,10 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
   existing readers could skip the short record.
 
 ### Sensor Performance & Replay
+
+- Modifier-only `ARGUS_FLOW_KEY` settings use the classic five-tuple as their base. Explicit matrix keys retain their grouping.
+- Ordinary protocol timeouts accept the full 65,534 seconds. TCP fallow retains its separate 65,533-second limit. Interface scan intervals again recognize hexadecimal and leading-zero octal values.
+- When an output reaches the process file-size limit, Argus reports the write error, drains healthy outputs and returns failure. A partial write can leave the limited file with an incomplete final record.
 
 - Flow tables can use zero-filled pages on demand. The compiled default remains 16,777,216 buckets per model (128 MiB of address space on a 64-bit sensor). Smaller sample settings remain explicit. See [flow table sizing](docs/configuration.md#flow-model).
 - Ordinary flows use less memory. Argus allocates the packet history for keystroke detection only when that feature is enabled.

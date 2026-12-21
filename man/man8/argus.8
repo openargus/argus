@@ -277,6 +277,9 @@ Append transaction status records to \fIoutput-file\fP or write records to the U
 based stream.  Supported stream URLs are 'argus-udp://host[:port]', where the default
 port is 561. An \fIoutput-file\fP of '-' directs \fBargus\fP to write the resulting 
 \fIargus-file\fP output to \fIstdout\fP.
+If a file reaches the process file-size limit, Argus reports the write
+error and continues draining the other outputs. Check the exit status
+after replay. The limited file may end with a partial record.
 .TP 5 5
 .B \-X
 Clear existing argus configuration.  This removes any initialization done prior

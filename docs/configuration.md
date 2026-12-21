@@ -84,7 +84,7 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
-| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Fallback interface scan interval for `ind:all` (1–60 seconds, default 2). Threaded macOS and Linux sensors use kernel notifications when available. `ind:all` includes loopback and interfaces without IP addresses. |
+| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Fallback interface scan interval for `ind:all` (1–60 seconds, default 2). Decimal `10`, octal `010` and hexadecimal `0x10` mean 10, 8 and 16 seconds. Values outside 1–60 are clamped after integer validation. Threaded macOS and Linux sensors use kernel notifications when available. `ind:all` includes loopback and interfaces without IP addresses. |
 | `ARGUS_INTERFACE_ADDRESS` | none | Repeatable `source,address/prefix` fallback for [endpoint locality](#endpoint-locality). Does not configure an OS interface. |
 | `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). New pairs are dropped at capacity. The source ID's `inf` field carries the numeric sFlow sub-agent ID; this limit does not restrict its value. |
 | `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
@@ -109,7 +109,7 @@ that way.
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_FLOW_TYPE` | none | `Uni` or `Bi` (case-insensitive prefix match — `"Uni..."` / `"Bi..."`), i.e. unidirectional or bidirectional flow tracking. |
-| `ARGUS_FLOW_KEY` | none | Space/`+`-separated combination of: `CLASSIC_5_TUPLE`, `LAYER_2`, `LOCAL_MPLS`, `COMPLETE_MPLS`, `VLAN`, `LAYER_2_MATRIX`, `LAYER_3_MATRIX`. Default is `CLASSIC_5_TUPLE` if unset. |
+| `ARGUS_FLOW_KEY` | none | Select a base (`CLASSIC_5_TUPLE`, `LAYER_2_MATRIX` or `LAYER_3_MATRIX`) and optional modifiers (`LAYER_2`, `LOCAL_MPLS`, `COMPLETE_MPLS`, `VLAN`). Separate terms with spaces or `+`. The default base is `CLASSIC_5_TUPLE`, so `VLAN` alone means `CLASSIC_5_TUPLE+VLAN`. |
 | `ARGUS_IP_TIMEOUT`, `ARGUS_TCP_TIMEOUT`, `ARGUS_ICMP_TIMEOUT`, `ARGUS_IGMP_TIMEOUT`, `ARGUS_FRAG_TIMEOUT`, `ARGUS_ARP_TIMEOUT`, `ARGUS_OTHER_TIMEOUT` | none | Per-protocol flow-cache idle timeout in seconds. Defaults: IP 30, TCP 60, ICMP 5, IGMP 30, Frag 5, ARP 5, Other 30. Max 65534. |
 | `ARGUS_TCP_FALLOW_TIMEOUT` | none | Moves an idle TCP flow into an extended "fallow" timeout queue (instead of deleting it) when its last observed state was not LISTEN/CLOSED/CLOSING, to retain syn/synack-direction knowledge for long-lived, otherwise-quiet sessions. `0` (default) disables the feature; valid range when enabled is 1–65533 seconds. |
 | `ARGUS_HASHTABLE_SIZE` | `-H <size>` | Bucket count per flow table. Compiled default: 16,777,216. Use a positive decimal integer. |

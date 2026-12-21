@@ -130,6 +130,16 @@ additionally run the NetFlow, ERF/DAG, and sFlow exporter-registry suites agains
 ASan/UBSan binary built by the SLL stress script; `STRESS_ITERATIONS` controls its best-effort
 concurrency runs.
 
+### Paced output check
+
+From the repository root, run
+`python3 security-review/regression-tests/fixtures/paced_output.py` with a
+threaded, zlib-enabled build. Set `ARGUS_BIN` to check a staged binary.
+This optional three-minute check sends 200 synthetic flows per second to a
+regular file and a local socket whose reader pauses for five seconds. It
+compares both streams, decompresses periodic events and verifies directional
+counts and management totals through STOP. It uses no capture interface.
+
 ### Sustained flow-table benchmark
 
 `bench_flow_table.sh` keeps 32,768 flows resident (75% IPv4, 25% IPv6; mixed

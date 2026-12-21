@@ -185,7 +185,9 @@ with tempfile.TemporaryDirectory() as tmp:
         data = subprocess.check_output(command + ['-H', '16'], timeout=5)
         return [(fields[2], fields[0x10][4:]) for fields in flows(data)]
 
-    for key, encap in [('VLAN', '810000070800'), ('LAYER_2', '0800'), ('LOCAL_MPLS', '884700007140')]:
+    for key, encap in [('VLAN', '810000070800'), ('LAYER_2', '0800'),
+                       ('VLAN+LAYER_2', '810000070800'), ('LOCAL_MPLS', '884700007140'),
+                       ('COMPLETE_MPLS', '884700007140')]:
         observed = keyed_flows(key, encap)
         assert observed == keyed_flows('CLASSIC_5_TUPLE+' + key, encap), key
         assert sorted(struct.unpack_from('!H', flow, 14)[0] for flow, _ in observed) == [12000, 12001], key
@@ -194,6 +196,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for key in ('LAYER_2_MATRIX', 'LAYER_3_MATRIX'):
         (_, metric), = keyed_flows(key, '0800')
         assert metric == bytes([2, 84, 2, 84]), key
+        (_, metric), = keyed_flows('VLAN+' + key, '810000070800')
+        assert metric == bytes([2, 92, 2, 92]), key
     print('PASS: modifier-only keys retain classic bidirectional flows and matrix keys group ports')
 
     # Exercise both sizes of the private flow allocation and the v5 Behavior DSR.

@@ -75,7 +75,7 @@ struct ArgusQueueStruct {
 struct ArgusMemoryHeader {
    struct ArgusMemoryHeader *nxt, *prv;
 #if defined(__GNUC__)
-   void *frame[3];
+   void *frame[1];  /* Only the immediate return address is recorded. */
 #endif
    unsigned int tag;
    unsigned int len;

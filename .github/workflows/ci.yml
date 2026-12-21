@@ -1,19 +1,17 @@
 name: CI
 
-# Runs on GitHub-hosted runners (not the local machine) on every push and
-# pull request against main. See security-review/fuzz/README.md for
+# Runs on pushes and pull requests targeting main or the 5.2.0 release
+# candidate branch. See security-review/fuzz/README.md for
 # background on the corpus used by the fuzz-regression job below, and
 # security-review/regression-tests/README.md for the security-regression-tests
 # job below that.
 on:
   push:
-    branches: [main]
+    branches: [main, argus-5.2.0.rc]
   pull_request:
-    branches: [main]
+    branches: [main, argus-5.2.0.rc]
 
-# Neither job needs to write anything (no releases, no PR comments, no
-# pushing tags) -- explicitly restrict the GITHUB_TOKEN to read-only
-# rather than relying on the repository's default token permissions.
+# All jobs need read-only repository access.
 permissions:
   contents: read
 
@@ -66,7 +64,11 @@ jobs:
         run: sh security-review/regression-tests/test_tcp_wrappers.sh
 
   sflow-no-threads-regression:
-    name: sFlow registry and replay without threads
+    name: Sensor regressions without threads (${{ matrix.precision }})
+    strategy:
+      fail-fast: false
+      matrix:
+        precision: [nanoseconds, microseconds]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,13 +79,21 @@ jobs:
           sudo apt-get install -y libpcap-dev zlib1g-dev bison flex
 
       - name: Configure without threads
-        run: ./configure --without-threads
+        run: |
+          if [ "${{ matrix.precision }}" = microseconds ]; then
+            ./configure --without-threads --without-nanoseconds
+          else
+            ./configure --without-threads
+          fi
 
-      - name: Build and test exporter registry and replay
+      - name: Build and test exporter registry, replay and configuration
         run: |
           make -j4
           sh security-review/regression-tests/test_sflow_exporter_registry.sh
           sh security-review/regression-tests/test_replay_batches.sh
+          sh security-review/regression-tests/test_sensor_configuration.sh
+          sh security-review/regression-tests/test_flow_cache_limit.sh
+          sh security-review/regression-tests/test_locality.sh
 
   fuzz-regression:
     name: Fuzz corpus regression
@@ -145,12 +155,23 @@ jobs:
           echo "All inputs replayed cleanly."
 
   security-regression-tests:
-    name: Security-review regression tests
-    runs-on: macos-latest
+    name: Sensor regression tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install dependencies
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcap-dev zlib1g-dev bison flex clang
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
         run: brew install libpcap zlib bison flex
 
       - name: Configure

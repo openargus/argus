@@ -20,6 +20,9 @@ compatibility.
 | Sensor endpoint locality (`aacbb89`) | [Locality fixture](../../../security-review/regression-tests/fixtures/locality.py): `192.0.2.10/24` to `192.0.2.77` emits `6a 00 03 03 00 00 00 01 00 00 00 00`. | See [client release action](#endpoint-locality-client-release-action). Check `0` as a qualified score, `2,2` as a present DSR and disabled as absent. |
 | Compact IPv4 ARP flow length (`aacbb89`) | Same fixture: six-byte MAC, seven-word flow DSR including two pad bytes. | Read the complete hardware address and subsequent DSRs. Check request and reply orientation. |
 | Flow hash and final accounting | [Batch replay](../../../security-review/regression-tests/test_replay_batches.sh) with default and explicit table sizes | Compare exported hashes for the same key and table size. Include the final STOP MAR once when totaling interval counts. |
+| Modifier-only flow keys | [Batch replay](../../../security-review/regression-tests/test_replay_batches.sh), UDP ports 12000 and 12001 with reverse traffic | For `VLAN`, `LAYER_2` and both MPLS forms, expect the same two flows as the explicit classic base and one packet each way. Explicit matrices group both ports. |
+| Output file limit | [Batch replay](../../../security-review/regression-tests/test_replay_batches.sh), 8,193-byte file limit and a healthy pipe | A limited file can end in a partial record. Report truncation and never count the fragment. The healthy stream contains 8,209 complete flows and one STOP. |
+| Maximum ordinary idle timeout | [Queue fixture](../../../security-review/regression-tests/fixtures/flow_cache_limit.c) | The 65,534-second queue retains a flow after 65,533 seconds. Allow reports to share identity through that interval. No v5 layout change. |
 
 For each change, link the final sensor revision and reproducible input or
 generator. During client qualification, record the reader version, command,
@@ -40,6 +43,12 @@ sensor scores with the right endpoints. With current `ralabel` and default recor
 correction, a rewritten IPv4 record can associate them with the opposite endpoints
 even with `RALABEL_LOCALITY_OVERWRITE=no`. With `RA_RECORD_CORRECTION=no` the
 round trip passes. Reproduce on both `ralabel` and `radium` during qualification.
+
+[V005](verification.md#v005) on `1316f3a` also reproduced reversed IPv6
+scores with the commands below. For `2001:db8:1::99` to `2001:db8:1::10`,
+expect `1,0`, observed `0,1`. For `192.0.2.10` to `192.0.2.77`, expect
+`0,1`, observed `1,0` on UDP rows. Check the score against the address
+after each direction correction. The ARP request retained `0,1`.
 
 To keep the artifacts, build the sensor and run the following from its root
 (`ra` and `ralabel` must be on `PATH`). The last two commands exercise the

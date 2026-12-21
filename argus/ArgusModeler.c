@@ -6133,13 +6133,10 @@ void
 setArgusTcpFallowTimeout (struct ArgusModelerStruct *model, int value)
 {
    if (model != NULL) {
-      /* F-2 fix: ARGUS_TCP_FALLOW_TIMEOUT (this value) is later used unchecked as an index into
-       * ArgusTimeOutQueue[ARGUSTIMEOUTQS] (ArgusModeler.c, TCP fallow-timeout path). Validate the
-       * range here, at the point the config value enters the model, rather than trusting the
-       * config file / CLI value all the way through to the array-index use. */
-      if ((value < 0) || (value > ARGUSTIMEOUTQS - 1)) {
+      /* The separate TCP fallow queue has its own configuration limit. */
+      if ((value < 0) || (value > ARGUS_MAX_TCP_FALLOW)) {
          ArgusLog (LOG_ERR, "setArgusTcpFallowTimeout: value %d out of range [0, %d]\n",
-                   value, ARGUSTIMEOUTQS - 1);
+                   value, ARGUS_MAX_TCP_FALLOW);
          return;
       }
       model->ArgusTCPFallowTimeout = value;
