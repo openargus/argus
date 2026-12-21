@@ -1,11 +1,27 @@
 # Repository Guidelines
 
-## Scope and release priorities
+## Passive network measurement
 
-This repository builds the Argus passive network audit sensor. Prioritize accurate,
-complete accounting, efficient packet processing and bounded resource use. The
+Argus supports network management through passive traffic accounting,
+performance measurement and security monitoring. The sensor builds audit
+records from packets observed on capture interfaces, saved captures and
+flow data supplied by exporters such as NetFlow and sFlow agents. It learns
+about traffic from these inputs without probing the observed hosts.
+
+This repository builds the sensor. The
 [Argus clients](https://github.com/openargus/clients) provide record readers such
 as `ra`, aggregation, enrichment, presentation and the `radium` relay.
+
+## Scope and release priorities
+
+For release qualification, verify that the sensor preserves flow identity,
+attributes packets and bytes to the correct direction and reporting interval,
+reports capture drops and drains pending records through the final STOP MAR.
+Check delivery to healthy outputs when another output stalls or fails.
+Measure packet processing efficiency and resource use under sustained load.
+Verify bounded memory use, platform portability and v5 record compatibility.
+Record the revision, inputs, configuration, expected results and observed
+differences so another engineer can reproduce each check.
 
 Normally, coordinate changes to shared record definitions and semantics across
 both repositories. Assess how existing readers will interpret sensor output.

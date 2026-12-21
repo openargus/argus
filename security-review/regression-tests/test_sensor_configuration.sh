@@ -22,6 +22,19 @@ def run(config):
              '-e', '"alpha"', '-r', 'security-review/regression-tests/fixtures/lsp-ping-timestamp.pcap',
              '-w', '-'], capture_output=True, timeout=5)
 
+for proto in ('IP', 'TCP', 'ICMP', 'IGMP', 'FRAG', 'ARP', 'OTHER'):
+    name = f'ARGUS_{proto}_TIMEOUT'
+    p = run(f'{name}=65534')
+    assert p.returncode == 0, (name, p.stderr)
+    p = run(f'{name}=65535')
+    assert p.returncode == 1 and name.encode() in p.stderr and not p.stdout, (name, p.stderr)
+print('PASS: ordinary protocol timeouts accept 65534 and reject 65535')
+
+for value in ('0x10junk', '08', '999999999999999999999'):
+    p = run(f'ARGUS_INTERFACE_SCAN_INTERVAL={value}')
+    assert p.returncode == 1 and b'ARGUS_INTERFACE_SCAN_INTERVAL' in p.stderr and not p.stdout, p.stderr
+print('PASS: malformed and overflowing interface scan intervals are rejected')
+
 for value in (-1, 65534):
     p = run(f'ARGUS_TCP_FALLOW_TIMEOUT={value}')
     assert p.returncode == 1 and not p.stdout, p.stderr

@@ -9,6 +9,23 @@
 
 static struct ArgusSourceStruct source;
 
+extern void ArgusParseResourceFile(struct ArgusModelerStruct *, char *, int);
+
+static void
+check_scan_interval(const char *value, int expected)
+{
+   char path[] = "scan-interval.XXXXXX";
+   int fd = mkstemp(path);
+   assert(fd >= 0);
+   FILE *file = fdopen(fd, "w");
+   assert(file);
+   fprintf(file, "ARGUS_INTERFACE_SCAN_INTERVAL=%s\n", value);
+   assert(fclose(file) == 0);
+   ArgusParseResourceFile(NULL, path, 0);
+   unlink(path);
+   assert(source.ArgusInterfaceScanInterval == expected);
+}
+
 int
 main(void)
 {
@@ -37,10 +54,17 @@ main(void)
    assert(source.trans.hdr.argus_dsrvl8.len == 2);
    puts("PASS: string ID occupies exactly one word in the transport record");
 
+   ArgusSourceTask = &source;
+   check_scan_interval("0x10", 16);
+   check_scan_interval("010", 8);
+   check_scan_interval("10", 10);
+   check_scan_interval("0", 1);
+   check_scan_interval("0x40", 60);
+   puts("PASS: scan intervals preserve hexadecimal, octal, decimal and range limits");
+
    /* F-5: the inner comma tokenizer must preserve the next space-delimited group. */
    char files[] = "a,b c,d";
    const char *names[] = {"d", "c", "b", "a"};  /* pushed at the front */
-   ArgusSourceTask = &source;
    setArgusDevice(&source, files, ARGUS_FILE_DEVICE, 0);
    assert(source.ArgusDeviceList && source.ArgusDeviceList->count == 4);
    struct ArgusListObjectStruct *item = source.ArgusDeviceList->start;

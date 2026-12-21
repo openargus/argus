@@ -98,18 +98,20 @@ with tempfile.TemporaryDirectory() as tmp:
             r for k, _, r in records(saved) if k == 0x15], 'pipe and file flow records differ'
     print('PASS: all 8209 pending flows reported once in order, with default and explicit hash indices')
 
-    # Impose a non-record-aligned file limit on this child only. A partial
-    # batch followed by EFBIG must fail the replay without retrying the prefix.
+    # A partial batch followed by EFBIG must fail the replay without retrying
+    # the prefix or terminating the process before the pipe drains.
     def limit_output():
-        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        if hasattr(signal, 'SIGXFSZ'):
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
         resource.setrlimit(resource.RLIMIT_FSIZE, (8193, 8193))
 
     limited = Path(tmp) / 'limited.argus'
-    with limited.open('wb') as output:
-        result = subprocess.run(command + ['-H', '8192'], stdout=output, stderr=subprocess.PIPE,
-                                preexec_fn=limit_output, timeout=15)
-    assert result.returncode == 1 and limited.stat().st_size == 8193, (result.returncode, result.stderr)
-    print('PASS: a short write at a regular-file size limit fails the replay')
+    result = subprocess.run(command + ['-H', '8192', '-w', str(limited)],
+                            capture_output=True, preexec_fn=limit_output, timeout=15)
+    assert result.returncode == 1, (result.returncode, result.stderr)
+    check_udp(result.stdout, count, 8192)
+    assert limited.read_bytes() == result.stdout[:8193], 'partial output differs from the pipe prefix'
+    print('PASS: file-size limit reports failure and the healthy pipe drains through STOP')
 
     paths = []
     count = 0
@@ -166,6 +168,33 @@ with tempfile.TemporaryDirectory() as tmp:
             if proc.poll() is None:
                 proc.kill()
     print('PASS: -f resumes a growing capture without skipping or repeating packets')
+
+    # Two UDP tuples between the same endpoints, each with a reverse packet.
+    # A modifier alone must use the classic base, while a matrix groups ports.
+    def keyed_flows(key, encapsulation):
+        conf.write_text(f'ARGUS_FLOW_KEY={key}\n')
+        frames = bytearray(header)
+        for tick, (port, reverse) in enumerate(((12000, False), (12000, True),
+                                                (12001, False), (12001, True))):
+            mac = ethernet[6:12] + ethernet[:6] if reverse else ethernet[:12]
+            addresses = ip[16:] + ip[12:16] if reverse else ip[12:]
+            ports = (9000, port) if reverse else (port, 9000)
+            frame = mac + bytes.fromhex(encapsulation) + ip[:12] + addresses + struct.pack('!4H', *ports, 8, 0)
+            frames.extend(struct.pack('<4I', 1000, tick, len(frame), len(frame)) + frame)
+        capture.write_bytes(frames)
+        data = subprocess.check_output(command + ['-H', '16'], timeout=5)
+        return [(fields[2], fields[0x10][4:]) for fields in flows(data)]
+
+    for key, encap in [('VLAN', '810000070800'), ('LAYER_2', '0800'), ('LOCAL_MPLS', '884700007140')]:
+        observed = keyed_flows(key, encap)
+        assert observed == keyed_flows('CLASSIC_5_TUPLE+' + key, encap), key
+        assert sorted(struct.unpack_from('!H', flow, 14)[0] for flow, _ in observed) == [12000, 12001], key
+        size = 40 + len(bytes.fromhex(encap))
+        assert all(metric == bytes([1, size, 1, size]) for _, metric in observed), key
+    for key in ('LAYER_2_MATRIX', 'LAYER_3_MATRIX'):
+        (_, metric), = keyed_flows(key, '0800')
+        assert metric == bytes([2, 84, 2, 84]), key
+    print('PASS: modifier-only keys retain classic bidirectional flows and matrix keys group ports')
 
     # Exercise both sizes of the private flow allocation and the v5 Behavior DSR.
     with capture.open('wb') as out:
