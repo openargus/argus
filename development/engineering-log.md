@@ -108,6 +108,22 @@ Skipped remaining Linux checks by request. Findings 005 and 006 remain
 open. Next, verify physical interface changes and extended live operation
 on a dedicated sensor. Release approval and final packaging are pending.
 
+## 2026-12-21 — OpenCode — IPv6 locality on the live Linux sensor
+
+At sensor revision `1316f3a2`, the same live IPv6 UDP record carried `sloc=1`,
+`dloc=2` on the wire, printed blank locality with the older installed `ra`, and
+printed `1,2` with clients `f5bfd3af`. That client revision accepts the 11-word
+IPv6 five-tuple without optional prefix masks. After the client update,
+`ra -XS localhost:562 -s +inf sloc dloc - ipv6` showed numeric scores. No sensor
+change or restart was needed. The sensor locality and client IPv6 flow-time
+regressions passed; the full suites were not run for this diagnosis.
+
+**Separate follow-up:** Replaying an ICMPv6 router solicitation from
+`fe80::1234` to `ff02::2` with `fe80::1234/64` assigned to the replay input
+produced `::` for both flow endpoints and scores `2,2` instead of `0,2`.
+Review endpoint population in `ArgusCreateICMPv6Flow()` before qualifying
+ICMPv6 locality.
+
 ## 2026-12-21 — Codex — Linux sensor qualification
 
 [V013](releases/5.2.0/verification.md#v013) records Linux CI-equivalent
