@@ -57,9 +57,8 @@
 #include <sys/simulator.h>
 #include <sys/profiler.h>
 
-#else
-#include <pcap.h>
 #endif
+#include "ArgusInterfaceStatus.h"
 
 /*-
  * Copyright (c) 2003, 2004 David Young.  All rights reserved.
@@ -811,6 +810,11 @@ struct ArgusSourceStruct {
 
    int ArgusPcapBufSize, ArgusPcapDispatchNum, type, mode;
    int ArgusInterfaceScanInterval;
+   int ArgusMonitorAll, ArgusManagedInterface, ArgusStopCapture;
+   unsigned int ArgusIfIndex, ArgusIfFlags;
+   time_t ArgusNextOpen;
+   char *ArgusAllDlt, *ArgusAllSrcid;
+   struct ArgusInterfaceList ArgusInventory;
 
    struct timeval ArgusStartTime, ArgusEndTime, lasttime;
 
@@ -840,7 +844,6 @@ struct ArgusSourceStruct {
    int Argustflag, sNflag, eNflag, kflag, pflag, uflag, tflag;
    float Tflag;
 
-   pcap_if_t *ArgusPacketDevices;
    pcap_if_t *ArgusDevice;
 
    int ArgusInterfaceIndex, ArgusThisIndex, ArgusInterfaces;

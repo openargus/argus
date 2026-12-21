@@ -149,8 +149,8 @@ ifconfig -a
 argus -i all
 ```
 
-`all` skips devices that libpcap marks as loopback. Name `lo0` (macOS) or `lo` (Linux)
-explicitly to capture on that device. The listener's bind address (`-B`) is independent of
+`ind:all` includes loopback and interfaces without IP addresses. Name `lo0` (macOS)
+or `lo` (Linux) to capture only on that device. The listener's bind address (`-B`) is independent of
 capture selection. To establish whether a particular exchange reached the sensor, compare the
 time, endpoints, ports and source identifier in its flow output.
 
@@ -214,7 +214,7 @@ ARGUS_HASHTABLE_SIZE=65536
 ```
 
 `ARGUS_FLOW_CACHE_MAX_FLOWS` limits live flows across all sources (default 1,000,000).
-Check the flow-cache MAR supplement for refusals: each refusal can leave a gap in coverage.
+Reaching the limit can leave gaps in coverage; flow-cache refusals are not reported in the MAR stream.
 Allow additional memory for output queues, captured data and each source model's bucket
 array, including each sFlow exporter. The default array reserves 128 MiB per model on
 64-bit systems. See [table sizing](configuration.md#flow-model) before reducing it.

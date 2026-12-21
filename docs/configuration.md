@@ -84,7 +84,7 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
-| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Seconds between checks for new/changed interfaces (1–60, compiled default 2). |
+| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Fallback interface scan interval for `ind:all` (1–60 seconds, default 2). Threaded macOS and Linux sensors use kernel notifications when available. `ind:all` includes loopback and interfaces without IP addresses. |
 | `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). New pairs are dropped at capacity. The source ID's `inf` field carries the numeric sFlow sub-agent ID; this limit does not restrict its value. |
 | `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |
@@ -300,8 +300,8 @@ port or periodic event programs.
    SASL and host-access settings.
 4. Carry forward the site's table size and flow-key settings. The compiled bucket count
    remains 16,777,216; the packaged examples choose smaller tables. Check the
-   [flow limit](#flow-model) against the expected concurrent flow count and monitor
-   refusals as well as capture drops.
+   [flow limit](#flow-model) against the expected concurrent flow count. MARs
+   report capture drops; they do not report flow-cache admission refusals.
 5. Before switching the production service, run the candidate with its own output path
    and port. Verify capture on the intended interfaces, delivery after a subscriber
    reconnects, external file rotation and a final STOP on graceful shutdown. At cutover,

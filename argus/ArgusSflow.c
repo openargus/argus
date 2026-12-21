@@ -328,7 +328,7 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
       ArgusLog(LOG_WARNING, "%s: sFlow input has no source device\n", __func__);
       return NULL;
    }
-   if (ArgusSflowModelTemplate == NULL) {
+   if (ArgusModelTemplate == NULL) {
       ArgusLog(LOG_WARNING, "%s: sFlow model template is unavailable\n", __func__);
       return NULL;
    }
@@ -361,7 +361,7 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
    device->idtype = src->type;
 
    /* This template is frozen before worker threads can update ArgusModel. */
-   src->ArgusModel = ArgusCloneModeler(ArgusSflowModelTemplate);
+   src->ArgusModel = ArgusCloneModeler(ArgusModelTemplate);
    src->ArgusModel->ArgusSrc = src;
    ArgusInitModeler(src->ArgusModel);
 
@@ -470,6 +470,10 @@ ArgusFreeSflowExporter(struct ArgusSourceStruct *src)
    if (src->ArgusDeviceList != NULL)
       ArgusDeleteList(src->ArgusDeviceList, ARGUS_DEVICE_LIST);
 
+#if defined(ARGUS_THREADS)
+   pthread_cond_destroy(&src->cond);
+   pthread_mutex_destroy(&src->lock);
+#endif
    ArgusFree(src);
 }
 

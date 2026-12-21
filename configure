@@ -5108,15 +5108,6 @@ esac
 fi
 
 
-   ac_fn_c_check_func "$LINENO" "pcap_findalldevs_nochecks" "ac_cv_func_pcap_findalldevs_nochecks"
-if test "x$ac_cv_func_pcap_findalldevs_nochecks" = xyes
-then :
-
-printf "%s\n" "#define HAVE_PCAP_FINDALLDEVS_NOCHECKS /**/" >>confdefs.h
-
-fi
-
-
                   ac_fn_c_check_func "$LINENO" "pcap_set_buffer_size" "ac_cv_func_pcap_set_buffer_size"
 if test "x$ac_cv_func_pcap_set_buffer_size" = xyes
 then :

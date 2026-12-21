@@ -1026,13 +1026,13 @@ struct ArgusRecordHeader {
    u_int16_t len;
 };
 
-/* Process-wide counts, carried separately because v5 readers require an
- * exact-length MAR to decode the legacy management fields. */
+/* Process-wide flow cache counters. */
 struct ArgusFlowCacheStats {
    uint32_t active, limit;
    uint64_t refused;
 };
 
+/* Legacy ARGUS_DATASUP wire layout; no longer emitted by the sensor. */
 struct ArgusFlowCacheRecord {
    struct ArgusRecordHeader hdr;
    struct ArgusTime now;

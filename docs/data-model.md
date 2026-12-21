@@ -63,7 +63,7 @@ endianness/bitfield portability issues across platforms — see the comment dire
 | `ARGUS_NETFLOW` | `0x30` | Record originated from imported Cisco NetFlow |
 | `ARGUS_EVENT` | `0x40` | Event/message record |
 | `ARGUS_FLOW` | `0x50` | Flow/metric record for non-Argus-native flow data |
-| `ARGUS_DATASUP` | `0x60` | Supplemental data record |
+| `ARGUS_DATASUP` | `0x60` | Supplemental data for `ARGUS_FLOW` records |
 | `ARGUS_ARCHIVAL` | `0x70` | Archival data record |
 
 **Record version** (`include/argus_def.h:174-181`): current default is `ARGUS_VERSION_5` (5.x wire format).
@@ -516,11 +516,8 @@ For a complete unfiltered replay, sum interval counts across status MARs and the
 STOP MAR. A source that finishes between reports contributes its remaining counts to
 the next report. Queue depths and client counts are snapshots.
 
-Each status or stop MAR is preceded on the same output by an `ArgusFlowCacheRecord` supplement
-(`ARGUS_DATASUP`, cause `ARGUS_MAR_FLOW_CACHE`, seven 32-bit words including the header).
-Its body contains the MAR's `now` timestamp (seconds and microseconds), active slots and configured
-limit (two 32-bit counts), and admissions refused at the limit since startup (64-bit count), all in
-network byte order. Older `ra` readers skip the supplement. All MARs retain their original length.
+The status and STOP MARs are each 128 bytes including the header. The sensor
+does not emit an `ARGUS_DATASUP` record for flow-cache statistics.
 
 **`ArgusEventStruct`** (`argus_out.h:847`) — carries transport + time + a `ArgusDataStruct` payload for
 out-of-band system events/messages (not traffic flows).

@@ -288,8 +288,11 @@ should be referenced only once (this is due to performance and OS
 limitations restricting how many readers can open an interface at one time,
 but if your OS has no problem with multiple readers of the same packet, go ahead).
 
-The lo (loopback) interface will be included only if it is specifically
-indicated in the option.
+With \fBind:all\fP (or \fBall\fP), Argus includes loopback and interfaces
+without assigned IP addresses. In threaded builds it starts a separate capture
+source for each interface. On macOS and Linux, kernel link and address
+notifications update the interface list while Argus is running. An address
+change or a loss of carrier does not remove the interface.
 
 .nf
 The syntax for specifying this either on the command line or in this file:
@@ -345,9 +348,9 @@ No commandline equivalent
 
 .SH ARGUS_INTERFACE_SCAN_INTERVAL
 
-This is the number of seconds between checks for changes in the
-available network interfaces and determines the upper bound on the
-time until a new interface is discovered by Argus.
+This is the number of seconds between interface scans for \fBind:all\fP
+when kernel notifications are unavailable. While notifications are active,
+Argus discovers changes without periodic interface scans.
 Must be a positive integer less than or equal to 60.
 The default value is 2 seconds.
 
@@ -1176,8 +1179,7 @@ Maximum number of live flow objects across all sources in the sensor process.
 The default is 1000000. Specify a decimal integer from 1 to 2147483647.
 Objects are allocated on demand, including fragment flows. At capacity Argus
 continues updating existing flows and declines new allocations until normal
-expiry or closure frees a slot. A supplement to each status MAR reports the current count, limit,
-and cumulative number of admissions refused at the limit. Hash bucket count and the pool
+expiry or closure frees a slot. Hash bucket count and the pool
 of records waiting for output are independent of this limit.
 
 .nf

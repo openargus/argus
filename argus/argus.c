@@ -815,7 +815,7 @@ main (int argc, char *argv[])
 #endif
 
    /* Freeze model configuration before output, event, or source workers start. */
-   ArgusSflowModelTemplate = ArgusCloneModeler(ArgusModel);
+   ArgusModelTemplate = ArgusCloneModeler(ArgusModel);
    ArgusInitMallocList(sizeof(struct ArgusRecordStruct));
 
 #if defined(HAVE_SOLARIS)
@@ -928,8 +928,8 @@ ArgusComplete ()
 
    ArgusCloseEvents (ArgusEventsTask);
    ArgusCloseSource (ArgusSourceTask);
-   if (ArgusSflowModelTemplate != NULL)
-      ArgusCloseModeler (ArgusSflowModelTemplate);
+   if (ArgusModelTemplate != NULL)
+      ArgusCloseModeler (ArgusModelTemplate);
 #if defined(ARGUS_THREADS)
    /* Only the worker models were initialized. Queue one final STOP after
     * all producers have finished, including their last management deltas. */
@@ -950,9 +950,9 @@ ArgusComplete ()
 #endif
 
    ArgusFree(ArgusOutputTask);
-   if (ArgusSflowModelTemplate != NULL) {
-      ArgusFree(ArgusSflowModelTemplate);
-      ArgusSflowModelTemplate = NULL;
+   if (ArgusModelTemplate != NULL) {
+      ArgusFree(ArgusModelTemplate);
+      ArgusModelTemplate = NULL;
    }
    ArgusFree(ArgusModel);
 
@@ -2313,7 +2313,7 @@ ArgusUsr1Sig (int sig)
       for (i = 0; i < ARGUS_MAXINTERFACE; i++) {
          if ((src = ArgusSourceTask->srcs[i]) != NULL) {
             struct ArgusModelerStruct *model = src->ArgusModel;
-            if ((value = getArgusKeystroke(model)) > 0) {
+             if (model && (value = getArgusKeystroke(model)) > 0) {
                ArgusDebug (0, "ArgusKeyStroke model[%d] %s: DC_MIN=%d, DC_MAX=%d, GS_MAX=%d, DS_MIN=%d, DS_MAX=%d, IC_MIN=%d, LCS_MAX=%d, GPC_MAX=%d, ICR_MIN=%f, ICR_MAX=%f\n", 
                   i, (value == ARGUS_TCP_KEYSTROKE) ? "\"tcp\"" : ((value == ARGUS_SSH_KEYSTROKE) ? "\"ssh\"" : "\"unknown\""),
                   model->ArgusKeyStroke.dc_min,

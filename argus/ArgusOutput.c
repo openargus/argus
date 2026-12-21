@@ -76,7 +76,7 @@ void setArgusMarReportInterval(struct ArgusOutputStruct *, char *);
 
 struct ArgusRecord *ArgusGenerateInitialMar (struct ArgusOutputStruct *);
 struct ArgusRecordStruct *ArgusGenerateMarInterfaceRecord (struct ArgusOutputStruct *, unsigned char);
-static struct ArgusRecordStruct *ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *, unsigned char, struct ArgusRecordStruct *);
+static struct ArgusRecordStruct *ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *, unsigned char);
 
 int RaDiffTime (struct timeval *, struct timeval *, struct timeval *);
 
@@ -568,7 +568,6 @@ ArgusOutputProcess(void *arg)
    struct ArgusOutputStruct *output = (struct ArgusOutputStruct *) arg;
    struct timeval ArgusUpDate = {0, 500000}, ArgusNextUpdate = {0,0};
    struct ArgusListStruct *list = NULL;
-   struct ArgusRecordStruct supplement;
    int val, count;
    void *retn = NULL;
 
@@ -730,7 +729,7 @@ ArgusOutputProcess(void *arg)
 #endif
 
          if (ArgusOutputStatusTime(output)) {
-            if ((rec = ArgusGenerateStatusMarRecord(output, ARGUS_STATUS, &supplement)) != NULL) {
+            if ((rec = ArgusGenerateStatusMarRecord(output, ARGUS_STATUS)) != NULL) {
                if (output->ArgusClients) {
 #if defined(ARGUS_THREADS)
                   pthread_mutex_lock(&output->ArgusClients->lock);
@@ -739,7 +738,7 @@ ArgusOutputProcess(void *arg)
                      struct ArgusClientData *client = (void *)output->ArgusClients->start;
                      do {
                         if ((client->fd != -1) && (client->sock != NULL) && client->ArgusClientStart) {
-                           if (ArgusWriteSocket(output, client, &supplement) < 0 || ArgusWriteSocket(output, client, rec) < 0) {
+                           if (ArgusWriteSocket(output, client, rec) < 0) {
                               ArgusDeleteSocket(output, client);
                            }
                         }
@@ -811,7 +810,7 @@ ArgusOutputProcess(void *arg)
                   pthread_mutex_unlock(&list->lock);
 #endif
                   ArgusFreeListRecord(rec);
-                  if ((rec = ArgusGenerateStatusMarRecord(output, ARGUS_STOP, &supplement)) == NULL)
+                  if ((rec = ArgusGenerateStatusMarRecord(output, ARGUS_STOP)) == NULL)
                      break;
 #ifdef ARGUSDEBUG
                   ArgusDebug (3, "ArgusOutputProcess(%p) rec %d received as stop record \n", output, output->ArgusTotalRecords);
@@ -841,8 +840,7 @@ ArgusOutputProcess(void *arg)
                            }
 
                            if (ArgusWriteRecord) {
-                              if ((done && ArgusWriteSocket(output, client, &supplement) < 0) ||
-                                  ArgusWriteSocket(output, client, rec) < 0) {
+                              if (ArgusWriteSocket(output, client, rec) < 0) {
                                  ArgusDeleteSocket(output, client);
                               } else {
                                  if (ArgusWriteOutSocket (output, client) < 0) {
@@ -1808,7 +1806,7 @@ ArgusMarQueueCount(struct ArgusQueueStruct *queue)
 }
 
 static struct ArgusRecordStruct *
-ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char status, struct ArgusRecordStruct *supplement)
+ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char status)
 {
    struct ArgusRecordStruct *retn = NULL;
    struct ArgusRecord *rec = NULL;
@@ -1827,7 +1825,6 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
       unsigned int buffers, bytes;
       struct ArgusAddrStruct asbuf, *asptr = &asbuf;
       struct ArgusSourceStruct *aSrc = NULL;
-      struct ArgusFlowCacheRecord *cache = (struct ArgusFlowCacheRecord *)&supplement->canon;
       struct timeval now;
 
       memset(retn, 0, sizeof(*retn));
@@ -1932,7 +1929,6 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
 #endif
       }
 
-
       rec->argus_mar.records = output->ArgusTotalRecords - output->ArgusLastRecords;
       output->ArgusLastRecords = output->ArgusTotalRecords;
 
@@ -1951,14 +1947,6 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
       ArgusGetAllocationStats(&buffers, &bytes);
       rec->argus_mar.bufs = buffers;
       rec->argus_mar.bytes = bytes;
-
-      memset(supplement, 0, sizeof(*supplement));
-      cache->hdr.type = ARGUS_DATASUP | ARGUS_VERSION;
-      cache->hdr.cause = ARGUS_MAR_FLOW_CACHE;
-      cache->hdr.len = sizeof(*cache) / 4;
-      cache->now = rec->argus_mar.now;
-      cache->flowCache = ArgusGetFlowCacheStats();
-      supplement->hdr = cache->hdr;
 
       rec->argus_mar.suserlen = getArgusUserDataLen(ArgusModel);
       rec->argus_mar.duserlen = getArgusUserDataLen(ArgusModel);
