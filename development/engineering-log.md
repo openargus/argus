@@ -67,3 +67,13 @@ candidate. Review source isolation, report direction and the ARP length change.
 The [client release action](releases/5.2.0/client-handoff.md#endpoint-locality-client-release-action)
 tracks score ordering, symbolic names and direction correction through labelers
 before client release. This feature branch does not advance the RC.
+
+## 2026-12-21 — Codex — Linux sensor qualification
+
+[V013](releases/5.2.0/verification.md#v013) records Linux CI-equivalent
+checks and the sustained flow-table measurement at `1316f3a2`. SASL, TCP
+wrappers and non-threaded sFlow passed; file-limit replay failed in both
+threading modes and the configuration fixture rejected `0x10`. No sensor fix.
+
+**Next:** Obtain the shared records defining 006 and V005–V012, reconcile the
+candidate, and repeat failed checks before combining Linux and macOS evidence.

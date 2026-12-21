@@ -106,6 +106,65 @@ block. These checks cover the documentation only.
 - **Pending:** independent Codex review, Linux, real interface renumbering,
   full regression/stress run on the combined RC and downstream qualification.
 
+## V013
+
+**2026-12-21 · Codex · Linux CI coverage and flow-table measurement · `1316f3a2f04e54a24d89869b9fd1bb6ee3a4c1ed`**
+
+**Scope.** Local and upstream `argus-5.2.0.rc` resolved to the SHA above.
+The public GitHub Actions runs API for `openargus/argus`, queried with
+`head_sha` equal to that SHA, returned `total_count: 0`. This checkout contains
+V001–V004 and findings 001–005. V013 uses the requested handoff number to avoid
+reusing V005–V012; those records and the acceptance criteria for ARGUS-520-006
+were not available. No result here is credited to 006 or a newer candidate.
+
+**Builds.** Ubuntu 24.04.5 LTS, Linux 7.0.0-34-generic x86_64, AMD EPYC
+(16 logical CPUs visible), GCC 13.3.0 (`13.3.0-6ubuntu2~24.04.2`), libpcap
+1.10.4, zlib 1.3, Flex 2.6.4, Bison 3.8.2. For each variant extract a fresh
+`git archive 1316f3a2` and run `CC=gcc CFLAGS='-O2 -g' ./configure` with the
+options below, then `make -j4`. Only the tracked `.threads` marker was present;
+all three generated headers enabled `ARGUSMEMDEBUG` and `ARGUS_NANOSECONDS`,
+not `ARGUSDEBUG`. No local sensor changes. Test names below are scripts run
+with `sh` from `security-review/regression-tests/` (paths relative to that directory).
+
+| Configure options | Expected and observed Linux results |
+| --- | --- |
+| `--with-sasl` | Initially configure failed (`Could not find sasl2`). After staging the missing development packages, build passed with both `ARGUS_SASL` and `HAVE_TCP_WRAPPER` defined and threads enabled. `test_sasl_authentication.sh` and `test_tcp_wrappers.sh` both exited 0: valid login accepted, failed/incomplete login rejected, listener survived interruption; wrapper deny before initial MAR, allow, and Unix socket exemption passed. |
+| `--without-threads` | Build passed; `ARGUS_THREADS` undefined. `test_sflow_exporter_registry.sh` passed offline and loopback cases. `test_replay_batches.sh` exited 1 at the file-limit assertion (below). |
+| No additional options | Threaded build passed. `test_replay_batches.sh` failed at the same assertion. `test_sensor_configuration.sh` exited 1 in the C fixture: `0x10` was rejected rather than setting a 16-second interface scan interval. Later Python timeout/interval/MAR checks were not reached. |
+
+For the optional build, use `apt-get download libsasl2-dev libsasl2-2 libwrap0-dev libwrap0`,
+extract each deb with `dpkg-deb -x` to one staging root, and export
+`CPATH=$stage/usr/include` and `LIBRARY_PATH=$stage/usr/lib/x86_64-linux-gnu`
+for configure, make and fixture linking. SASL packages and installed mechanism
+modules were `2.1.28+dfsg1-5ubuntu3.2`; wrappers `7.6.q-33`. Unlike hosted CI,
+no packages were installed system-wide. Loopback/interface queries were allowed
+for the reported host tests; the initial sandboxed threaded replay stopped at an
+interface socket permission error and was not used as the host result.
+
+**Replay discrepancy ([002](findings.md#argus-520-002)).** Both variants
+passed the pending STOP fixture and the 8,209-flow file/pipe ordering checks.
+With default `SIGXFSZ` disposition and an 8,193-byte file limit, Python saw
+return code `-25` (SIGXFSZ) and empty stderr, not controlled exit 1. The script
+stopped there: healthy-pipe drain, exact file prefix and subsequent subcases
+were not verified. This is a failed Linux CI job, not a passing partial replay.
+
+**Performance.** On the default optimized build, ran
+`BENCH_MODE=create BENCH_WINDOWS=64 sh security-review/regression-tests/bench_flow_table.sh`.
+The fixture maintained 32,768 resident flows in 65,536 buckets (mixed family,
+75% IPv4); after warm-up, 64 windows × 1,048,576 insertions and as many hits.
+Exit 0, identity/count assertions passed. Mean process CPU **332.85 ns/insert,
+130.41 ns/hit**. GNU time for the whole script including fixture compilation:
+41.35 s elapsed, 36.75 s user, 1.34 s system, 73,680 KiB max RSS (not sensor
+RSS). Single run on a shared host, partly concurrent with other checks; not a
+baseline comparison, packet throughput, drain-time measurement or soak result.
+
+**Disposition.** [005](findings.md#argus-520-005) remains open for qualification:
+one of the two Linux workflow jobs failed and no matching macOS run is linked.
+[V003](#v003) and [V004](#v004) cover other revisions. No new macOS, full suite,
+stress, sanitizer/corpus, microsecond build, `v5.0.4` comparison or packaging
+checks in this focused run. Obtain the missing shared records, reconcile the
+candidate, and rerun failed checks on the agreed SHA before consolidated review.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

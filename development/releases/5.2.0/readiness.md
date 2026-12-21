@@ -14,10 +14,10 @@ CI will exercise it before recording release results.
 | Flow identity and accounting | Open | Resolve [001](findings.md#argus-520-001). Check reverse traffic, directional totals, window resets and persistent creation time. |
 | Output and concurrency | Open | Resolve [002](findings.md#argus-520-002). Check retries, multiple sources, final drain and STOP in both threading modes. |
 | Configuration compatibility | Open | Resolve [003](findings.md#argus-520-003) and [004](findings.md#argus-520-004). Check defaults, explicit files, resets and boundaries. |
-| Build coverage | Open | Record Linux and macOS results for the candidate, including relevant optional features. See [005](findings.md#argus-520-005). |
+| Build coverage | Open | [V013](verification.md#v013): Linux optional features passed at `1316f3a2`; non-threaded replay failed. Matching macOS coverage outstanding. See [005](findings.md#argus-520-005). |
 | Memory and regression tests | Pending | Record suite, sanitizer and stress results, including skips and outstanding failures. |
 | v5 compatibility | Pending | Compare matched replay with `v5.0.4`. Explain differences in sensor identity, timing, counts and wire layouts. |
-| Performance | Pending | Compare optimized builds on identical inputs for throughput, memory, lookup cost and drain time. |
+| Performance | Partial | [V013](verification.md#v013) measures Linux flow creation and lookup at `1316f3a2`; matched throughput, memory and drain comparisons remain pending. |
 | Packaging and documentation | Pending | Build and install from a fresh archive. Reconcile version, release date, examples, manuals and migration notes. |
 | Client handoff | Started | Complete [sensor examples and expectations](client-handoff.md) for changed fields. Client qualification follows sensor release. |
 

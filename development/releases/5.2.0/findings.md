@@ -42,6 +42,9 @@ the file error and drains other outputs.
 the default disposition. Check controlled failure status, no duplicate writes
 and complete delivery to a healthy output such as a pipe.
 
+**Linux result:** [V013](verification.md#v013) confirms uncontrolled SIGXFSZ
+termination in both threading modes on `1316f3a2`; acceptance failed.
+
 ## ARGUS-520-003
 
 **P2 · Open · Protocol timeout upper bound**
@@ -65,13 +68,18 @@ The working parser uses decimal `ArgusConfigInteger()` for
 **Acceptance** Verify effective intervals of 16 seconds for `0x10`, eight for
 `010` and ten for `10`. Cover trailing junk, overflow and range handling.
 
+**Linux result:** [V013](verification.md#v013) failed the first (`0x10`) case
+on `1316f3a2`. The remaining interval cases were not reached.
+
 ## ARGUS-520-005
 
 **Confirmed · Candidate CI coverage**
 
 The [workflow](../../../.github/workflows/ci.yml) selects pushes to `main`
 and pull requests targeting `main`. A direct push to `argus-5.2.0.rc` alone
-does not trigger it. Actual run history has not been checked.
+does not trigger it. [V013](verification.md#v013) found no Actions runs for
+`1316f3a2`. Both Linux optional-feature checks and non-threaded sFlow passed;
+non-threaded replay failed. Same-revision macOS evidence is still needed.
 
 **Acceptance** Link CI results for the release candidate or record equivalent
 Linux and macOS checks with exact revisions and any differences in coverage.
