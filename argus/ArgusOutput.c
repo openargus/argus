@@ -58,7 +58,7 @@
 #include <pthread.h>
 #endif
 
-#include "ArgusGetTimeOfDay.h"
+#include <time.h>
 
 void *ArgusOutputProcess(void *);
 
@@ -88,11 +88,9 @@ ArgusNewOutput (struct ArgusSourceStruct *src, struct ArgusModelerStruct *model)
    if ((retn = (struct ArgusOutputStruct *) ArgusCalloc (1, sizeof (struct ArgusOutputStruct))) == NULL)
      ArgusLog (LOG_ERR, "ArgusNewOutput() ArgusCalloc error %s\n", strerror(errno));
 
-   ArgusGetTimeOfDay(src, &retn->ArgusGlobalTime);
+   /* v5 management timestamps are always wall-clock microseconds. */
+   gettimeofday(&retn->ArgusGlobalTime, NULL);
    retn->ArgusStartTime = retn->ArgusGlobalTime;
-
-   retn->ArgusReportTime.tv_sec   = retn->ArgusGlobalTime.tv_sec + retn->ArgusMarReportInterval.tv_sec;
-   retn->ArgusReportTime.tv_usec += retn->ArgusMarReportInterval.tv_usec;
    retn->ArgusLastMarUpdateTime   = retn->ArgusGlobalTime;
 
    if ((retn->ArgusClients = ArgusNewQueue()) == NULL)
@@ -406,13 +404,10 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
                   ArgusLog (LOG_ERR, "ArgusInitOutput: sendto(): retn %d %s", retn, strerror(errno));
 
             } else {
-               while ((retn = write (client->fd, (char *) output->ArgusInitMar, len)) != len) {
-                  if (!output->ArgusWriteStdOut) {
-                     close (client->fd);
-                     unlink (wfile->filename);
-                  }
-                  ArgusLog (LOG_ERR, "ArgusInitOutput: write(): retn %d %s", retn, strerror(errno));
-               }
+               /* An existing audit file may contain earlier runs. Never
+                * unlink it when the first write fails. */
+               if (ArgusWriteFile(output, client->sock, (void *)output->ArgusInitMar, len) < 0)
+                  ArgusLog(LOG_ERR, "ArgusInitOutput: cannot write initial MAR to %s", wfile->filename);
             }
 
             if (strcmp(wfile->filename, "/dev/null"))
@@ -525,56 +520,44 @@ int ArgusCongested = 0;
 
 int ArgusOutputStatusTime(struct ArgusOutputStruct *);
 
+static struct timeval
+ArgusReportClock(void)
+{
+   struct timespec now;
+   if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+      ArgusLog(LOG_ERR, "ArgusReportClock: %s", strerror(errno));
+   return (struct timeval){now.tv_sec, now.tv_nsec / (1000000000 / ARGUS_FRACTION_TIME)};
+}
+
+static struct timeval
+ArgusNextReport(struct timeval now, struct timeval interval)
+{
+   now.tv_sec += interval.tv_sec;
+   now.tv_usec += interval.tv_usec;
+   if (now.tv_usec >= ARGUS_FRACTION_TIME) {
+      now.tv_sec++;
+      now.tv_usec -= ARGUS_FRACTION_TIME;
+   }
+   return now;
+}
+
 int
 ArgusOutputStatusTime(struct ArgusOutputStruct *output)
 {
-   long long dtime;
-   int retn = 0;
-
-   if ((dtime = ArgusTimeDiff(&output->ArgusReportTime, &output->ArgusGlobalTime)) >= 0) {
-      retn = 1;
-
-      output->ArgusReportTime  = output->ArgusGlobalTime;
-      output->ArgusReportTime.tv_sec  += getArgusMarReportInterval(output)->tv_sec;
-      output->ArgusReportTime.tv_usec += getArgusMarReportInterval(output)->tv_usec;
-
-      if (output->ArgusReportTime.tv_usec > ARGUS_FRACTION_TIME) {
-         output->ArgusReportTime.tv_sec++;
-         output->ArgusReportTime.tv_usec -= ARGUS_FRACTION_TIME;
-      }
-   }
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (7, "ArgusOutputStatusTime(%p) done", output);
-#endif
-   return (retn);
+   struct timeval now = ArgusReportClock();
+   if (ArgusTimeDiff(&output->ArgusReportTime, &now) < 0)
+      return 0;
+   output->ArgusReportTime = ArgusNextReport(now, output->ArgusMarReportInterval);
+   return 1;
 }
 
 
 int
 ArgusOutputMarInfTime(struct ArgusOutputStruct *output)
 {
-   long long dtime;
-   int retn = 0;
-
-   if ((dtime = ArgusTimeDiff(&output->ArgusMarInfTime, &output->ArgusGlobalTime)) >= 0) {
-// For now always return 0.
-//    retn = 1;
-
-      output->ArgusMarInfTime  = output->ArgusGlobalTime;
-      output->ArgusMarInfTime.tv_sec  += getArgusMarInfReportInterval(output)->tv_sec;
-      output->ArgusMarInfTime.tv_usec += getArgusMarInfReportInterval(output)->tv_usec;
-
-      if (output->ArgusMarInfTime.tv_usec > ARGUS_FRACTION_TIME) {
-         output->ArgusMarInfTime.tv_sec++;
-         output->ArgusReportTime.tv_usec -= ARGUS_FRACTION_TIME;
-      }
-   }
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (7, "ArgusOutputMarInfTime(%p) done", output);
-#endif
-   return (retn);
+   /* Per-interface MAR generation is reserved. It must not change the
+    * process-wide status deadline. */
+   return 0;
 }
 
 
@@ -589,10 +572,6 @@ ArgusOutputProcess(void *arg)
    int val, count;
    void *retn = NULL;
 
-#if defined(ARGUS_THREADS)
-   sigset_t blocked_signals;
-#endif /* ARGUS_THREADS */
-
 #ifdef ARGUSDEBUG
 #if defined(ARGUS_THREADS)
    ArgusDebug (1, "ArgusOutputProcess(%p) starting\n", output);
@@ -606,14 +585,7 @@ ArgusOutputProcess(void *arg)
 #endif
 
 #if defined(ARGUS_THREADS)
-   sigfillset(&blocked_signals);
-   pthread_sigmask(SIG_BLOCK, &blocked_signals, NULL);
-
-#if defined(HAVE_SOLARIS)
-   sigignore(SIGPIPE);
-#else
-   (void) signal (SIGPIPE, SIG_IGN);
-#endif
+   ArgusBlockControlSignals();
 
    while ((list = output->ArgusInputList) == NULL) {
       struct timespec tsbuf = {0, 10000000}, *ts = &tsbuf;
@@ -631,8 +603,6 @@ ArgusOutputProcess(void *arg)
          int have_input, closing;
 
          gettimeofday (&output->ArgusGlobalTime, 0L);
-         if (output->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) 
-            output->ArgusGlobalTime.tv_usec *= 1000;
 
 #ifdef ARGUSDEBUG
          ArgusDebug (6, "ArgusOutputProcess() looping\n");
@@ -716,12 +686,12 @@ ArgusOutputProcess(void *arg)
 #endif
                }
 
+               ArgusNextUpdate = output->ArgusGlobalTime;
                ArgusNextUpdate.tv_usec += ArgusUpDate.tv_usec;
-               ArgusNextUpdate.tv_sec  += ArgusUpDate.tv_sec;
 
-               if (ArgusNextUpdate.tv_usec > ARGUS_FRACTION_TIME) {
+               if (ArgusNextUpdate.tv_usec >= 1000000) {
                   ArgusNextUpdate.tv_sec++;
-                  ArgusNextUpdate.tv_usec -= ARGUS_FRACTION_TIME;
+                  ArgusNextUpdate.tv_usec -= 1000000;
                }
             }
          }
@@ -816,7 +786,8 @@ ArgusOutputProcess(void *arg)
 
             /* After the transfer only this consumer owns the output list. */
             while (!done && ((rec = (struct ArgusRecordStruct *) ArgusPopFrontList(output->ArgusOutputList, ARGUS_NOLOCK)) != NULL)) {
-               output->ArgusTotalRecords++;
+               if ((rec->hdr.type & 0xF0) != ARGUS_MAR)
+                  output->ArgusTotalRecords++;
 
                switch (rec->hdr.type & 0xF0) {
                   case ARGUS_FAR:
@@ -929,7 +900,7 @@ ArgusOutputProcess(void *arg)
 #if defined(ARGUS_THREADS)
          pthread_mutex_lock(&output->ArgusClients->lock);
 #endif
-         if ((output->ArgusPortNum != 0) && (output->ArgusClients->count)) {
+         if (output->ArgusClients->count) {
             struct ArgusClientData *client = (void *)output->ArgusClients->start;
             int i;
 
@@ -948,7 +919,7 @@ ArgusOutputProcess(void *arg)
             }
 
             for (i = 0, count = output->ArgusClients->count; (i < count) && output->ArgusClients->count; i++) {
-               if ((client->fd == -1) && (client->sock == NULL) && client->ArgusClientStart) {
+               if ((client->fd == -1) && (client->sock == NULL)) {
                   if (ArgusRemoveFromQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK) != NULL)
                      ArgusFree(client);
                   i = 0; count = output->ArgusClients->count;
@@ -1966,10 +1937,14 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
       output->ArgusLastRecords = output->ArgusTotalRecords;
 
 
-      if (output->ArgusOutputList)
-         rec->argus_mar.output  = output->ArgusOutputList->count;
-      else
-         rec->argus_mar.output  = 0;
+      /* The consumer takes its next batch after generating this MAR. */
+#if defined(ARGUS_THREADS)
+      pthread_mutex_lock(&output->ArgusInputList->lock);
+#endif
+      rec->argus_mar.output = output->ArgusInputList->count + output->ArgusOutputList->count;
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&output->ArgusInputList->lock);
+#endif
 
       rec->argus_mar.clients = output->ArgusClients->count;
 
@@ -1988,9 +1963,7 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
       rec->argus_mar.suserlen = getArgusUserDataLen(ArgusModel);
       rec->argus_mar.duserlen = getArgusUserDataLen(ArgusModel);
 
-      gettimeofday (&now, 0L);
-      output->ArgusLastMarUpdateTime.tv_sec  = now.tv_sec;
-      output->ArgusLastMarUpdateTime.tv_usec = now.tv_usec;
+      output->ArgusLastMarUpdateTime = now;
    }
 
 #ifdef ARGUSDEBUG
@@ -2017,46 +1990,8 @@ getArgusMarInfReportInterval(struct ArgusOutputStruct *output) {
 void
 setArgusMarReportInterval(struct ArgusOutputStruct *output, char *value)
 {
-   struct timeval *tvp = getArgusMarReportInterval(output);
-
-   struct timeval ovalue, now;
-   double thisvalue = 0.0, iptr, fptr;
-   int ivalue = 0;
-   char *ptr = NULL;
-
-   if (tvp != NULL) {
-      ovalue = *tvp;
-      tvp->tv_sec  = 0;
-      tvp->tv_usec = 0;
-   } else {
-      ovalue.tv_sec  = 0;
-      ovalue.tv_usec = 0;
-   }
-
-   if (((ptr = strchr (value, '.')) != NULL) || isdigit((int)*value)) {
-      if (ptr != NULL) {
-         thisvalue = atof(value);
-      } else {
-         if (isdigit((int)*value)) {
-            ivalue = atoi(value);
-            thisvalue = ivalue * 1.0;
-         }
-      }
-
-      fptr =  modf(thisvalue, &iptr);
-
-      tvp->tv_sec = iptr;
-      tvp->tv_usec =  fptr * ARGUS_FRACTION_TIME;
-
-      gettimeofday(&now, 0L);
-      if (output->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) 
-         now.tv_usec *= 1000;
-
-      output->ArgusReportTime.tv_sec  = now.tv_sec + tvp->tv_sec;
-      output->ArgusReportTime.tv_usec = tvp->tv_usec;
-
-   } else
-      *tvp = ovalue;
+   ArgusParseInterval(&output->ArgusMarReportInterval, value, ARGUS_FRACTION_TIME);
+   output->ArgusReportTime = ArgusNextReport(ArgusReportClock(), output->ArgusMarReportInterval);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (4, "setArgusMarReportInterval(%s) returning\n", value);
@@ -2067,46 +2002,7 @@ setArgusMarReportInterval(struct ArgusOutputStruct *output, char *value)
 void
 setArgusMarInfReportInterval(struct ArgusOutputStruct *output, char *value)
 {
-   struct timeval *tvp = getArgusMarInfReportInterval(output);
-
-   struct timeval ovalue, now;
-   double thisvalue = 0.0, iptr, fptr;
-   int ivalue = 0;
-   char *ptr = NULL;
-
-   if (tvp != NULL) {
-      ovalue = *tvp;
-      tvp->tv_sec  = 0;
-      tvp->tv_usec = 0;
-   } else {
-      ovalue.tv_sec  = 0;
-      ovalue.tv_usec = 0;
-   }
-
-   if (((ptr = strchr (value, '.')) != NULL) || isdigit((int)*value)) {
-      if (ptr != NULL) {
-         thisvalue = atof(value);
-      } else {
-         if (isdigit((int)*value)) {
-            ivalue = atoi(value);
-            thisvalue = ivalue * 1.0;
-         }
-      }
-
-      fptr =  modf(thisvalue, &iptr);
-
-      tvp->tv_sec = iptr;
-      tvp->tv_usec =  fptr * ARGUS_FRACTION_TIME;
-
-      gettimeofday(&now, 0L);
-      if (output->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) 
-         now.tv_usec *= 1000;
-
-      output->ArgusMarInfTime.tv_sec  = now.tv_sec + tvp->tv_sec;
-      output->ArgusMarInfTime.tv_usec = tvp->tv_usec;
-
-   } else
-      *tvp = ovalue;
+   ArgusParseInterval(&output->ArgusMarInfReportInterval, value, ARGUS_FRACTION_TIME);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (4, "setArgusMarInfReportInterval(%s) returning\n", value);

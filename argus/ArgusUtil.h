@@ -160,6 +160,12 @@ struct ArgusSocketStruct {
 
 typedef int (*ArgusHandler)(struct ArgusSocketStruct *, unsigned char *, int, void *);
 
+void ArgusParseInterval(struct timeval *, const char *, int);
+#if defined(ARGUS_THREADS)
+void ArgusBlockControlSignals(void);
+#endif
+int ArgusWriteFile(struct ArgusOutputStruct *, struct ArgusSocketStruct *, const unsigned char *, size_t);
+
 #if defined(ArgusUtil)
 
 #if defined(_LITTLE_ENDIAN)

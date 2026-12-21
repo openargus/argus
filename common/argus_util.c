@@ -1233,14 +1233,6 @@ __argus_malloc (int bytes, allocator_func alloc, void *aux)
       pthread_once(&ArgusMemoryLockOnce, ArgusMemoryLockInit);
       pthread_mutex_lock(&memory.lock);
 #endif
-      ArgusAllocTotal++;
-      ArgusAllocBytes += bytes;
-
-#if defined(ARGUSMEMDEBUG)
-      if (ArgusAllocMax < ArgusAllocBytes)
-         ArgusAllocMax = ArgusAllocBytes;
-#endif
-
 #if defined(ARGUS_ALIGN)
       offset = ARGUS_ALIGN;
 #else
@@ -1254,7 +1246,6 @@ __argus_malloc (int bytes, allocator_func alloc, void *aux)
          struct ArgusMemoryHeader *mem = (struct ArgusMemoryHeader *)retn;
          mem->tag = ARGUS_ALLOC;
          mem->len = bytes;
-         mem->offset = offset;
 #if defined(__GNUC__)
          mem->frame[0] = __builtin_return_address(0);
 /*
@@ -1279,6 +1270,14 @@ __argus_malloc (int bytes, allocator_func alloc, void *aux)
          retn = (void *)(mem + 1);
       }
 #endif
+      if (retn != NULL) {
+         ArgusAllocTotal++;
+         ArgusAllocBytes += bytes;
+#if defined(ARGUSMEMDEBUG)
+         if (ArgusAllocMax < ArgusAllocBytes)
+            ArgusAllocMax = ArgusAllocBytes;
+#endif
+      }
 
 #if defined(ARGUS_ALIGN)
       if (retn != NULL) {
@@ -1373,8 +1372,15 @@ ArgusFree (void *buf)
          mem = (void *)((char *)mem - offset);
 #endif
          mem--;
-         if (mem->tag != ARGUS_ALLOC)
-            ArgusLog (LOG_ERR, "ArgusFree: buffer error 0x%x", ptr);
+         if (mem->tag != ARGUS_ALLOC) {
+            /* Never hold the allocator lock across error reporting or exit. */
+#if defined(ARGUS_THREADS)
+            pthread_mutex_unlock(&memory.lock);
+#endif
+            ArgusLog(LOG_ERR, "ArgusFree: buffer error %p", ptr);
+            return;
+         }
+         mem->tag = 0;
 
          if (memory.count == 1) {
             memory.start = NULL;
@@ -1694,7 +1700,8 @@ ArgusLog (int priority, char *fmt, ...)
 {
    struct timeval now;
    extern int Argusdflag, daemonflag;
-   char *buf = NULL, *ptr;
+   /* The allocator calls this function to report damaged allocation metadata. */
+   char buf[MAXSTRLEN] = "", *ptr;
    int len = 0;
    va_list ap;
 
@@ -1702,29 +1709,21 @@ ArgusLog (int priority, char *fmt, ...)
       return;
 
    gettimeofday (&now, 0L);
-   if ((buf = ArgusCalloc (1, MAXSTRLEN)) == NULL)
-      exit(-1);
-   ptr = buf;
 
    if (!daemonflag) {
 #if defined(ARGUS_THREADS)
       pthread_t ptid;
-      char *pbuf = NULL;
+      char pbuf[2 * sizeof(ptid) + 1];
       int i;
-
-      if ((pbuf = ArgusCalloc(1, 128)) == NULL)
-         exit(-1);
 
       ptid = pthread_self();
       for (i = 0; i < sizeof(ptid); i++) {
          snprintf (&pbuf[i*2], 3, "%02hhx", ((char *)&ptid)[i]);
       }
       (void) snprintf (buf, ARGUSLOGBUFLEN, "%s[%d.%s]: %s ", ArgusProgramName, (int)getpid(), pbuf, print_time(&now));
-      ArgusFree(pbuf);
 #else
       (void) snprintf (buf, ARGUSLOGBUFLEN, "%s[%d]: %s ", ArgusProgramName, (int)getpid(), print_time(&now));
 #endif
-      ptr = &buf[strlen(buf)];
    }
 
    va_start (ap, fmt);
@@ -1762,9 +1761,6 @@ ArgusLog (int priority, char *fmt, ...)
    }
    
    va_end (ap);
-
-   if (buf != NULL)
-      ArgusFree(buf);
 
    switch (priority) {
       case LOG_ERR:

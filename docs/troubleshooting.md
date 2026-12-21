@@ -134,9 +134,8 @@ ARGUS_DAEMON=yes    # correct
 ARGUS_DAEMON = yes  # wrong
 ```
 
-**Check variable names against the reference list** in `docs/configuration.md` §3 — a typo'd or
-non-existent variable name is silently ignored by the config parser, not flagged as an error you'd
-necessarily notice.
+Check startup warnings for `filename:line: unknown directive`. The sensor continues without
+applying that directive. An explicit `-F` file that cannot be opened is a startup error.
 
 ### Problem: Interface not found
 
@@ -150,9 +149,10 @@ ifconfig -a
 argus -i all
 ```
 
-`-i all` is a minimal way to reference every interface; see the richer syntax in
-`docs/configuration.md` §4 (e.g. `-i ind:all` for independent per-interface tracking) if you need
-explicit control over how multiple interfaces are combined.
+`all` skips devices that libpcap marks as loopback. Name `lo0` (macOS) or `lo` (Linux)
+explicitly to capture on that device. The listener's bind address (`-B`) is independent of
+capture selection. To establish whether a particular exchange reached the sensor, compare the
+time, endpoints, ports and source identifier in its flow output.
 
 ### Problem: Output file not created
 
@@ -176,6 +176,18 @@ argus -i eth0 -w -
 ## Performance Problems
 
 ### Problem: High CPU usage
+
+First check whether output is advancing. Compare the latest flow records and management
+status records (MARs) with the configured `-M` interval. If only the collector archive
+has stopped, check any existing local sensor output and the collector's connection before
+attributing the gap to the sensor.
+
+If CPU remains high while output stops, capture a thread sample **before restarting**, if
+service requirements permit. On macOS, `sample <pid> 5 -file argus.sample.txt` captures all
+threads without stopping the service. Save the executable version or checksum, PID, local
+time with timezone, and last record timestamp. After recovery, check for a new START and
+advancing status and flow records; record the audit gap. Cumulative CPU time and the time
+someone noticed the stall do not establish when it began.
 
 **Simplify the capture filter** to reduce per-packet processing:
 ```bash
@@ -325,12 +337,8 @@ cat /etc/os-release
 cat /etc/argus.conf
 ```
 
-To check whether a config file will be accepted without actually running a full capture, run in the
-foreground with a high debug level:
-```bash
-argus -F /etc/argus.conf -D 3 -d
-```
-and observe the startup log output.
+To check a configuration without opening live capture interfaces, use the
+[offline replay procedure](configuration.md#6-validating-configuration) and retain the startup diagnostics.
 
 ```bash
 ./bin/argusbug

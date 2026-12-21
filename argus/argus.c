@@ -142,7 +142,7 @@ usage(void)
    fprintf (stdout, "         -M <secs>               set MAR Status Report Time Interval (%ss).\n", ARGUS_MARSTATUSTIMER);
    fprintf (stdout, "         -m                      turn on MAC Layer Reporting.\n");
    fprintf (stdout, "         -O                      turn off filter optimizer.\n");
-   fprintf (stdout, "         -p                      don't go into promiscuous mode.\n");
+   fprintf (stdout, "         -p                      request promiscuous capture.\n");
    fprintf (stdout, "         -P <portnum>            enable remote access on <portnum> (561).\n");
    fprintf (stdout, "         -r <file file ...>      use packet file as data source.\n");
    fprintf (stdout, "             Supported formats:                                              \n");
@@ -302,6 +302,50 @@ ArgusCreatePIDFile (struct ArgusSourceStruct *src, char *pidpath, char *appname)
 
 
 
+static int
+ArgusConfigInteger(const char *name, const char *value, int min, int max)
+{
+   char *end;
+   errno = 0;
+   long n = strtol(value, &end, 10);
+   if (end == value || errno == ERANGE || n < min || n > max)
+      ArgusLog(LOG_ERR, "%s: expected an integer from %d to %d", name, min, max);
+   while (isspace((unsigned char)*end))
+      end++;
+   if (*end)
+      ArgusLog(LOG_ERR, "%s: expected an integer from %d to %d", name, min, max);
+   return (int)n;
+}
+
+static int
+ArgusBufferSize(const char *value)
+{
+   char *end;
+   int scale = 1;
+   errno = 0;
+   long n = strtol(value, &end, 10);
+   if (end == value || errno == ERANGE || n < 0)
+      ArgusLog(LOG_ERR, "Invalid ARGUS_PCAP_BUF_SIZE");
+   switch (*end) {
+      case 'K': scale = 1000; end++; break;
+      case 'M': scale = 1000000; end++; break;
+      case 'G': scale = 1000000000; end++; break;
+   }
+   if (*end || n > INT_MAX / scale)
+      ArgusLog(LOG_ERR, "Invalid ARGUS_PCAP_BUF_SIZE: expected 0..%d bytes (K/M/G optional)", INT_MAX);
+   return n * scale;
+}
+
+static void
+ArgusConfigureDataLength(struct ArgusModelerStruct *model, const char *value)
+{
+   int length = ArgusConfigInteger("ARGUS_CAPTURE_DATA_LEN", value, 0, ARGUS_MAXSNAPLEN);
+   setArgusUserDataLen(model, length);
+   if (getArgusSnapLen(ArgusSourceTask) != ARGUS_MAXSNAPLEN)
+      setArgusSnapLen(ArgusSourceTask, length > ARGUS_MAXSNAPLEN - ARGUS_MINSNAPLEN ?
+                      ARGUS_MAXSNAPLEN : length + ARGUS_MINSNAPLEN);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -319,8 +363,6 @@ main (int argc, char *argv[])
    struct stat statbuf;
    int op, commandlinei = 0;
 #if defined(ARGUS_THREADS)
-   sigset_t blocked_signals;
-
 #if defined(_POSIX_THREAD_PRIORITY_SCHEDULING) && !defined(sun) && !defined(CYGWIN) && !defined(OpenBSD)
    int thread_policy;
    struct sched_param thread_param;
@@ -335,7 +377,7 @@ main (int argc, char *argv[])
 #if defined(ARGUS_FLEXLM)
    int borrow = 0;
    struct timeval borrow_expire = {0, 0};
-   sigset_t prev_blocked_signals;
+   sigset_t blocked_signals, prev_blocked_signals;
 #endif
 
    ArgusUid = getuid();
@@ -473,7 +515,7 @@ main (int argc, char *argv[])
          case 'D': setArgusdflag (ArgusModel, atoi (optarg)); break;
          case 'e': ArgusParseSourceID(ArgusSourceTask, NULL, optarg); break;
 
-         case 'H': setArgusHashTableSize (ArgusModel, atoi(optarg)); break;
+         case 'H': setArgusHashTableSize(ArgusModel, ArgusConfigInteger("-H", optarg, 1, INT_MAX / sizeof(void *))); break;
          case 'E': /* handled above */ break;
          case 'f': setArgusfflag (ArgusSourceTask, 1); break;
          case 'F': ArgusParseResourceFile (ArgusModel, optarg, readoffline); break;
@@ -554,7 +596,7 @@ main (int argc, char *argv[])
          }
 
          case 'O': setArgusOflag  (ArgusSourceTask, 0); break;
-         case 'P': setArgusPortNum(ArgusOutputTask, atoi(optarg)); break;
+         case 'P': setArgusPortNum(ArgusOutputTask, ArgusConfigInteger("-P", optarg, -1, 65535)); break;
          case 'p': setArguspflag (ArgusSourceTask, 1); break;
          case 'R': setArgusResponseStatus (ArgusModel, 1); break;
          case 'r': {
@@ -603,11 +645,7 @@ main (int argc, char *argv[])
             endpwent();
             break;
          }
-         case 'U': 
-            setArgusUserDataLen (ArgusModel, atoi (optarg));
-            if (getArgusSnapLen(ArgusSourceTask) != ARGUS_MAXSNAPLEN)
-               setArgusSnapLen (ArgusSourceTask, atoi(optarg) + ARGUS_MINSNAPLEN);
-            break;
+         case 'U': ArgusConfigureDataLength(ArgusModel, optarg); break;
          case 'w':
             if (!commandlinew++)
                clearArgusWfile();
@@ -628,7 +666,12 @@ main (int argc, char *argv[])
                   break;
                }
             }
-         case 'X': clearArgusConfiguration (ArgusModel); break;
+            usage();
+            break;
+         case 'X':
+            clearArgusConfiguration(ArgusModel);
+            commandlinew = commandlinei = 0;
+            break;
          case 'Z': setArgusGeneratePacketSize(ArgusModel, 1); break;
 
          case 'h':
@@ -775,22 +818,6 @@ main (int argc, char *argv[])
    ArgusSflowModelTemplate = ArgusCloneModeler(ArgusModel);
    ArgusInitMallocList(sizeof(struct ArgusRecordStruct));
 
-   ArgusInitOutput (ArgusOutputTask);
-
-   if (getArgusrfile(ArgusSourceTask) != NULL) {
-      if (getArgusRealTime(ArgusSourceTask)) {
-         ArgusInitEvents (ArgusEventsTask);
-      }
-
-   } else {
-      ArgusInitEvents (ArgusEventsTask);
-   }
-
-#if defined(ARGUS_THREADS)
-   sigemptyset(&blocked_signals);
-   pthread_sigmask(SIG_BLOCK, &blocked_signals, NULL);
-#endif
-
 #if defined(HAVE_SOLARIS)
    sigignore(SIGPIPE);
 #else
@@ -802,6 +829,10 @@ main (int argc, char *argv[])
    (void) signal (SIGTERM, (void (*)(int)) ArgusScheduleShutDown);
    (void) signal (SIGUSR1, (void (*)(int)) ArgusUsr1Sig);
    (void) signal (SIGUSR2, (void (*)(int)) ArgusUsr2Sig);
+
+   ArgusInitOutput(ArgusOutputTask);
+   if (!getArgusrfile(ArgusSourceTask) || getArgusRealTime(ArgusSourceTask))
+      ArgusInitEvents(ArgusEventsTask);
 
    ArgusSourceProcess(ArgusSourceTask);
 
@@ -895,8 +926,8 @@ ArgusComplete ()
 
 #endif
 
-   ArgusCloseSource (ArgusSourceTask);
    ArgusCloseEvents (ArgusEventsTask);
+   ArgusCloseSource (ArgusSourceTask);
    if (ArgusSflowModelTemplate != NULL)
       ArgusCloseModeler (ArgusSflowModelTemplate);
 #if defined(ARGUS_THREADS)
@@ -965,8 +996,8 @@ char *ArgusSignalTable [] = { "Normal Shutdown",
 "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO",
 };
 
-int ArgusShutDownFlag = 0;
-int ArgusShutDownSig = 0;
+atomic_int ArgusShutDownFlag = 0;
+static volatile sig_atomic_t ArgusShutDownSig = 0;
 
 #if defined(HAVE_BACKTRACE)
 #include <execinfo.h>
@@ -988,34 +1019,10 @@ ArgusBacktrace (void)
 void
 ArgusScheduleShutDown (int sig)
 {
-   ArgusSourceTask->status |= ARGUS_SHUTDOWN;
-
-   /*
-    * ArgusShutDownSig/ArgusShutDownFlag must always be set, in every build
-    * configuration -- they are the flag every capture/read loop actually
-    * polls to notice a requested shutdown (see e.g. ArgusModeler.c's
-    * ArgusPaceReplay() wait loop and ArgusSource.c's several capture
-    * read loops). Previously these two assignments were nested inside
-    * "#ifdef ARGUSDEBUG", which is only defined in local developer builds
-    * (via the gitignored ".debug" marker file, consumed by configure) and
-    * is NOT defined in normal production builds/packages. In production,
-    * this function was a no-op beyond setting ArgusSourceTask->status,
-    * which nothing polls in the same way -- SIGINT/SIGTERM/SIGHUP could
-    * not cleanly stop a running capture loop.
-    */
+   /* Workers and the source manager poll this flag. Keep logging, locks
+    * and access to the source lifetime out of the signal handler. */
    ArgusShutDownSig = sig;
-   ArgusShutDownFlag++;
-
-#ifdef ARGUSDEBUG
-#if defined(HAVE_BACKTRACE)
-   if (Argusdflag > 1) {
-      ArgusLog(LOG_WARNING, "ArgusScheduleShutDown(%d)", sig);
-      ArgusBacktrace();
-   }
-#endif
-
-   ArgusDebug (1, "ArgusScheduleShutDown(%d)\n", sig);
-#endif 
+   ArgusShutDownFlag = 1;
 }
 
 static void
@@ -1421,6 +1428,11 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                      }
 
                      optarg[strcspn(optarg, "\r\n")] = '\0';
+                     if (!quoted) {
+                        size_t n = strlen(optarg);
+                        while (n && isspace((unsigned char)optarg[n-1]))
+                           optarg[--n] = '\0';
+                     }
 
                      switch (i) {
                         case ARGUS_MONITOR_ID: 
@@ -1545,18 +1557,33 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
 
                         case ARGUS_ACCESS_PORT:
-                           setArgusPortNum(ArgusOutputTask, atoi(optarg));
+                           setArgusPortNum(ArgusOutputTask, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, -1, 65535));
                            break;
 
                         case ARGUS_OUTPUT_FILE:
                         case ARGUS_OUTPUT_STREAM: {
-                           char *ptr = NULL;
-                           if ((ptr = strchr (optarg, '"')) != NULL)
-                              *ptr = '\0';
-
-                           if ((ptr = strchr (optarg, ' ')) != NULL) {
+                           char *ptr = strpbrk(optarg, " \t");
+                           if (ptr) {
                               *ptr++ = '\0';
+                           } else if (quoted && qptr) {
+                              qptr[strcspn(qptr, "\r\n")] = '\0';
+                              ptr = qptr;
                            }
+                           if (ptr) {
+                              while (isspace((unsigned char)*ptr))
+                                 ptr++;
+                              if (!*ptr || !strncmp(ptr, "//", 2))
+                                 ptr = NULL;
+                              else if (*ptr == '"' || *ptr == '\'') {
+                                 char quote = *ptr++;
+                                 char *end = strchr(ptr, quote);
+                                 if (!end || end == ptr)
+                                    ArgusLog(LOG_ERR, "%s:%d: invalid output filter", file, linenum);
+                                 *end = '\0';
+                              }
+                           }
+                           if (!*optarg)
+                              ArgusLog(LOG_ERR, "%s:%d: missing output destination", file, linenum);
                    
                            if (!outputfiles++)
                               clearArgusWfile();
@@ -1581,6 +1608,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
 
                         case ARGUS_PID_PATH: {
+                           free(ArgusPidPath);
                            ArgusPidPath = strdup(optarg);
                            break;
                         }
@@ -1605,9 +1633,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
 
                         case ARGUS_CAPTURE_DATA_LEN:
-                           setArgusUserDataLen (model, atoi(optarg));
-                           if (getArgusSnapLen(ArgusSourceTask) != ARGUS_MAXSNAPLEN)
-                              setArgusSnapLen (ArgusSourceTask, atoi(optarg) + ARGUS_MINSNAPLEN);
+                           ArgusConfigureDataLength(model, optarg);
                            break;
 
                         case ARGUS_GENERATE_START_RECORDS: {
@@ -1668,7 +1694,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                               char contbuf[MAXSTRLEN];
                               str = optarg;
                               while (*str) {
-                                 if ((*str == '\\') && (str[1] == '\n')) {
+                                 if (*str == '\\' && (!str[1] || str[1] == '\n' || str[1] == '\r')) {
                                     /*
                                      * Read a continuation line into its own buffer, not
                                      * into str's current position (which points somewhere
@@ -1678,18 +1704,21 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                      * caller's own fgets() call above this switch.
                                      */
                                     if (fgets(contbuf, MAXSTRLEN, fd) != NULL) {
+                                       linenum++;
                                        str = contbuf;
+                                       str[strcspn(str, "\r\n")] = '\0';
                                        while (*str && (isspace((int)*str) && (str[1] && isspace((int)str[1]))))
                                           str++;
+                                       continue;
                                     } else
-                                       break;
+                                       ArgusLog(LOG_ERR, "%s:%d: incomplete filter continuation", file, linenum);
                                  }
 
                                  if ((*str != '\n') && (*str != '"')) {
                                     if (ptr < ptrend)
                                        *ptr++ = *str++;
                                     else
-                                       str++;
+                                       ArgusLog(LOG_ERR, "%s:%d: filter too long", file, linenum);
                                  } else
                                     str++;
                               }
@@ -1783,6 +1812,8 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                         }
 
                         case ARGUS_COLLECTOR:
+                        case ARGUS_JITTER_HISTOGRAM:
+                           ArgusLog(LOG_WARNING, "%s:%d: %.*s is reserved and ignored", file, linenum, len-1, str);
                            break;
 
                         case ARGUS_FLOW_TYPE:
@@ -1796,7 +1827,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                         case ARGUS_FLOW_KEY: {
                            char *tok = NULL, *saveptr = NULL;
 
-                           setArgusFlowKey (model, 0);
+                           model->ArgusFlowKey = 0;
 
                            while ((tok = strtok_r(optarg, " +\t", &saveptr)) != NULL) {
                               if (!(strncasecmp(tok, "CLASSIC_5_TUPLE", 14)))
@@ -1819,9 +1850,13 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                               else
                               if (!(strncasecmp(tok, "LAYER_3_MATRIX", 14)))
                                  setArgusFlowKey (model, ARGUS_FLOW_KEY_LAYER_3_MATRIX);
+                              else
+                                 ArgusLog(LOG_ERR, "%s:%d: unknown flow key %s", file, linenum, tok);
 
                               optarg = NULL;
                            }
+                           if (!model->ArgusFlowKey)
+                              ArgusLog(LOG_ERR, "%s:%d: missing flow key", file, linenum);
                            break;
                         }
 
@@ -1832,6 +1867,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                               setArgusSnapLen (ArgusSourceTask, ARGUS_MAXSNAPLEN);
                            } else {
                               setArgusCaptureFlag (ArgusSourceTask, 0);
+                              model->ArgusControlMonitor = 0;
                            }
                            break;
 
@@ -1898,8 +1934,12 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
                         }
                         case ARGUS_ENV: {
-                           if (putenv(optarg))
-                              ArgusLog (LOG_ERR, "Argus set env \"%s\" error %s\n", optarg, strerror(errno));
+                           char *val = strchr(optarg, '=');
+                           if (!val || val == optarg)
+                              ArgusLog(LOG_ERR, "%s:%d: ARGUS_ENV requires NAME=value", file, linenum);
+                           *val++ = '\0';
+                           if (setenv(optarg, val, 1))
+                              ArgusLog(LOG_ERR, "%s:%d: cannot set environment: %s", file, linenum, strerror(errno));
                            break;
                         }
                         case ARGUS_KEYSTROKE: {
@@ -1973,57 +2013,50 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
                         }
                         case ARGUS_IP_TIMEOUT: {
-                           setArgusIpTimeout (model, atoi(optarg));
+                           setArgusIpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
                            break;
                         }
                         case ARGUS_TCP_TIMEOUT: {
-                           setArgusTcpTimeout (model, atoi(optarg));
+                           setArgusTcpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
                            break;
                         }
                         case ARGUS_TCP_FALLOW_TIMEOUT: {
-                           setArgusTcpFallowTimeout (model, atoi(optarg));
+                           setArgusTcpFallowTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, INT_MIN, INT_MAX));
                            break;
                         }
                         case ARGUS_ICMP_TIMEOUT: {
-                           setArgusIcmpTimeout (model, atoi(optarg));
+                           setArgusIcmpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
                            break;
                         }
                         case ARGUS_IGMP_TIMEOUT: {
-                           setArgusIgmpTimeout (model, atoi(optarg));
+                           setArgusIgmpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
                            break;
                         }
                         case ARGUS_FRAG_TIMEOUT: {
-                           setArgusFragTimeout (model, atoi(optarg));
+                           setArgusFragTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
                            break;
                         }
                         case ARGUS_ARP_TIMEOUT: {
-                           setArgusArpTimeout (model, atoi(optarg));
+                           setArgusArpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
                            break;
                         }
                         case ARGUS_OTHER_TIMEOUT: {
-                           setArgusOtherTimeout (model, atoi(optarg));
+                           setArgusOtherTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
                            break;
                         }
 
                         case ARGUS_PCAP_BUF_SIZE: {
-                           int size = atoi(optarg);
-                           if (size > 0) {
-                              if (strchr(optarg, 'K')) size *= 1000;
-                              if (strchr(optarg, 'M')) size *= 1000000;
-                              if (strchr(optarg, 'G')) size *= 1000000000;
-
-                              setArgusPcapBufSize (ArgusSourceTask, size);
-                           }
+                           setArgusPcapBufSize(ArgusSourceTask, ArgusBufferSize(optarg));
                            break;
                         }
                         case ARGUS_PCAP_DISPATCH_NUM: {
-                           int num = atoi(optarg);
+                           int num = ArgusConfigInteger(ArgusResourceFileStr[i], optarg, -1, INT_MAX);
                            setArgusPcapDispatchNumber (ArgusSourceTask, num);
                            break;
                         }
 
                         case ARGUS_HASHTABLE_SIZE: {
-                           setArgusHashTableSize (model, atoi(optarg));
+                           setArgusHashTableSize(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 1, INT_MAX / sizeof(void *)));
                            break;
                         }
                         case ARGUS_FLOW_CACHE_MAX_FLOWS:
@@ -2045,7 +2078,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
                         }
                         case ARGUS_SFLOW_MAX_EXPORTERS: {
-                           setArgusSflowExporterLimit(ArgusSourceTask, atoi(optarg));
+                           setArgusSflowExporterLimit(ArgusSourceTask, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, INT_MIN, INT_MAX));
                            break;
                         }
                         case ARGUS_GENERATE_CREATION_TIME: {
@@ -2065,7 +2098,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                         case ARGUS_INTERFACE_SCAN_INTERVAL: {
                            long num;
 
-                           num = strtol(optarg, NULL, 0);
+                           num = ArgusConfigInteger(ArgusResourceFileStr[i], optarg, INT_MIN, INT_MAX);
                            if (num <= 0) {
                               ArgusLog(LOG_WARNING,
                                        "%s: Scan interval must be positive integer.  Using 1 second.\n",
@@ -2082,7 +2115,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
                         }
                         case ARGUS_LOG_DISPLAY_PRIORITY:
-                           setArgusLogDisplayPriority(atoi(optarg));
+                           setArgusLogDisplayPriority(ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, 7));
                            break;
 
                         case ARGUS_TIMESTAMP_TYPE:
@@ -2106,15 +2139,18 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                      break;
                   }
                }
+               if (!done)
+                  ArgusLog(LOG_WARNING, "%s:%d: unknown directive %.*s", file, linenum,
+                           (int)strcspn(str, "= \t\r\n"), str);
             }
          }
 
+         if (ferror(fd))
+            ArgusLog(LOG_ERR, "Cannot read configuration %s: %s", file, strerror(errno));
          fclose (fd);
 
       } else {
-#ifdef ARGUSDEBUG
-         ArgusDebug (1, "ArgusParseResourceFile: open %s %s\n", file, strerror(errno));
-#endif 
+         ArgusLog(LOG_ERR, "Cannot open configuration %s: %s", file, strerror(errno));
       }
    }
 
@@ -2127,7 +2163,45 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
 void
 clearArgusConfiguration (struct ArgusModelerStruct *model)
 {
-   daemonflag = 0;
+   extern int ArgusGenerateStartRecords;
+   daemonflag = ArgusDaemon = 0;
+   ArgusGenerateStartRecords = 0;
+   ArgusMinSsf = ArgusMaxSsf = 0;
+   new_uid = new_gid = 0;
+   free(chroot_dir);
+   chroot_dir = NULL;
+   free(ArgusPidPath);
+   ArgusPidPath = NULL;
+   if (ArgusEventsTask) {
+      ArgusDeleteEvents(ArgusEventsTask);
+      ArgusEventsTask = NULL;
+   }
+   setArgusLogDisplayPriority(LOG_WARNING);
+   setArgusdflag(model, 0);
+   setArgusManInf(ArgusSourceTask, NULL);
+   setArgusPcapBufSize(ArgusSourceTask, 0);
+   setArgusInterfaceScanInterval(ArgusSourceTask, 2);
+   setArgusTimestampType("default");
+   setArgusDeDup("no");
+   setArgusHashTableSize(model, ARGUS_HASHTABLESIZE);
+   setArgusHashflag(model, 0);
+   setArgusTCPflag(model, 0);
+   setArgusGeneratePacketSize(model, 0);
+   setArgusGeneratePacketSizeHisto(model, 0);
+   setArgusSynchronize(model, 0);
+   setArgusTrackDuplicates(model, 0);
+   setArgusOSFingerPrinting(model, 0);
+   setArgusTunnelDiscovery(model, 0);
+   setArgusTunnelParsing(model, "no");
+   setArgusTunnelInformation(model, "no");
+   setArgusEncapsCapture(model, "no");
+   model->ArgusKeyStroke = (struct ArgusKeyStrokeConf){0};
+   model->ArgusControlMonitor = 0;
+   ArgusFree(model->cps);
+   model->cps = NULL;
+   model->ArgusIPTimeout = model->ArgusTCPTimeout = model->ArgusTCPFallowTimeout = 0;
+   model->ArgusICMPTimeout = model->ArgusIGMPTimeout = model->ArgusFRAGTimeout = 0;
+   model->ArgusARPTimeout = model->ArgusOtherTimeout = 0;
    setArgusFlowLimit(ARGUS_DEFAULT_FLOW_LIMIT);
    model->ArgusCiscoSenderLimit = ARGUS_DEFAULT_CISCO_SENDER_LIMIT;
    setArgusSflowExporterLimit(ArgusSourceTask, ARGUS_DEFAULT_SFLOW_EXPORTERS);
@@ -2141,6 +2215,7 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
    setArguspflag  (ArgusSourceTask, 0);
    setArgusFarReportInterval (model, ARGUS_FARSTATUSTIMER);
    setArgusMarReportInterval (ArgusOutputTask, ARGUS_MARSTATUSTIMER);
+   setArgusMarInfReportInterval(ArgusOutputTask, ARGUS_MARINTERFACETIMER);
    setArgusUserDataLen (model, 0);
    setArgusSnapLen (ArgusSourceTask, ARGUS_MINSNAPLEN);
    setArgusResponseStatus (model, 0);
@@ -2151,7 +2226,7 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
    setArgusCaptureFlag (ArgusSourceTask, 0);
    setArgusAflag(model, 0);
    setArgusTimeReport(model, 0);
-   setArgusFlowKey (model, ARGUS_FLOW_KEY_CLASSIC5TUPLE);
+   model->ArgusFlowKey = ARGUS_FLOW_KEY_CLASSIC5TUPLE;
    setArgusFlowType(model, ARGUS_BIDIRECTIONAL);
 
    if (ArgusDumpTask) {
@@ -2161,6 +2236,8 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
       }
       free(ArgusDumpTask->ArgusWriteOutPacketFile);
       ArgusDumpTask->ArgusWriteOutPacketFile = NULL;
+      setArgusPacketCaptureProtocols(ArgusDumpTask, NULL);
+      ArgusDumpTask->ArgusDumpPacket = 0;
       ArgusDumpTask->ArgusDumpPacketOnProtocol = 0;
       ArgusDumpTask->ArgusDumpPacketOnError = 0;
    }

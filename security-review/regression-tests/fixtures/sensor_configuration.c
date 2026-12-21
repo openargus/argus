@@ -12,6 +12,13 @@ static struct ArgusSourceStruct source;
 int
 main(void)
 {
+   /* Diagnostics must work even when the Argus allocator reports an error. */
+   extern long long ArgusAllocTotal;
+   long long allocations = ArgusAllocTotal;
+   ArgusProgramName = "sensor-configuration-test";
+   ArgusLog(LOG_WARNING, "checking allocation-independent logging");
+   assert(ArgusAllocTotal == allocations);
+
    /* F-3: the converter stops at six octets even outside the filter lexer.
     * Run under ASan to check the allocation boundary as well as the value. */
    char address[] = "02:10:20:30:40:50:60";

@@ -294,6 +294,7 @@ struct ArgusInterfaceStruct {
    struct bpf_program ArgusFilter;
    int state, index;
    atomic_int ArgusInterfaceType;
+   int ArgusPcapNonBlock;
    pcap_handler ArgusCallBack;
    struct arguspcap ArgusPcap;
 
@@ -868,6 +869,7 @@ struct ArgusSourceStruct {
 
 int setArgusListInterfaces (struct ArgusSourceStruct *, int);
 unsigned int ArgusCollectSourceCounters(struct ArgusSourceStruct *, struct ArgusSourceCounters *);
+void ArgusCountPacket(struct ArgusInterfaceStruct *, unsigned int);
 void setArgusSflowExporterLimit (struct ArgusSourceStruct *, int);
 void ArgusCloseSflowExporters (struct ArgusSourceStruct *);
 int setArgusTimestampType(char *);

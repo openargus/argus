@@ -51,6 +51,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <float.h>
+#include <ctype.h>
 
 #if defined(HAVE_SYS_VFS_H)
 #include <sys/vfs.h>
@@ -62,6 +63,7 @@
 
 #if defined(ARGUS_THREADS)
 #include <pthread.h>
+#include <signal.h>
 #endif 
 
 #if defined(ARGUS_SASL)
@@ -79,6 +81,44 @@
 #include <argus_encapsulations.h>
 #include "ArgusTimeDiff.h"
 #include "ArgusAesHash.h"
+
+#if defined(ARGUS_THREADS)
+void
+ArgusBlockControlSignals(void)
+{
+   /* Leave synchronous faults deliverable on the thread that faulted. */
+   sigset_t signals;
+   sigemptyset(&signals);
+   sigaddset(&signals, SIGTERM);
+   sigaddset(&signals, SIGINT);
+   sigaddset(&signals, SIGHUP);
+   sigaddset(&signals, SIGUSR1);
+   sigaddset(&signals, SIGUSR2);
+   int err = pthread_sigmask(SIG_BLOCK, &signals, NULL);
+   if (err)
+      ArgusLog(LOG_ERR, "Cannot block worker control signals: %s", strerror(err));
+}
+#endif
+
+/* Configuration is parsed before a capture handle chooses its precision.
+ * Use the same units as ArgusTimeDiff, including for decimal intervals. */
+void
+ArgusParseInterval(struct timeval *interval, const char *value, int scale)
+{
+   char *end;
+   double whole;
+   errno = 0;
+   double seconds = strtod(value, &end);
+   if (end == value || errno == ERANGE || !isfinite(seconds) || seconds < 0 || seconds > INT_MAX)
+      ArgusLog(LOG_ERR, "Invalid report interval '%s'", value);
+   while (isspace((unsigned char)*end))
+      end++;
+   if (*end)
+      ArgusLog(LOG_ERR, "Invalid report interval '%s'", value);
+   long fraction = lround(modf(seconds, &whole) * scale);
+   interval->tv_sec = (long)whole + fraction / scale;
+   interval->tv_usec = fraction % scale;
+}
 
 struct ArgusListStruct *
 ArgusNewList ()
@@ -1465,11 +1505,10 @@ ArgusNewSocket (int fd)
    return (retn);
 }
 
-/* A short regular-file write may end in the middle of a record. On a
- * permanent failure, finish the other outputs and fail the replay. */
-static int
-ArgusWriteReplayFile(struct ArgusOutputStruct *output, struct ArgusSocketStruct *sock,
-                     const unsigned char *data, size_t length)
+/* Preserve record boundaries across short file writes. */
+int
+ArgusWriteFile(struct ArgusOutputStruct *output, struct ArgusSocketStruct *sock,
+               const unsigned char *data, size_t length)
 {
    size_t offset = 0;
    while (offset < length) {
@@ -1478,7 +1517,7 @@ ArgusWriteReplayFile(struct ArgusOutputStruct *output, struct ArgusSocketStruct 
          continue;
       if (n <= 0) {
          output->ArgusFileError = 1;
-         ArgusLog(LOG_WARNING, "ArgusWriteReplayFile: write to %s failed: %s",
+         ArgusLog(LOG_WARNING, "ArgusWriteFile: write to %s failed: %s",
                   sock->filename ? sock->filename : "stdout", n ? strerror(errno) : "short write");
          return -1;
       }
@@ -1492,7 +1531,7 @@ ArgusFlushFile(struct ArgusOutputStruct *output, struct ArgusSocketStruct *sock)
 {
    size_t length = sock->fileBytes;
    sock->fileBytes = 0;
-   return ArgusWriteReplayFile(output, sock, sock->fileBatch, length);
+   return ArgusWriteFile(output, sock, sock->fileBatch, length);
 }
 
 void
@@ -1531,6 +1570,8 @@ ArgusDeleteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *cli
          }
       }
       if (asock->rec) {
+         if (asock->filename && !client->host)
+            output->ArgusFileError = 1;
          ArgusLog(LOG_WARNING, "ArgusDeleteSocket: %u unwritten records at close", list->count + 1);
          ArgusFreeListRecord(asock->rec);
          asock->rec = NULL;
@@ -1542,7 +1583,10 @@ ArgusDeleteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *cli
 #endif
       ArgusDeleteList(asock->ArgusSocketList, ARGUS_OUTPUT_LIST);
 
-      close(asock->fd);
+      if (asock->fd != -1 && close(asock->fd) < 0 && asock->filename && !client->host) {
+         output->ArgusFileError = 1;
+         ArgusLog(LOG_WARNING, "ArgusDeleteSocket: close %s: %s", asock->filename, strerror(errno));
+      }
       asock->fd = -1;
 
       if (asock->filename) {
@@ -1595,6 +1639,69 @@ int ArgusCloseFile = 0;
 
 extern struct ArgusRecord *ArgusGenerateInitialMar (struct ArgusOutputStruct *);
 
+/* Check each named destination on the output worker's clock, including
+ * when another destination is stdout. Never rotate mid-record. */
+static int
+ArgusCheckOutputFile(struct ArgusOutputStruct *output, struct ArgusClientData *client)
+{
+   struct ArgusSocketStruct *sock = client->sock;
+   struct stat current, path;
+#if defined(HAVE_SOLARIS)
+   struct statvfs space;
+#else
+   struct statfs space;
+#endif
+   if (client->host || !sock->filename || sock->lastwrite.tv_sec == output->ArgusGlobalTime.tv_sec ||
+       !strcmp(sock->filename, "-"))
+      return 0;
+   sock->lastwrite = output->ArgusGlobalTime;
+   if (sock->fileBytes && ArgusFlushFile(output, sock) < 0)
+      return -1;
+   if (fstat(sock->fd, &current) < 0)
+      goto failed;
+   if (!S_ISREG(current.st_mode))
+      return 0;
+   if (ArgusCloseFile || stat(sock->filename, &path) < 0 ||
+       current.st_dev != path.st_dev || current.st_ino != path.st_ino) {
+      int fd = open(sock->filename, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK, 0644);
+      if (fd < 0)
+         goto failed;
+      if (close(sock->fd) < 0) {
+         output->ArgusFileError = 1;
+         ArgusLog(LOG_WARNING, "ArgusCheckOutputFile: close %s: %s", sock->filename, strerror(errno));
+      }
+      client->fd = sock->fd = fd;
+      if (fstat(fd, &current) < 0)
+         goto failed;
+      if (!S_ISREG(current.st_mode) && sock->fileBatch) {
+         ArgusFree(sock->fileBatch);
+         sock->fileBatch = NULL;
+      }
+   }
+#if defined(HAVE_SOLARIS)
+   if (fstatvfs(sock->fd, &space) == 0 && space.f_bfree <= 100) {
+#else
+   if (fstatfs(sock->fd, &space) == 0 && space.f_bfree <= 100) {
+#endif
+      errno = ENOSPC;
+      goto failed;
+   }
+   if (current.st_size == 0) {
+      struct ArgusRecord *initial = ArgusGenerateInitialMar(output);
+      if (!initial)
+         goto failed;
+      int n = ArgusWriteFile(output, sock, (void *)initial, 4U * ntohs(initial->hdr.len));
+      ArgusFree(initial);
+      if (n < 0)
+         return -1;
+   }
+   return 0;
+failed:
+   output->ArgusFileError = 1;
+   ArgusLog(LOG_WARNING, "ArgusCheckOutputFile: %s: %s", sock->filename, strerror(errno));
+   return -1;
+}
+
 #ifdef ARGUS_SASL
 /* sasl_encode also handles authenticated sessions without a security layer;
  * in that case it can return the input buffer itself. */
@@ -1622,79 +1729,15 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
 {
    struct ArgusSocketStruct *asock = client->sock;
    struct ArgusListStruct *list = asock->ArgusSocketList;
-   struct stat statbuf;
-   int retn = 0, ocnt;
-
-#if defined(HAVE_SOLARIS)
-   struct statvfs statfsbuf;
-#else
-   struct statfs statfsbuf;
-#endif
+   int retn = 0;
 
       if (ArgusListEmpty (list) && (asock->rec == NULL)) {
 #ifdef ARGUSDEBUG
          if (asock->writen || asock->length)
             ArgusDebug (6, "ArgusWriteSocket: asock stats error %d %d\n", asock->writen, asock->length);
 #endif
-         if (client->host == NULL) {
-         if (!(output->ArgusWriteStdOut) && (asock->filename)) {
-            if (asock->lastwrite.tv_sec < output->ArgusModel->ArgusGlobalTime.tv_sec) {
-               if (asock->fileBytes && ArgusFlushFile(output, asock) < 0)
-                  return -1;
-               if (((stat (asock->filename, &statbuf)) < 0) || (ArgusCloseFile)) {
-                  if (asock->fd != -1)
-                     close(asock->fd);
-                  if ((asock->fd = open (asock->filename, O_WRONLY|O_APPEND|O_CREAT|O_NONBLOCK, 0x1a4)) < 0)
-                     ArgusLog (LOG_ERR, "ArgusWriteSocket: open(%s, flags, 0x1a4) failed %s\n",
-                        asock->filename, strerror(errno));
-                  /* A replacement path need not be a regular file. */
-                  if (asock->fileBatch && (fstat(asock->fd, &statbuf) < 0 || !S_ISREG(statbuf.st_mode))) {
-                     ArgusFree(asock->fileBatch);
-                     asock->fileBatch = NULL;
-                  }
-#ifdef ARGUSDEBUG
-                     ArgusDebug (2, "ArgusWriteSocket: created outfile %s\n", asock->filename);
-#endif
-               }
-
-#if defined(HAVE_SOLARIS)
-               retn = statvfs (asock->filename, &statfsbuf);
-#else
-               retn = statfs (asock->filename, &statfsbuf);
-#endif
-
-               if (retn == 0) {
-                  if (statfsbuf.f_bfree > 100) {
-                     if ((stat (asock->filename, &statbuf)) == 0) {
-                        if (statbuf.st_size == 0) {
-                           if (output->ArgusInitMar != NULL)
-                              ArgusFree(output->ArgusInitMar);
-                           output->ArgusInitMar = ArgusGenerateInitialMar(output);
-                           ocnt = ntohs(output->ArgusInitMar->hdr.len) * 4;
-#ifdef ARGUSDEBUG
-                           ArgusDebug (6, "ArgusWriteSocket: write initial mar (%d, %p, %d)\n", 
-                              asock->fd, output->ArgusInitMar, ocnt);
-#endif
-                           if (((retn = write (asock->fd, output->ArgusInitMar, ocnt))) < ocnt)
-                              ArgusLog (LOG_ERR, "ArgusWriteSocket: write %s failed %s\n", asock->filename, strerror(errno));
-                           ArgusFree(output->ArgusInitMar);
-                           output->ArgusInitMar = NULL;
-                        }
-                     }
-
-                   } else {
-                     if (asock->fileBatch) {
-                        output->ArgusFileError = 1;
-                        ArgusLog(LOG_WARNING, "ArgusWriteSocket: insufficient space for %s", asock->filename);
-                     }
-                     close(asock->fd);
-                     asock->fd = -1;
-                  }
-               }
-               asock->lastwrite = output->ArgusModel->ArgusGlobalTime;
-            }
-         }
-         }
+         if (ArgusCheckOutputFile(output, client) < 0)
+            return -1;
 
          if (asock->fd != -1) {
             if (ArgusGenerateRecord (output->ArgusModel, rec, 0, (struct ArgusRecord *)&asock->buf)) {
@@ -1714,7 +1757,7 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
                       ArgusFlushFile(output, asock) < 0)
                      return -1;
                   if (!batch)
-                     return ArgusWriteReplayFile(output, asock, asock->buf, cnt);
+                     return ArgusWriteFile(output, asock, asock->buf, cnt);
                   memcpy(asock->fileBatch + asock->fileBytes, asock->buf, cnt);
                   asock->fileBytes += cnt;
                   if (ArgusListEmpty(output->ArgusOutputList) && ArgusFlushFile(output, asock) < 0)
@@ -1746,6 +1789,8 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
                      asock->writen = retn;
                      asock->length = cnt;
                      asock->rec = ArgusCopyRecordStruct(rec);
+                     if (!asock->rec)
+                        goto copy_failed;
                   } else {
                      asock->writen = 0;
                      asock->length = 0;
@@ -1759,41 +1804,19 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
 #ifdef ARGUSDEBUG
                   ArgusDebug (6, "ArgusWriteSocket: write returned %d, errno %d\n", retn, error);
 #endif
+                  if (error != EAGAIN && error != EWOULDBLOCK && error != EINTR) {
+                     if (asock->filename && !client->host) {
+                        output->ArgusFileError = 1;
+                        ArgusLog(LOG_WARNING, "ArgusWriteSocket: %s: %s", asock->filename, strerror(error));
+                     }
+                     return -1;
+                  }
                   asock->writen = 0;
                   asock->length = cnt;
                   asock->rec = ArgusCopyRecordStruct(rec);
-
-                  switch (error) {
-                     case ENOSPC:
-                        if (asock->filename != NULL) {
-                           close(asock->fd);
-                           asock->fd = -1;
-                           if (asock->rec != NULL)
-                              ArgusFreeListRecord(asock->rec);
-                           asock->rec = NULL;
-                           asock->writen = 0;
-                           asock->length = 0;
-                           /* The caller owns rec; only the queued copies belong to this socket. */
-                           while ((rec = (struct ArgusRecordStruct *) ArgusPopFrontList(list, ARGUS_LOCK)) != NULL)
-                              ArgusFreeListRecord(rec);
-                        }
-                        break;
-
-                     case EAGAIN:
-                     case EINTR:
-                        retn = 0;
-                        break;
-
-                     case EPIPE: {
-                        if (!(asock->status & ARGUS_WAS_FUNCTIONAL)) {
-                           retn = 0;
-                        }
-                        break;
-                     }
-
-                     default:
-                        break;
-                  }
+                  if (!asock->rec)
+                     goto copy_failed;
+                  retn = 0;
                }
 
             } else {
@@ -1833,7 +1856,10 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
 #ifdef ARGUSDEBUG
          ArgusDebug (6, "ArgusWriteSocket (%p, %p, %p) schedule record\n", output, asock, rec);
 #endif
-         ArgusPushBackList (list, (struct ArgusListRecord *) ArgusCopyRecordStruct(rec), ARGUS_LOCK);
+         struct ArgusRecordStruct *copy = ArgusCopyRecordStruct(rec);
+         if (!copy)
+            goto copy_failed;
+         ArgusPushBackList(list, (struct ArgusListRecord *)copy, ARGUS_LOCK);
          retn = 0;
       }
 
@@ -1842,6 +1868,11 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
 #endif
 
    return (retn);
+copy_failed:
+   if (asock->filename && !client->host)
+      output->ArgusFileError = 1;
+   ArgusLog(LOG_WARNING, "ArgusWriteSocket: cannot queue record; closing output");
+   return -1;
 }
 
 
@@ -1855,8 +1886,7 @@ ArgusWriteOutSocket (struct ArgusOutputStruct *output, struct ArgusClientData *c
    struct ArgusSocketStruct *asock = client->sock;
    struct ArgusListStruct *list = NULL;
    struct ArgusRecordStruct *rec = NULL;
-   int retn = 0, count = 1, len, ocnt;
-   struct stat statbuf;
+   int retn = 0, count = 1, len;
    unsigned char *ptr;
 
    if (asock->errornum >= ARGUS_MAXERROR)
@@ -1875,35 +1905,10 @@ ArgusWriteOutSocket (struct ArgusOutputStruct *output, struct ArgusClientData *c
          while ((asock->fd != -1 ) && count--) {
             if ((rec = asock->rec) != NULL) {
                ptr = (unsigned char *)&asock->buf;
-               if (!(asock->writen)) {
-                  if (!(output->ArgusWriteStdOut) && (asock->filename)) {
-                     if (asock->lastwrite.tv_sec < output->ArgusModel->ArgusGlobalTime.tv_sec) {
-                        if (((stat (asock->filename, &statbuf)) < 0) || (ArgusCloseFile)) {
-                           close(asock->fd);
-                           if ((asock->fd = open (asock->filename, O_WRONLY|O_APPEND|O_CREAT|O_NONBLOCK, 0x1a4)) < 0)
-                              ArgusLog (LOG_ERR, "ArgusWriteSocket: open(%s, O_WRONLY|O_APPEND|O_CREAT|O_NONBLOCK, 0x1a4) failed %s\n",
-                                         asock->filename, strerror(errno));
-#ifdef ARGUSDEBUG
-                           ArgusDebug (2, "ArgusWriteOutSocket: created outfile %s\n", asock->filename);
-#endif
-                        }
-
-                        if ((stat (asock->filename, &statbuf)) == 0) {
-                           if (statbuf.st_size == 0) {
-                              if (output->ArgusInitMar != NULL)
-                                 ArgusFree(output->ArgusInitMar);
-                              output->ArgusInitMar = ArgusGenerateInitialMar(output);
-                              ocnt = sizeof(struct ArgusRecord);
-                              if (((retn = write (asock->fd, output->ArgusInitMar, ocnt))) < ocnt)
-                                 ArgusLog (LOG_ERR, "ArgusWriteSocket: write %s failed %s\n", asock->filename, strerror(errno));
-                              ArgusFree(output->ArgusInitMar);
-                              output->ArgusInitMar = NULL;
-         
-                           }
-                        }
-                        asock->lastwrite = output->ArgusModel->ArgusGlobalTime;
-                     }
-                  }
+               if (!asock->writen && ArgusCheckOutputFile(output, client) < 0) {
+                  asock->errornum = ARGUS_MAXERROR;
+                  retn = -1;
+                  break;
                }
                
                if ((asock->writen < asock->length) && ( asock->writen >= 0)) {
@@ -1929,6 +1934,8 @@ ArgusWriteOutSocket (struct ArgusOutputStruct *output, struct ArgusClientData *c
                      switch (errno) {
                         case ENOSPC: {
                            if (asock->filename != NULL) {
+                              output->ArgusFileError = 1;
+                              ArgusLog(LOG_WARNING, "ArgusWriteOutSocket: %s: out of space", asock->filename);
                               close(asock->fd);
                               asock->fd = -1;
                               asock->rec = NULL;

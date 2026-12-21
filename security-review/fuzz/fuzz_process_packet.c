@@ -45,7 +45,7 @@ extern int ArgusProcessPacket(struct ArgusSourceStruct *, char *, int, struct ti
  * doesn't functionally need them (mostly shutdown-flag checks, PID-file/thread-attr plumbing,
  * and control-plane-monitoring mode). Minimal, faithful stand-ins, matching the real
  * definitions' types exactly (confirmed via grep against argus/argus.c). */
-int ArgusShutDownFlag = 0;
+atomic_int ArgusShutDownFlag = 0;
 char *ArgusPidFile = NULL;
 char *ArgusPidPath = NULL;
 #if defined(ARGUS_THREADS)

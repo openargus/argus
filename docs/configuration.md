@@ -84,7 +84,7 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
-| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Seconds between checks for new/changed interfaces (1–60, default 1). |
+| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Seconds between checks for new/changed interfaces (1–60, compiled default 2). |
 | `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). New pairs are dropped at capacity. The source ID's `inf` field carries the numeric sFlow sub-agent ID; this limit does not restrict its value. |
 | `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |
@@ -184,11 +184,17 @@ interval in seconds; it is unrelated to socket/host configuration.
 There is no file-rotation-by-size/time, output buffer-size tuning, or output compression variable in the
 sensor's config system. See `docs/architecture.md` §6 for the output-capability description.
 
+For external rotation of a named regular file, rename the old file and create an empty
+replacement at the same path, writable by the sensor. Argus checks the device and inode
+on output, at most once per second. Allow for complete records to reach the old file
+until the switch. The empty replacement begins with a START management record.
+
 ### Security / access control
 
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_BIND_IP` | `-B` | (see Interfaces table above) selects listener addresses. It is required with a non-loopback address to intentionally expose `ARGUS_ACCESS_PORT` beyond the local host. |
+| `ARGUS_MIN_SSF` / `ARGUS_MAX_SSF` | none | Minimum and maximum SASL security strength factors for client connections. Defaults: `0` and `0`. |
 
 When built with libwrap, Argus checks `/etc/hosts.allow` and `/etc/hosts.deny` for each incoming TCP
 connection before sending the initial management record or starting SASL. The daemon name in these
@@ -210,7 +216,6 @@ as `PARANOID` (hostname/address mismatch). Unix-domain sockets are outside this 
 |---|---|---|
 | `ARGUS_ENV` | none | Sets an OS/library-level environment variable via `putenv()` for dependencies like PF_RING — **does not configure Argus itself.** See §2 above. |
 | `ARGUS_TIMESTAMP_TYPE` | none | Packet timestamp source/type selection. |
-| `ARGUS_MIN_SSF` / `ARGUS_MAX_SSF` | none | Sampling/subsampling-factor bounds. |
 
 ## 4. Interface specification syntax (detail)
 
@@ -269,18 +274,41 @@ ARGUS_OUTPUT_STREAM="argus-udp://collector.example.com:561"
 
 ## 6. Validating configuration
 
-There is no `-V`/"validate only" flag. Options for checking configuration:
+There is no validate-only flag. To check startup and record generation without opening
+a capture interface, replay a known pcap using a staging copy of the configuration.
+Use a fresh output filename. Remove or redirect any configured raw packet dump, and
+use paths and credentials appropriate to the staging host.
 
 ```bash
-# Run in foreground with debug output to see what's being parsed/applied
-argus -F /etc/argus.conf -D 1 -d
-
-# Short capture test, then inspect with a client program
-timeout 60 argus -F /etc/argus.conf -i eth0 -w /tmp/test.argus
-# (radump/ra are client-repo tools, not part of this sensor)
+argus -X -F staging.conf -P 0 -r sample.pcap -w sample.argus
 ```
 
-## 7. Related documentation
+Check the exit status and startup diagnostics. This unpaced replay exercises configuration,
+flow processing and file output. It does not exercise a live interface, the TCP access
+port or periodic event programs.
+
+## 7. Upgrading a 5.0.4 sensor
+
+1. Save the executable, site configuration and service definition together. Retain the
+   last pre-upgrade status timestamp and sensor ID so that a restart gap is identifiable.
+2. Replay the same pcap with both versions into separate files. Compare the sensor ID,
+   flow keys, packet/byte totals and metrics your site uses. The wire format remains v5;
+   new optional data and corrected management counters can change record content.
+3. Check the collector path. If a TCP collector previously relied on a wildcard bind,
+   configure its intended **local sensor address** with `ARGUS_BIND_IP`. An enabled
+   access port with no bind address now defaults to loopback. Preserve any required
+   SASL and host-access settings.
+4. Carry forward the site's table size and flow-key settings. The compiled bucket count
+   remains 16,777,216; the packaged examples choose smaller tables. Check the
+   [flow limit](#flow-model) against the expected concurrent flow count and monitor
+   refusals as well as capture drops.
+5. Before switching the production service, run the candidate with its own output path
+   and port. Verify capture on the intended interfaces, delivery after a subscriber
+   reconnects, external file rotation and a final STOP on graceful shutdown. At cutover,
+   check the new START and advancing status and flow records at the collector. If those
+   checks fail, restore the saved executable and configuration and document the gap.
+
+## 8. Related documentation
 
 - [`man/man5/argus.conf.5`](../man/man5/argus.conf.5) — the primary authoritative reference; this document
   is a curated/cross-referenced summary of it, not a replacement.

@@ -78,8 +78,7 @@ struct ArgusMemoryHeader {
    void *frame[3];
 #endif
    unsigned int tag;
-   unsigned short len;
-   unsigned short offset;
+   unsigned int len;
 };
 
 struct ArgusMemoryList {

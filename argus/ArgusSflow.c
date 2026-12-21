@@ -731,6 +731,7 @@ ArgusReadSflowDatagramSocket (struct ArgusSourceStruct *src, struct ArgusInterfa
 #endif
 
    if ((cnt = recvfrom (inf->fd, inf->ArgusReadPtr, inf->ArgusReadSocketSize, 0L, &from, &fromlen)) > 0) {
+      ArgusCountPacket(inf, cnt);
       inf->ArgusReadSocketCnt = cnt;
 
       if (from.sa_family == AF_INET)
