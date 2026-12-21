@@ -53,3 +53,17 @@ retains its final drain and emits no flow-cache supplement.
 macOS suite, notification fixture, deferred delivery and non-threaded checks.
 **Next:** Review the combined revision before advancing the RC. Linux,
 real interface churn and the separate-sensor soak remain release checks.
+
+## 2026-12-21 — OpenCode — New capability for Codex review: sensor endpoint locality
+
+`feature/sensor-locality` at `aacbb89` adds opt-in `ARGUS_LOCAL_DSR` production
+to the sensor. The client wire type is unchanged; the new sensor scale is
+0 = interface, 1 = on-subnet, 2 = other/unassigned. Compact IPv4 ARP requests
+now carry their complete hardware address so readers reach the locality DSR.
+
+**Next for Codex:** independently review the feature against base `2507d13`
+and rerun [V004](releases/5.2.0/verification.md#v004) on the integrated
+candidate. Review source isolation, report direction and the ARP length change.
+The [client release action](releases/5.2.0/client-handoff.md#endpoint-locality-client-release-action)
+tracks score ordering, symbolic names and direction correction through labelers
+before client release. This feature branch does not advance the RC.

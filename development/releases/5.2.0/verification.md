@@ -67,6 +67,45 @@ block. These checks cover the documentation only.
   qualification or release-wide performance run in this entry. The suite does
   not close the specific acceptance cases in [findings 001–005](findings.md).
 
+## V004
+
+**2026-12-21 · OpenCode · New sensor capability: interface-relative locality · `aacbb89`**
+
+- Base `2507d13`, branch `feature/sensor-locality`. macOS arm64, default
+  threaded/nanosecond build (`./configure && make -j6`). Run
+  `sh security-review/regression-tests/test_locality.sh`; set `RA_BIN` and
+  `RALABEL_BIN` to the client executables for the numeric interop check.
+  The same test passed in a clean `--without-threads --without-nanoseconds`
+  build, including the client round trip with record correction disabled.
+- The [inventory fixture](../../../security-review/regression-tests/fixtures/locality.c)
+  checks independent and grouped sources, per-family fallback, address removal,
+  retained reports and deferred copies. The [replay fixture](../../../security-review/regression-tests/fixtures/locality.py)
+  checks v5 bytes, reversed endpoints, IPv4/IPv6, ARP requests and replies,
+  non-IP omission, sFlow/NetFlow imports, and `-X`. A live `lo0` capture of
+  UDP from `127.0.0.1` to itself scored `0,0` despite a different configured IPv4
+  fallback. A loopback sFlow listener with an explicit full-URI assignment
+  scored the sampled inner endpoints `0,1`.
+- Locality off, matched replay against `2507d13` with `-X -H 16 -e 99 -S 1
+  -P 0 -M 0`: five non-ARP FARs were byte-identical. The compact ARP request
+  changed only in the flow DSR and total record length (six to seven flow words).
+  `test_interface_status.sh`, `test_replay_timing.sh`, `test_event_output.sh`,
+  `test_sflow_exporter_registry.sh`, `test_prp_mac_v2.sh` and
+  `test_flow_cache_limit.sh` also passed during development.
+- ASan/UBSan locality tests passed using the CI exclusions
+  (`-fno-sanitize=alignment`, `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`).
+  With alignment checks enabled the standalone inventory fixture passed, but
+  Ethernet replay stopped in the existing `struct ip` access in
+  `ArgusModeler.c:954`, before locality classification.
+- Short timing comparison: 40,000 one-packet IPv4 UDP flows to distinct
+  destinations, `-H 65536 -S 60`, stdout to `/dev/null`, five interleaved
+  replays per configuration. Median elapsed: baseline 0.086 s, feature off
+  0.088 s, on with one configured prefix 0.089 s. Not a sustained-load result.
+- **Client follow-up:** default direction correction during `ralabel` rewrite
+  produced misplaced IPv4 scores. The [handoff](client-handoff.md#endpoint-locality-client-release-action)
+  includes exact expected values and reproduction. No clients were changed.
+- **Pending:** independent Codex review, Linux, real interface renumbering,
+  full regression/stress run on the combined RC and downstream qualification.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

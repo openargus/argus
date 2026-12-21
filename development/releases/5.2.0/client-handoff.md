@@ -17,9 +17,41 @@ compatibility.
 | PRP supervision | [Supervision records](../../../security-review/regression-tests/test_prp_supervision.sh) | Decode Network DSR subtype `0x46`. Keep Node A, Node B, RedBox and VDAN claims separate and retain conflict flags. |
 | Flow-cache reporting | [One-flow limit](../../../security-review/regression-tests/test_flow_cache_limit.sh); replay through the final STOP MAR. | Status and STOP MARs remain 128 bytes. Readers must not require a preceding `ARGUS_DATASUP` flow-cache supplement. |
 | Interface discovery | On macOS or Linux, use `-i ind:all` and observe loopback and an unnumbered interface; [inventory and notification fixture](../../../tests/interface-status.c). | Expect flows from eligible loopback and unnumbered devices when traffic is observed. Keep independent sources distinct by their four-byte transport interface IDs. |
+| Sensor endpoint locality (`aacbb89`) | [Locality fixture](../../../security-review/regression-tests/fixtures/locality.py): `192.0.2.10/24` to `192.0.2.77` emits `6a 00 03 03 00 00 00 01 00 00 00 00`. | See [client release action](#endpoint-locality-client-release-action). Check `0` as a qualified score, `2,2` as a present DSR and disabled as absent. |
+| Compact IPv4 ARP flow length (`aacbb89`) | Same fixture: six-byte MAC, seven-word flow DSR including two pad bytes. | Read the complete hardware address and subsequent DSRs. Check request and reply orientation. |
 | Flow hash and final accounting | [Batch replay](../../../security-review/regression-tests/test_replay_batches.sh) with default and explicit table sizes | Compare exported hashes for the same key and table size. Include the final STOP MAR once when totaling interval counts. |
 
 For each change, link the final sensor revision and reproducible input or
 generator. During client qualification, record the reader version, command,
 observed output and follow-up issue. Check both older readers' handling of
 the stream and the new clients' decoding and aggregation.
+
+### Endpoint locality: client release action
+
+**Open before client release.** Adopt the lower-is-more-local default: `0` = assigned
+address, `1` = on-link, `2` = elsewhere or unassigned. Revise `ralocality.conf`,
+manuals, examples and symbolic display (including `lan`, `man`, `wan`). The current
+string formatter maps 0/1/2 to empty/`wan`/`man`; the same v5 type also carries
+older site-defined scores. Check migration of mixed streams, ordering, `loc`,
+direction correction, grouping, and explicit overwrite versus fill-if-empty.
+
+**Observed compatibility issue:** direct numeric `ra` display associates the
+sensor scores with the right endpoints. With current `ralabel` and default record
+correction, a rewritten IPv4 record can associate them with the opposite endpoints
+even with `RALABEL_LOCALITY_OVERWRITE=no`. With `RA_RECORD_CORRECTION=no` the
+round trip passes. Reproduce on both `ralabel` and `radium` during qualification.
+
+To keep the artifacts, build the sensor and run the following from its root
+(`ra` and `ralabel` must be on `PATH`). The last two commands exercise the
+current client's default correction instead of the fixture's `rarc`.
+
+```sh
+d=$(mktemp -d)
+RA_BIN=$(command -v ra) RALABEL_BIN=$(command -v ralabel) \
+  python3 security-review/regression-tests/fixtures/locality.py "$d"
+ralabel -F /dev/null -f "$d/ralabel.conf" -r "$d/locality.argus" -w "$d/default.argus"
+ra -F "$d/rarc" -n -r "$d/default.argus" -c , -s saddr,daddr,sloc,dloc
+```
+
+Expected for every row: `192.0.2.10` always scores `0`, `192.0.2.77` scores `1`
+and `198.51.100.4` scores `2`, regardless of which side the reader displays first.
