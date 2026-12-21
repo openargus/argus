@@ -740,10 +740,11 @@ void
 ArgusTCPKeystroke (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flowstr, unsigned char *state)
 {
    struct ArgusKeyStrokeConf *ArgusKeyStroke = &model->ArgusKeyStroke;
+   struct ArgusKeyStrokeData *history = flowstr->skey.data;
    struct tcphdr *thdr = (struct tcphdr *) model->ArgusThisUpHdr;
    struct tcphdr tcpbuf, *tcp = &tcpbuf;
 
-   if (thdr && STRUCTCAPTURED(model, *thdr)) {
+   if (history && thdr && STRUCTCAPTURED(model, *thdr)) {
       int tcplen = model->ArgusThisLength;
       int tcphlen = thdr->th_off * 4;
       int tcpdatalen = tcplen - tcphlen;
@@ -804,7 +805,7 @@ ArgusTCPKeystroke (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flo
                   ArgusDebug (5, "ArgusTCPKeystroke: flow %p packet %lld client packet seq(%u) size(%d) OK\n", flowstr, flowstr->skey.n_pkts, tcp->th_seq, tcpdatalen);
 #endif
                   for (i = 0; i < ARGUS_NUM_KEYSTROKE_PKTS && !found; i++) {
-                     struct ArgusKeyStrokePacket *pkt = &flowstr->skey.data.pkts[i];
+                     struct ArgusKeyStrokePacket *pkt = &history->pkts[i];
 
                      if (pkt->n_pno == 0) {   // this is an empty slot, so use it
                         struct timeval tvpbuf, *tvp = &tvpbuf;
@@ -819,7 +820,7 @@ ArgusTCPKeystroke (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flo
                   if (!found) {   // don't have an empty slot, so create one.  clear earliest packet number client packet. keep tentatives
                      int lpno = 0x7FFFFFFF, npkt = -1;
                      for (i = 0; i < ARGUS_NUM_KEYSTROKE_PKTS; i++) {
-                        struct ArgusKeyStrokePacket *pkt = &flowstr->skey.data.pkts[i];
+                        struct ArgusKeyStrokePacket *pkt = &history->pkts[i];
                         if (pkt->status != ARGUS_KEYSTROKE_TENTATIVE) {
                            if (pkt->n_pno < lpno) {
                               npkt = i;
@@ -834,7 +835,7 @@ ArgusTCPKeystroke (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flo
                         npkt = 0;
                      }
                      {
-                        struct ArgusKeyStrokePacket *pkt = &flowstr->skey.data.pkts[npkt];
+                        struct ArgusKeyStrokePacket *pkt = &history->pkts[npkt];
                         struct timeval tvpbuf, *tvp = &tvpbuf;
 #ifdef ARGUSDEBUG
                         ArgusDebug (5, "ArgusTCPKeystroke: flow %p packet %lld clearing client %d seq(%u)\n", flowstr, flowstr->skey.n_pkts, npkt, pkt->seq);
@@ -861,7 +862,7 @@ ArgusTCPKeystroke (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flo
                int i, found = 0, reject = 1;
 
                for (i = 0; i < ARGUS_NUM_KEYSTROKE_PKTS && !found; i++) {
-                  pkt = &flowstr->skey.data.pkts[i];
+                  pkt = &history->pkts[i];
                   if ((pkt->status == 0) && (pkt->seq == tcp->th_ack))
                      found++;
                }
@@ -888,7 +889,7 @@ ArgusTCPKeystroke (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flo
 #endif
                                  flowstr->skey.n_strokes++;
                                  for (i = 0; i < ARGUS_NUM_KEYSTROKE_PKTS; i++) {
-                                    struct ArgusKeyStrokePacket *tpkt = &flowstr->skey.data.pkts[i];
+                                    struct ArgusKeyStrokePacket *tpkt = &history->pkts[i];
                                     if (tpkt->status == ARGUS_KEYSTROKE_TENTATIVE) {
 #ifdef ARGUSDEBUG
                                        ArgusDebug (5, "ArgusTCPKeystroke: flow %p packet %lld TENTATIVE packet %lld keystroke ", flowstr, flowstr->skey.n_pkts, tpkt->n_pno);
@@ -904,7 +905,7 @@ ArgusTCPKeystroke (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flo
 
                               } else {
                                  for (i = 0; i < ARGUS_NUM_KEYSTROKE_PKTS; i++) {
-                                    struct ArgusKeyStrokePacket *tpkt = &flowstr->skey.data.pkts[i];
+                                    struct ArgusKeyStrokePacket *tpkt = &history->pkts[i];
                                     if (tpkt->status == ARGUS_KEYSTROKE_TENTATIVE)
                                        bzero(tpkt, sizeof(*tpkt));
                                  }
@@ -948,7 +949,7 @@ ArgusTCPKeystroke (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flo
 #endif
                   if (reject) {
                      for (i = 0; i < ARGUS_NUM_KEYSTROKE_PKTS; i++) {
-                        struct ArgusKeyStrokePacket *tpkt = &flowstr->skey.data.pkts[i];
+                        struct ArgusKeyStrokePacket *tpkt = &history->pkts[i];
                         if (tpkt->status == ARGUS_KEYSTROKE_TENTATIVE)
                            bzero(tpkt, sizeof(*tpkt));
                      }

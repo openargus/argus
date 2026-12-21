@@ -1,0 +1,190 @@
+#!/bin/sh
+# Exercise the final reporting batches and the separate follow-mode reader.
+set -eu
+cd "$(dirname "$0")/../.."
+if [ -z "${ARGUS_BIN:-}" ]; then
+    . security-review/regression-tests/lib.sh
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/argus-drain.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    run_sensor_fixture output_drain "$tmp"
+fi
+python3 - <<'PY'
+import os
+from pathlib import Path
+import resource
+import select
+import signal
+import struct
+import subprocess
+import tempfile
+
+sensor = os.environ.get('ARGUS_BIN', 'bin/argus')
+header = struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+ethernet = bytes.fromhex('0200000000020200000000010800')
+ip = bytes.fromhex('4500001c0001000040110000c0000201c6336402')
+
+def packet(index, second=1000):
+    frame = ethernet + ip + struct.pack('!4H', 12000 + index, 9000, 8, 0)
+    return struct.pack('<4I', second, index, len(frame), len(frame)) + frame
+
+def records(data):
+    offset = 0
+    while offset < len(data):
+        kind, cause, words = struct.unpack_from('!BBH', data, offset)
+        end = offset + 4 * words
+        assert offset < end <= len(data)
+        yield kind, cause, data[offset:end]
+        offset = end
+
+def flows(data):
+    for kind, _, record in records(data):
+        if kind == 0x15:
+            fields = {}
+            pos = 4
+            while pos < len(record):
+                dsr, subtype, qual, length = struct.unpack_from('!4B', record, pos)
+                following = pos + 4 * length
+                assert pos < following <= len(record)
+                fields[dsr] = record[pos:following]
+                pos = following
+            yield fields
+
+def check_udp(data, count, buckets, concurrent=False):
+    ports = []
+    for fields in flows(data):
+        ports.append(struct.unpack_from('!H', fields[2], 14)[0])
+        assert struct.unpack_from('!HH', fields[0x10], 4) == (1, 42)
+        value, index = struct.unpack_from('!II', fields[7], 4)
+        assert index == value % (buckets - 1)
+    assert len(ports) == count, (len(ports), count)
+    if concurrent:
+        ports.sort()
+    assert ports == list(range(12000, 12000 + count)), 'missing, reordered or repeated flow'
+
+    # Management records contain interval deltas. Include a source's outstanding
+    # counters even if its capture thread exits before the first status report.
+    packets = octets = created = stops = 0
+    for kind, cause, record in records(data):
+        assert not stops, 'record after STOP'
+        if kind == 0x85 and cause in (0x20, 0x30):
+            pkts, size = struct.unpack_from('!QQ', record, 48)
+            if struct.unpack_from('!I', record, 64)[0]:
+                assert record[42] == 1, 'incorrect Ethernet link type'
+            packets += pkts
+            octets += size
+            created += struct.unpack_from('!I', record, 76)[0]
+            stops += cause == 0x30
+    assert stops == 1
+    assert (packets, octets, created) == (count, 42 * count, count), (packets, octets, created)
+
+with tempfile.TemporaryDirectory() as tmp:
+    conf = Path(tmp) / 'argus.conf'
+    capture = Path(tmp) / 'input.pcap'
+    conf.write_text('ARGUS_GENERATE_HASH_METRICS=yes\n')
+    command = [sensor, '-X', '-F', str(conf), '-P', '0', '-r', str(capture), '-w', '-']
+    count = 2 * 4096 + 17
+    capture.write_bytes(header + b''.join(packet(i) for i in range(count)))
+    for interval, buckets, options in [('60', 16777216, []), ('0.5', 8192, ['-H', '8192'])]:
+        # Check the unbatched pipe and regular-file paths with identical input.
+        args = command + ['-S', interval] + options
+        stream = subprocess.check_output(args, timeout=15)
+        check_udp(stream, count, buckets)
+        path = Path(tmp) / f'{interval}.argus'
+        args[args.index('-w') + 1] = str(path)
+        subprocess.run(args, check=True, timeout=15)
+        saved = path.read_bytes()
+        check_udp(saved, count, buckets)
+        assert [r for k, _, r in records(stream) if k == 0x15] == [
+            r for k, _, r in records(saved) if k == 0x15], 'pipe and file flow records differ'
+    print('PASS: all 8209 pending flows reported once in order, with default and explicit hash indices')
+
+    # Impose a non-record-aligned file limit on this child only. A partial
+    # batch followed by EFBIG must fail the replay without retrying the prefix.
+    def limit_output():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (8193, 8193))
+
+    limited = Path(tmp) / 'limited.argus'
+    with limited.open('wb') as output:
+        result = subprocess.run(command + ['-H', '8192'], stdout=output, stderr=subprocess.PIPE,
+                                preexec_fn=limit_output, timeout=15)
+    assert result.returncode == 1 and limited.stat().st_size == 8193, (result.returncode, result.stderr)
+    print('PASS: a short write at a regular-file size limit fails the replay')
+
+    paths = []
+    count = 0
+    for n, size in enumerate((1, 2, 1, 3, 4097, 1, 1, 2)):
+        path = Path(tmp) / f'source{n}.pcap'
+        path.write_bytes(header + b''.join(packet(i) for i in range(count, count + size)))
+        count += size
+        paths.append(str(path))
+    for interval in ('0', '60'):
+        result = subprocess.run([sensor, '-X', '-F', str(conf), '-P', '0', '-H', '8192',
+                                 '-M', interval, '-r', *paths, '-w', '-'],
+                                stdout=subprocess.PIPE, check=True, timeout=15)
+        check_udp(result.stdout, count, 8192, concurrent=True)
+    print('PASS: eight input files preserve individual flows, management totals and a single final STOP')
+
+    # Raw ERF has no pcap handle but still contributes management deltas.
+    erf = Path(tmp) / 'input.erf'
+    frame = packet(0)[16:]
+    erf.write_bytes(struct.pack('<Q', 1000 << 32) +
+                    struct.pack('!BBHHH', 2, 0, 18 + len(frame), 0, len(frame)) + bytes(2) + frame)
+    args = command + ['-H', '16']
+    args[args.index('-r') + 1] = str(erf)
+    check_udp(subprocess.check_output(args, timeout=5), 1, 16)
+    print('PASS: raw ERF preserves flow and management counters')
+
+    # A single dispatch delivers two packets and encounters a partial third.
+    # Wait for both reports before finishing the third and appending a fourth.
+    conf.write_text('ARGUS_GENERATE_HASH_METRICS=yes\nARGUS_PCAP_DISPATCH_NUM=16\n')
+    third = packet(2, 1002)
+    capture.write_bytes(header + packet(0) + packet(1, 1001) + third[:-8])
+    with subprocess.Popen(command + ['-H', '16', '-f', '-N', '4', '-S', '0'],
+                          stdout=subprocess.PIPE) as proc:
+        try:
+            data = bytearray()
+            reports = 0
+            while reports < 2:
+                assert select.select([proc.stdout], [], [], 5)[0], 'no report before append'
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                assert chunk, 'follow mode exited before append'
+                data.extend(chunk)
+                offset = reports = 0
+                while offset + 4 <= len(data):
+                    kind, _, words = struct.unpack_from('!BBH', data, offset)
+                    assert words
+                    offset += 4 * words
+                    if kind == 0x15 and offset <= len(data):
+                        reports += 1
+            with capture.open('ab') as out:
+                out.write(third[-8:] + packet(3, 1003) + packet(4, 1004))
+            data.extend(proc.communicate(timeout=5)[0])
+            assert proc.returncode == 0
+            check_udp(data, 4, 16)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    print('PASS: -f resumes a growing capture without skipping or repeating packets')
+
+    # Exercise both sizes of the private flow allocation and the v5 Behavior DSR.
+    with capture.open('wb') as out:
+        out.write(header)
+        for i in range(60):
+            client = i % 2 == 0
+            sport, dport = (12000, 8080) if client else (8080, 12000)
+            addresses = ip[12:] if client else ip[16:] + ip[12:16]
+            seq, ack = 1 + (i // 2) * 48, 1 + ((i + 1) // 2) * 48
+            tcp = struct.pack('!HHIIBBHHH', sport, dport, seq, ack, 80, 0x18, 8192, 0, 0)
+            frame = ethernet + bytes.fromhex('450000580001000040060000') + addresses + tcp + bytes(48)
+            out.write(struct.pack('<4I', 1000 + i // 20, 50000 * (i % 20), len(frame), len(frame)) + frame)
+    for subtype, mode in enumerate(('no', 'tcp', 'ssh')):
+        conf.write_text(f'ARGUS_KEYSTROKE={mode}\n')
+        result = subprocess.run(command + ['-H', '16'], stdout=subprocess.PIPE, check=True, timeout=5)
+        fields, = flows(result.stdout)
+        if subtype:
+            assert fields[0x54] == struct.pack('!4BII', 0x54, subtype, 0, 3, 19, 0)
+        else:
+            assert 0x54 not in fields
+    print('PASS: optional TCP history preserves the configured Behavior DSR')
+PY

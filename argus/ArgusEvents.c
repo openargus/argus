@@ -245,7 +245,7 @@ ArgusEventsProcess(void *arg)
             break;
 
          if ((rec = ArgusGenerateEventRecord(events, evt, ARGUS_STATUS)) != NULL)
-            ArgusPushBackList (events->ArgusOutputList, (struct ArgusListRecord *) rec, ARGUS_LOCK);
+            ArgusQueueOutput(events->ArgusOutputList, rec);
 
          if (evt->interval > 0) {
             gettimeofday(tvp, 0L);

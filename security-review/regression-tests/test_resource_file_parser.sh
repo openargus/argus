@@ -15,9 +15,8 @@
 # verification notes: a resource file with several ARGUS_* lines, each
 # progressively more indented (so str is left further and further from
 # strbuf's start by the leading-whitespace skip, if the reset were
-# missing), and confirms argus still starts, parses every setting
-# correctly (confirmed indirectly via a successful, expected-record-count
-# run), and exits 0 -- rather than corrupting adjacent stack memory.
+# missing), and checks successful exit, nonempty output and crash diagnostics.
+# This test does not inspect the individual settings or count records.
 #
 # Input-filter ownership is covered separately by
 # test_input_filter_cleanup.sh.

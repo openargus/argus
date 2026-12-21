@@ -66,7 +66,7 @@ jobs:
         run: sh security-review/regression-tests/test_tcp_wrappers.sh
 
   sflow-no-threads-regression:
-    name: sFlow registry without threads
+    name: sFlow registry and replay without threads
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -79,8 +79,11 @@ jobs:
       - name: Configure without threads
         run: ./configure --without-threads
 
-      - name: Build and test exporter registry
-        run: make -j4 && sh security-review/regression-tests/test_sflow_exporter_registry.sh
+      - name: Build and test exporter registry and replay
+        run: |
+          make -j4
+          sh security-review/regression-tests/test_sflow_exporter_registry.sh
+          sh security-review/regression-tests/test_replay_batches.sh
 
   fuzz-regression:
     name: Fuzz corpus regression
@@ -97,11 +100,15 @@ jobs:
       - name: Build ASan/UBSan instrumented sensor + harness
         run: make -j4 && sh security-review/fuzz/build.sh plain
 
-      - name: Run malformed-capture regression tests
+      - name: Run sensor regressions under ASan and UBSan
         run: |
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 sh security-review/regression-tests/test_protocol_read_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_gre_capture_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_enc_null_capture_bounds.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_encaps_capture.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_flow_cache_limit.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_replay_batches.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_sensor_configuration.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_fddi_capture_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_erf_dag_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_sflow_datagram_bounds.sh

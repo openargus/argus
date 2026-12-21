@@ -331,6 +331,22 @@ ArgusInitModeler(struct ArgusModelerStruct *model)
 extern struct ArgusHashStats *ArgusHashTableStats;
 
 void
+ArgusQueueOutput(struct ArgusListStruct *list, struct ArgusRecordStruct *record)
+{
+#if defined(ARGUS_THREADS)
+   pthread_mutex_lock(&list->lock);
+#endif
+   ArgusPushBackList(list, (struct ArgusListRecord *)record, ARGUS_NOLOCK);
+#if defined(ARGUS_THREADS)
+   /* One consumer drains the whole list. Only the first record in a
+    * batch can find it asleep. */
+   if (list->count == 1)
+      pthread_cond_signal(&list->cond);
+   pthread_mutex_unlock(&list->lock);
+#endif
+}
+
+void
 ArgusCloseModeler(struct ArgusModelerStruct *model)
 {
    struct ArgusRecordStruct *argus = NULL;
@@ -369,13 +385,7 @@ ArgusCloseModeler(struct ArgusModelerStruct *model)
       if (model->ArgusOutputList) {
          if ((argus = ArgusGenerateListRecord (model, NULL, ARGUS_STOP)) != NULL) {
             model->ArgusTotalSends++;
-            ArgusPushBackList (model->ArgusOutputList, (struct ArgusListRecord *) argus, ARGUS_LOCK);
-
-#if defined(ARGUS_THREADS)
-            pthread_mutex_lock(&model->ArgusOutputList->lock);
-            pthread_cond_signal(&model->ArgusOutputList->cond);
-            pthread_mutex_unlock(&model->ArgusOutputList->lock);
-#endif
+            ArgusQueueOutput(model->ArgusOutputList, argus);
 
 #ifdef ARGUSDEBUG
             ArgusDebug (4, "ArgusCloseModeler(%p) pushing close record %p as rec %d\n", model, argus, ArgusGetListCount(model->ArgusOutputList));
@@ -440,9 +450,26 @@ ArgusCloseModeler(struct ArgusModelerStruct *model)
 
 
 
-static int ArgusProcessQueueTimeout(struct ArgusModelerStruct *, struct ArgusQueueStruct *, int);
+static int ArgusProcessQueueTimeout(struct ArgusModelerStruct *, struct ArgusQueueStruct *, int, int);
 #define ARGUS_QUEUE_BATCH 4096
 int ArgusQMTurns = 0;
+
+/* No further packet can trigger a follow-up batch at end of input. Send
+ * pending reports in FIFO order and release each flow immediately, without
+ * parking it on an idle queue until all the reports have been generated. */
+void
+ArgusFlushStatusQueue(struct ArgusModelerStruct *model)
+{
+   struct ArgusQueueStruct *queue = model->ArgusStatusQueue;
+   if (queue) {
+      do {
+         ArgusProcessQueueTimeout(model, queue, ARGUS_QUEUE_BATCH, 1);
+#if !defined(ARGUS_THREADS)
+         ArgusOutputProcess(ArgusOutputTask);
+#endif
+      } while (queue->count);
+   }
+}
 
 void *
 ArgusQueueManager(void *param)
@@ -471,7 +498,7 @@ ArgusQueueManager(void *param)
 
    if (model->ArgusStatusQueue == NULL)
       return (retn);
-   if (ArgusProcessQueueTimeout(model, model->ArgusStatusQueue, ARGUS_QUEUE_BATCH) == ARGUS_QUEUE_BATCH)
+   if (ArgusProcessQueueTimeout(model, model->ArgusStatusQueue, ARGUS_QUEUE_BATCH, 0) == ARGUS_QUEUE_BATCH)
       model->ArgusUpdateTimer = model->ArgusGlobalTime;
 
    if ((model->ArgusTimeOutQueues != NULL) && (model->ArgusTimeOutQueues->count > 0)) {
@@ -479,7 +506,7 @@ ArgusQueueManager(void *param)
 
       for (i = 0; i < cnt && remaining > 0; i++) {
          queue = (struct ArgusQueueStruct *)ArgusPopQueue (model->ArgusTimeOutQueues, ARGUS_LOCK);
-         remaining -= ArgusProcessQueueTimeout(model, queue, remaining);
+         remaining -= ArgusProcessQueueTimeout(model, queue, remaining, 0);
          ArgusAddToQueue (model->ArgusTimeOutQueues, &queue->qhdr, ARGUS_LOCK);
       }
       if (remaining == 0)
@@ -537,7 +564,7 @@ ArgusQueueManager(void *param)
 
 
 static int
-ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStruct *queue, int budget)
+ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStruct *queue, int budget, int draining)
 {
    struct ArgusFlowStruct *last = NULL;
    int done = 0, count = 0;
@@ -553,7 +580,7 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
             now = &model->ArgusGlobalTime;
 
             if (queue == model->ArgusStatusQueue) {
-               if (ArgusCheckTimeout(model, &last->qhdr.qtime, now, getArgusFarReportInterval(model))) {
+               if (draining || ArgusCheckTimeout(model, &last->qhdr.qtime, now, getArgusFarReportInterval(model))) {
                   struct ArgusFlowStruct *frag;
 
                   count++;
@@ -577,7 +604,7 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
                      ArgusSendFlowRecord (model, last, last->status);
                   }
 
-                  if (last->timeout > 0) {
+                  if (!draining && last->timeout > 0) {
                      /* F-1 fix: ArgusTimeOutQueue[] has ARGUSTIMEOUTQS elements, valid indices
                       * 0..ARGUSTIMEOUTQS-1. Clamping to ARGUSTIMEOUTQS itself is an off-by-one --
                       * that value is one past the end of the array. */
@@ -2441,7 +2468,7 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
                model->ArgusTotalCacheHits++;
                if (queue == model->ArgusStatusQueue) {
                   if (ArgusCheckTimeout(model, &flow->qhdr.qtime, &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
-                     ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX);
+                     ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX, 0);
                      ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
                      ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
                      queue->reclaim++;
@@ -2554,7 +2581,7 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
                   if ((queue = flow->qhdr.queue) == model->ArgusStatusQueue) {
                      if (ArgusCheckTimeout(model, &flow->qhdr.qtime, &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
                         if (flow != (struct ArgusFlowStruct *) queue->start->prv)
-                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX);
+                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX, 0);
                         if (!(flow->status & ARGUS_RECORD_WRITTEN))
                            ArgusSendFlowRecord (model, flow, flow->status);
                         ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
@@ -2650,7 +2677,7 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
                   if ((queue = flow->qhdr.queue) == model->ArgusStatusQueue) {
                      if (ArgusCheckTimeout(model, &flow->qhdr.qtime,  &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
                         if (flow != (struct ArgusFlowStruct *) queue->start->prv) 
-                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX);
+                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX, 0);
                         if (!(flow->status & ARGUS_RECORD_WRITTEN))
                            ArgusSendFlowRecord (model, flow, flow->status);
                         ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
@@ -2849,13 +2876,13 @@ ArgusNewFlow (struct ArgusModelerStruct *model, struct ArgusSystemFlow *flow, st
    int len = flow->hdr.argus_dsrvl8.len;
 
    if (len > 0) {
-      flowstr = ArgusAllocFlow();
+      int keystroke = getArgusKeystroke(model);
+      flowstr = ArgusAllocFlow(keystroke);
       if (flowstr != NULL) {
-         int value;
-
-         model->ArgusTotalNewFlows++;
+         /* One writer per model; a management report can sample it at any time. */
+         long long created = atomic_load_explicit(&model->ArgusTotalNewFlows, memory_order_relaxed);
+         atomic_store_explicit(&model->ArgusTotalNewFlows, created + 1, memory_order_relaxed);
          userlen = getArgusUserDataLen(model);
-         memset(flowstr, 0, sizeof(*flowstr));
          flowstr->status          = ARGUS_START;
          flowstr->state           = model->state & ARGUS_DIRECTION;
          flowstr->trans           = model->ArgusTransactionNum++;
@@ -2879,15 +2906,15 @@ ArgusNewFlow (struct ArgusModelerStruct *model, struct ArgusSystemFlow *flow, st
             flowstr->dsrs[ARGUS_FLOW_INDEX]->subtype |= ARGUS_REVERSE;
 
          if (hstruct != NULL) {
-            if ((flowstr->htblhdr = ArgusAddHashEntry (model->ArgusHashTable, flowstr, hstruct)) != NULL) {
+            if (ArgusAddHashEntry(model->ArgusHashTable, flowstr, hstruct) != NULL) {
                if (queue != NULL)
                   ArgusPushQueue(queue, &flowstr->qhdr, ARGUS_LOCK);
             } else
                ArgusLog (LOG_ERR, "ArgusNewFlow() ArgusAddHashEntry error %s.\n", strerror(errno));
          }
 
-         if ((value = getArgusKeystroke(model)) > 0) {
-            if (value & ARGUS_SSH_KEYSTROKE)
+         if (keystroke > 0) {
+            if (keystroke & ARGUS_SSH_KEYSTROKE)
                flowstr->status |= ARGUS_SSH_MONITOR;
             flowstr->skey.prev_pno = 0 - model->ArgusKeyStroke.gpc_max;
          }
@@ -5482,17 +5509,11 @@ ArgusSendFlowRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
                flow->canon.trans.seqnum = model->ArgusSeqNum++;
 
             if ((argus = ArgusGenerateListRecord (model, flow, state)) != NULL) {
-               ArgusPushBackList (model->ArgusOutputList, (struct ArgusListRecord *) argus, ARGUS_LOCK);
+               ArgusQueueOutput(model->ArgusOutputList, argus);
                flow->status |= ARGUS_RECORD_WRITTEN;
                model->ArgusTotalSends++;
 #ifdef ARGUSDEBUG
                scheduled = 1;
-#endif
-
-#if defined(ARGUS_THREADS)
-               pthread_mutex_lock(&model->ArgusOutputList->lock);
-               pthread_cond_signal(&model->ArgusOutputList->cond);
-               pthread_mutex_unlock(&model->ArgusOutputList->lock);
 #endif
             }
 

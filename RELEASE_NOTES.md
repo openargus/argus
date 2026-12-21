@@ -6,7 +6,7 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 
 ## Argus 5.2.0 (2026-12-04)
 
-**Argus 5.2.0** is a feature, security-hardening, and reliability release of the OpenArgus network flow sensor. It preserves full **Argus v5** wire-header compatibility (`ARGUS_VERSION_5`, MAR `5.2`) while adding IEC 62439-3 Parallel Redundancy Protocol (PRP) trailer and supervision telemetry, persistent flow creation-time tracking for long-lived flows, raw IPv6 (`DLT_IPV6`) capture support, secure-by-default access-port binding, and comprehensive parser/exporter hardening backed by an automated regression and fuzzing test suite.
+**Argus 5.2.0** improves the cyber resilience of the Argus passive network audit sensor. Argus produces records for network operations, performance analysis and security monitoring. It preserves **Argus v5** wire-header compatibility (`ARGUS_VERSION_5`, MAR `5.2`) and adds IEC 62439-3 Parallel Redundancy Protocol (PRP) trailer and supervision telemetry, persistent flow creation-time tracking for long-lived flows and raw IPv6 (`DLT_IPV6`) capture support.
 
 ### Highlights & New Features
 
@@ -28,8 +28,19 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 #### 3. Raw IPv6 Capture Support (`DLT_IPV6`)
 - Added native packet-source handling for `DLT_IPV6` devices and capture files.
 
-### Security & Parser Hardening
+### Sensor Performance & Replay
 
+- Flow tables can use zero-filled pages on demand. The compiled default remains 16,777,216 buckets per model (128 MiB of address space on a 64-bit sensor). Smaller sample settings remain explicit. See [flow table sizing](docs/configuration.md#flow-model).
+- Ordinary flows use less memory. Argus allocates the packet history for keystroke detection only when that feature is enabled.
+- Ordinary replay skips per-packet file position checks. Follow mode (`-f`) resumes after the last complete packet if a capture grows mid-packet.
+- Unpaced offline replay groups flow records in writes of up to 64 KiB per unfiltered regular file. A failed batch write produces a nonzero exit status. Output and capture workers signal new work and completion directly.
+- End-of-input reporting now covers all pending flows, including captures with more than 4,096 pending reports or fractional `-S` intervals. Management records retain outstanding counters from finished sources, and threaded output emits a final v5 STOP after the last producer finishes.
+
+### Sensor Resilience & Cybersecurity
+
+These changes help Argus continue producing accurate audit records under stress and protect access to those records. Argus does not forward, block or alter the traffic it observes.
+
+- **Flow Cache Capacity**: `ARGUS_FLOW_CACHE_MAX_FLOWS` limits live flow objects across all sources (default 1,000,000). At capacity, Argus continues tracking existing flows and counts each refusal to create a new flow. A management record supplement reports the active count, limit and cumulative refusals so operators can identify gaps in coverage. Other memory use is outside this limit.
 - **Loopback-Only Access Port by Default**: When `ARGUS_ACCESS_PORT` / `-P` is enabled without an explicit `ARGUS_BIND_IP` / `-B`, Argus now binds the client listener exclusively to `127.0.0.1` and `::1` rather than wildcard `INADDR_ANY` / `in6addr_any`. Specify `-B 0.0.0.0` / `-B ::` (or `ARGUS_BIND_IP`) to expose the port on non-loopback interfaces.
 - **Fail-Closed Output Filter Compilation**: Invalid output filter expressions in `ArgusInitOutput()` now terminate startup cleanly with a non-zero exit status instead of failing open and streaming unfiltered records.
 - **Packet, Tunnel & Capture-Format Bounds Validation**: Hardened packet callbacks and protocol decoders against truncated captures, short wire lengths, malformed headers, and pointer/length arithmetic bugs across:
@@ -60,7 +71,7 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
   - Added a portable `strlcpy()` fallback when unavailable in system libc, and removed `DEF_WEAK()` macro usage for CentOS/RHEL compatibility.
   - Updated `make dist` (`DISTFILES`), `docdir` (`share/doc/argus-5.2`), RPM spec (`lib/argus.spec`), `Dockerfile`, and `bin/argusbug` for `5.2.0`; replaced the legacy `ChangeLog` stub with `RELEASE_NOTES.md` (with full commit history tracked via `git log`).
 - **Automated Regression & Fuzz Testing**:
-  - Added a 19-script deterministic + ASan/UBSan concurrency regression suite (`security-review/regression-tests/run_all.sh`) and `libFuzzer` packet harness/corpus (`security-review/fuzz/`), wired into GitHub Actions CI across Linux and macOS.
+  - Added deterministic sensor regressions and a separate ASan/UBSan concurrency stress test (`security-review/regression-tests/run_all.sh`). The packet harness (`security-review/fuzz/`) supports AFL++ and standalone sanitizer replay of saved inputs. See the [sensor evidence index](security-review/EVIDENCE.md) in the Git repository for coverage and limitations.
 - **Documentation Parity**:
   - Updated `man/man8/argus.8`, `man/man5/argus.conf.5`, sample `argus.conf` files, `README.md`, and `docs/` (`architecture.md`, `configuration.md`, `data-model.md`, `getting-started.md`, `troubleshooting.md`) for `5.2.0`.
 

@@ -101,6 +101,7 @@ static void *license;
 #endif
 
 static void ArgusShutDown (void);
+static int ArgusExitStatus;
 
 void
 usage(void)
@@ -127,7 +128,7 @@ usage(void)
    fprintf (stdout, "                                 packets to arrive in packet capture file.\n");
    fprintf (stdout, "         -F <conffile>           read configuration from <conffile>.\n");
    fprintf (stdout, "         -h                      print help.\n");
-   fprintf (stdout, "         -H <size>               specify flow hash table size (4096).\n");
+   fprintf (stdout, "         -H <size>               specify flow hash table size (%d buckets).\n", ARGUS_HASHTABLESIZE);
    fprintf (stdout, "         -i <interface>          specify interface to use as a packet source.\n");
    fprintf (stdout, "             Supported formats:                                              \n");
    fprintf (stdout, "                -i ind:all                    open all as independent sources.\n");
@@ -138,7 +139,7 @@ usage(void)
    fprintf (stdout, "                -i en0 en1                     equivalent '-i bond:en0,en1')  \n");
    fprintf (stdout, "         -J                      generate packet performance data.\n");
    fprintf (stdout, "         -l                      list available network interfaces and exit.\n");
-   fprintf (stdout, "         -M <secs>               set MAR Status Report Time Interval (300s).\n");
+   fprintf (stdout, "         -M <secs>               set MAR Status Report Time Interval (%ss).\n", ARGUS_MARSTATUSTIMER);
    fprintf (stdout, "         -m                      turn on MAC Layer Reporting.\n");
    fprintf (stdout, "         -O                      turn off filter optimizer.\n");
    fprintf (stdout, "         -p                      don't go into promiscuous mode.\n");
@@ -150,7 +151,7 @@ usage(void)
 
    fprintf (stdout, "         -R                      generate response time data.\n");
    fprintf (stdout, "         -s <bytes>              set the packet snaplen size.\n");
-   fprintf (stdout, "         -S <secs>               set FAR Status Report Time Interval (60s).\n");
+   fprintf (stdout, "         -S <secs>               set FAR Status Report Time Interval (%ss).\n", ARGUS_FARSTATUSTIMER);
    fprintf (stdout, "         -t                      indicate that packetfile is MOAT Tsh format. \n");
    fprintf (stdout, "         -T <timescale>          replay input at a multiple of capture speed (1 = real time).\n");
    fprintf (stdout, "         -u <userid>             specify user id for daemon.\n");
@@ -772,6 +773,7 @@ main (int argc, char *argv[])
 
    /* Freeze model configuration before output, event, or source workers start. */
    ArgusSflowModelTemplate = ArgusCloneModeler(ArgusModel);
+   ArgusInitMallocList(sizeof(struct ArgusRecordStruct));
 
    ArgusInitOutput (ArgusOutputTask);
 
@@ -813,7 +815,7 @@ main (int argc, char *argv[])
    closelog();
 #endif
 
-   exit(0);
+   exit(ArgusExitStatus);
 }
 
 
@@ -897,8 +899,15 @@ ArgusComplete ()
    ArgusCloseEvents (ArgusEventsTask);
    if (ArgusSflowModelTemplate != NULL)
       ArgusCloseModeler (ArgusSflowModelTemplate);
+#if defined(ARGUS_THREADS)
+   /* Only the worker models were initialized. Queue one final STOP after
+    * all producers have finished, including their last management deltas. */
+   ArgusModel->ArgusOutputList = ArgusOutputTask->ArgusInputList;
+#endif
    ArgusCloseModeler (ArgusModel);
    ArgusCloseOutput (ArgusOutputTask);
+   if (ArgusOutputTask->ArgusFileError)
+      ArgusExitStatus = EXIT_FAILURE;
 
 #if defined(ARGUSPERFMETRICS)
    ArgusTotalNewFlows    = ArgusModel->ArgusTotalNewFlows;

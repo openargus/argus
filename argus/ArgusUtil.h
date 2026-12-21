@@ -141,6 +141,7 @@ struct ArgusQueueStruct {
 #define ARGUS_WAS_FUNCTIONAL		0x10
 #define ARGUS_SOCKET_COMPLETE		0x20
 #define ARGUS_MAXRECORD			0x40000
+#define ARGUS_FILE_BATCH_BYTES (64 * 1024)
 
 struct ArgusSocketStruct {
    struct ArgusListStruct *ArgusSocketList;
@@ -153,6 +154,8 @@ struct ArgusSocketStruct {
    char *filename;
    void *obj;
    unsigned char *ptr, buf[ARGUS_MAXRECORD];
+   unsigned char *fileBatch;
+   size_t fileBytes;
 };
 
 typedef int (*ArgusHandler)(struct ArgusSocketStruct *, unsigned char *, int, void *);

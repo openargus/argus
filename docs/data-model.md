@@ -507,10 +507,14 @@ The cookie values used to identify a MAR/stream as belonging to a given version 
 Not every record is a flow. Two other top-level bodies matter for CONOPS/ops-health purposes:
 
 **`ArgusMarStruct`** (`argus_out.h:855`) — periodic sensor status/heartbeat record. Notable fields:
-`pktsRcvd`/`bytesRcvd` (totals), `records`/`flows`/`dropped` (processing health), `queue`/`output`/`clients`
+`pktsRcvd`/`bytesRcvd`, `records`/`flows`/`dropped` (interval counts), `queue`/`output`/`clients`
 (internal queue depth and connected client count), `fallow` (fallow-TCP-queue count — see recent commit
 history on `ARGUS_TCP_FALLOW_TIMEOUT`), `interfaceType`/`interfaceStatus`. **This is the record type an
 operator/CONOPS document should point to for "is my sensor healthy and keeping up" monitoring.**
+
+For a complete unfiltered replay, sum interval counts across status MARs and the final
+STOP MAR. A source that finishes between reports contributes its remaining counts to
+the next report. Queue depths and client counts are snapshots.
 
 Each status or stop MAR is preceded on the same output by an `ArgusFlowCacheRecord` supplement
 (`ARGUS_DATASUP`, cause `ARGUS_MAR_FLOW_CACHE`, seven 32-bit words including the header).

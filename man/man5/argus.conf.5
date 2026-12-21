@@ -533,39 +533,30 @@ No Commandline equivalent
 
 .SH ARGUS_FLOW_STATUS_INTERVAL
 
-Argus will periodically report on a flow's activity every
-ARGUS_FLOW_STATUS_INTERVAL seconds, as long as there is
-new activity on the flow.  This is so that you can get a
-view into the activity of very long lived flows.  The default
-is 60 seconds, but this number may be too low or too high
-depending on your uses.
-
-The default value is 60 seconds, but argus does support
-a minimum value of 1.  This is very useful for doing
-measurements in a controlled experimental environment
-where the number of flows is < 1000.
+Argus reports on each flow with new activity at this interval.
+The default is 5 seconds.  Fractional seconds are supported.
+Shorter intervals can increase record volume and output overhead.
 
 Commandline equivalent  -S
 
-\fBARGUS_FLOW_STATUS_INTERVAL=\fP60
+\fBARGUS_FLOW_STATUS_INTERVAL=\fP5
 
 
 .SH ARGUS_MAR_STATUS_INTERVAL
 
-Argus will periodically report on a its own health, providing
+Argus periodically reports on its own health, providing
 interface status, total packet and bytes counts, packet drop
 rates, and flow oriented statistics.
 
 These records can be used as "keep alives" for periods when
 there is no network traffic to be monitored.
 
-The default value is 300 seconds, but a value of 60 seconds is
-very common.
+The default is 60 seconds.
 
 Commandline equivalent  -M
 
 
-\fBARGUS_MAR_STATUS_INTERVAL=\fP300
+\fBARGUS_MAR_STATUS_INTERVAL=\fP60
 
 
 .SH ARGUS_MAR_INTERFACE_INTERVAL
@@ -1164,16 +1155,18 @@ of the sensor's private hash used for table lookup.
 
 .SH ARGUS_HASHTABLE_SIZE
 
-This version of Argus supports modifing the default flow classification
-hash table size using this configuration file.  Larger hash table sizes will
-improve sensor performance by reducing the 'big O' complexity of looking
-up cached flow records.  
+Number of flow classification buckets per source model, including each
+sFlow exporter.  Specify a positive decimal integer.  The compiled default
+is 16777216.  On a 64-bit sensor this reserves 128 MiB per table.  Pages
+can become resident as buckets are used.  Budget for the full array
+separately from the flow cache limit.
 
-The default value of 4096 is designed for endpoint sensing, where the number
-of flows should be < 1M per day.  For high performance sensors (40-100G) we
-recommend > 10M (0x1000000) for the hash table.
+Size the table for the number of concurrent flows.  The example below
+uses 4096 buckets (32 KiB on a 64-bit sensor) for a small working set.
+More flows per bucket can slow lookups.  The bucket count also affects
+the index in the optional flow hash record.
 
-Commandline equivalent  -H
+Command line equivalent: \fB\-H\fP
 
 \fBARGUS_HASHTABLE_SIZE=\fP4096
 

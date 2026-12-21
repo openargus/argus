@@ -1201,6 +1201,21 @@ ArgusMemoryLockInit(void)
 #endif
 
 #define ARGUS_ALLOC	0x45672381
+
+void
+ArgusGetAllocationStats(unsigned int *buffers, unsigned int *bytes)
+{
+#if defined(ARGUS_THREADS)
+   pthread_once(&ArgusMemoryLockOnce, ArgusMemoryLockInit);
+   pthread_mutex_lock(&memory.lock);
+#endif
+   *buffers = ArgusAllocTotal - ArgusFreeTotal;
+   *bytes = ArgusAllocBytes;
+#if defined(ARGUS_THREADS)
+   pthread_mutex_unlock(&memory.lock);
+#endif
+}
+
 /*
 #define ARGUS_ALIGN	128
 */
@@ -1386,11 +1401,11 @@ ArgusFree (void *buf)
       }
 #endif
 #endif
-      free (ptr);
-   }
 #if defined(ARGUS_THREADS)
       pthread_mutex_unlock(&memory.lock);
 #endif
+      free (ptr);
+   }
 }
 
 /* 
@@ -1422,17 +1437,14 @@ ArgusInitMallocList (int length)
    struct ArgusMemoryList *retn = NULL;
    int memlen = length + sizeof(struct ArgusMemoryHeader);
 
+   /* The sensor initializes this pool before starting workers. Model clones
+    * only check the size; the standalone packet harness also calls this. */
    if (ArgusMallocList != NULL) {
       if (length == ArgusMallocList->size)
          return;
       else
          ArgusLog(LOG_ERR, "ArgusInitMallocList called with multiple sizes");
    }
-
-#if defined(ARGUS_THREADS)
-   if (ArgusModel)
-      pthread_mutex_lock(&ArgusModel->lock);
-#endif
 
    if ((retn = (struct ArgusMemoryList *) ArgusCalloc(1, sizeof(*ArgusMallocList))) == NULL)
          ArgusLog(LOG_ERR, "ArgusInitMallocList ArgusCalloc %s", strerror(errno));
@@ -1441,7 +1453,6 @@ ArgusInitMallocList (int length)
 
 #if defined(ARGUS_THREADS)
    pthread_mutex_init(&retn->lock, NULL);
-   pthread_mutex_lock(&retn->lock);
 #endif
 
    ArgusMallocList = retn;
@@ -1461,12 +1472,6 @@ ArgusInitMallocList (int length)
          ArgusMallocList->total++;
       }
    }
-
-#if defined(ARGUS_THREADS)
-   pthread_mutex_unlock(&ArgusMallocList->lock);
-   if (ArgusModel)
-      pthread_mutex_unlock(&ArgusModel->lock);
-#endif
 
    return;
 }
@@ -1493,6 +1498,7 @@ ArgusDeleteMallocList (void)
       }
  
 #if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&retn->lock);
       pthread_mutex_destroy(&retn->lock);
 #endif
       ArgusFree(retn);

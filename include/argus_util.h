@@ -190,4 +190,5 @@ extern void ArgusLog (int, char *, ...);
 extern void setArgusLogDisplayPriority (int);
 
 #endif 
+void ArgusGetAllocationStats(unsigned int *, unsigned int *);
 #endif /* Argus_util_h */

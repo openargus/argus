@@ -1,8 +1,8 @@
 # Security-review regression tests (sensor repo)
 
 This directory holds small, targeted regression tests for specific fixes and hardening changes
-from the 2026-09 security review and later follow-up work (see `../findings-log.md` and
-`../SECURITY-REVIEW-REPORT.md`). It is separate from `../fuzz/`, which
+from the 2026-09 security review and later follow-up work. See the
+[fix and evidence index](../EVIDENCE.md). It is separate from `../fuzz/`, which
 fuzzes/replays a corpus against the single `ArgusProcessPacket()`
 choke point. These tests exist because several of the review's fixes are in code paths that
 harness never reaches (signal handling, resource-file parsing, output-filter setup, the sFlow
@@ -11,20 +11,22 @@ them.
 
 ## What is (and isn't) covered here
 
-Each fix falls into one of two categories:
-
-- **Deterministic, functional bugs** (a specific input or sequence of operations reliably
-  triggers the bug every time): F-38, F-39, F-40, F-48. These have real pass/fail regression
-  tests below that reproduce the original bug's exact conditions and check for the fixed
-  behavior.
-- **Concurrency/data-race bugs** (require a specific, timing-dependent interleaving of threads
-  to manifest; not reliably reproducible on every run even on the buggy code): F-37, F-43, F-46.
-  These get a **best-effort stress test** (`stress_multi_source_sll.sh`) that runs the same
-  multi-source SLL scenario used during the original fixes' verification, under ASan, for many
-  iterations. This substantially increases the odds of catching a reintroduced race, but -
-  being a race - it is not guaranteed to fail every time the underlying bug is reintroduced.
-  There is no claim here that this is a substitute for careful code review of any future change
-   to this code.
+- **Timeout queues and flow budgets**: `test_flow_cache_limit.sh` checks the final timeout
+  queue (F-1), shared flow capacity, expiry, admission and output record reuse.
+- **Configuration and source IDs**: `test_sensor_configuration.sh` checks TCP fallow timeout
+  limits (F-2), link addresses (F-3), file groups (F-5), configuration error messages and
+  four-byte string IDs in the transport structure and initial and status management records
+  (F-32, F-33).
+- **Shutdown, resource files and output filters**: `test_shutdown_signal_handling.sh` (F-38,
+  F-48), `test_resource_file_parser.sh` (F-39) and `test_output_filter_fail_closed.sh` (F-40)
+  exercise the sensor process directly.
+- **Encapsulation capture**: `test_encaps_capture.sh` (F-41) checks zero padding, ownership
+  transfer, serialization after flow deletion and the lifetime of retry copies.
+- **Build failures**: `test_make_failures.sh` (F-49) uses disposable subdirectories to check
+  that `make all` and `make install` propagate errors and stop at the first failed sub-make.
+- **Concurrent sources**: `stress_multi_source_sll.sh` exercises SLL dispatch (F-37),
+  per-source storage (F-43) and allocation tracking (F-46) under ASan/UBSan. A clean stress
+  run cannot rule out timing-dependent races.
 
 - **Access-port exposure policy**: `test_access_port_loopback_default.sh` verifies that a positive
   access port with no explicit bind address listens only on IPv4 and IPv6 loopback. An explicit
@@ -69,6 +71,13 @@ Each fix falls into one of two categories:
   and slower replay on Ethernet and raw IP captures, verifies the original timestamp range,
   and sends SIGTERM during a long packet gap.
 
+- **Replay completeness**: `test_replay_batches.sh` compares the v5 flow bytes from a pipe
+  and a regular file for 8,209 pending flows, including fractional reporting intervals
+  and default and explicit hash indices. It checks flow and management totals for eight
+  inputs and raw ERF data, a single final STOP (including a full output pipe), a file
+  size limit during a write, and `-f` when a packet spans two appends. TCP and SSH
+  tracking must preserve Behavior DSR counts. CI runs it under ASan/UBSan and without threads.
+
 - **sFlow datagram bounds**: `test_sflow_datagram_bounds.sh` sends malformed datagrams through
   both offline `sflow:<pcap>` and live `sflow://` sources. It covers a truncated version field,
   IPv6 agent address, oversized encoded string, sampled-header record, and sampled IPv4, IPv6,
@@ -103,23 +112,19 @@ Each fix falls into one of two categories:
   RCT/FCS boundary, role conflicts, and control-plane payload capture. It verifies the fixed
   Network DSR layout and `-C` User Data DSR retention. The ASan/UBSan CI job runs this test.
 
-F-41 (encaps-capture buffer lifecycle) and F-49 (Makefile failure-masking) are not covered by
-tests in this directory: F-41 is not yet merged, and F-49 was verified via `make`-level fault
-injection, not a program input, and doesn't fit this directory's per-fix-test pattern.
-
 ## Running locally
 
 ```sh
 ./configure
-sh security-review/fuzz/build.sh plain   # builds an ASan/UBSan sensor into security-review/fuzz/build/
+make -j4
 sh security-review/regression-tests/run_all.sh
 RUN_NETFLOW_REGRESSION=1 RUN_ERF_REGRESSION=1 RUN_SFLOW_EXPORTER_REGRESSION=1 STRESS_ITERATIONS=5 sh security-review/regression-tests/stress_multi_source_sll.sh
 ```
 
-`run_all.sh` builds a plain (non-sanitized) `bin/argus` via the normal top-level `make`, plus
-reuses the ASan build from `security-review/fuzz/build.sh` for the tests that need it, and runs
-every `test_*.sh` script in this directory, reporting a final pass/fail summary. Each script can
-also be run standalone; see the comment header in each file for what it checks and why.
+`run_all.sh` uses the existing `bin/argus` and configured sensor objects. It runs every
+`test_*.sh` script and reports a pass/fail summary. The stress script builds its own temporary
+ASan/UBSan sensor unless skipped with `SKIP_STRESS_TEST=1`. The [packet harness](../fuzz/README.md)
+has a separate build and replay procedure. Each script can also be run standalone.
 `RUN_NETFLOW_REGRESSION=1`, `RUN_ERF_REGRESSION=1`, and `RUN_SFLOW_EXPORTER_REGRESSION=1`
 additionally run the NetFlow, ERF/DAG, and sFlow exporter-registry suites against the scratch
 ASan/UBSan binary built by the SLL stress script; `STRESS_ITERATIONS` controls its best-effort

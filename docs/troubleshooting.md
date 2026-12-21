@@ -188,23 +188,24 @@ ARGUS_FLOW_KEY=CLASSIC_5_TUPLE
 ```
 
 **Tune the MAR/status-report intervals** if reporting overhead matters at scale:
-- `-M <secs>` sets the MAR (management/status record) report interval (default 300s). MAR records
+- `-M <secs>` sets the MAR (management/status record) report interval (default 60s). MAR records
   contain sensor health/performance data (packet counts, drops, queue depth — see `docs/data-model.md`
   §6); `-M` controls how often that data is emitted.
-- `-S <secs>` sets the flow-status report interval (default 60s), independent of `-M`.
+- `-S <secs>` sets the flow-status report interval (default 5s), independent of `-M`.
 
 ### Problem: Memory exhaustion
 
 ```conf
-# Reduce how long idle flows are retained in the flow cache
-ARGUS_TCP_TIMEOUT=60
-ARGUS_IP_TIMEOUT=30
+# Example for a small working set; size these for your simultaneous flow count.
+ARGUS_FLOW_CACHE_MAX_FLOWS=50000
+ARGUS_HASHTABLE_SIZE=65536
 ```
 
-There is no direct flow-count cap variable. Memory pressure from flow-table growth is controlled
-indirectly via the per-protocol timeout variables (`ARGUS_IP_TIMEOUT`, `ARGUS_TCP_TIMEOUT`, etc. — full
-list in `docs/configuration.md` §3) and `ARGUS_HASHTABLE_SIZE`, which affects lookup performance rather
-than imposing a hard memory ceiling.
+`ARGUS_FLOW_CACHE_MAX_FLOWS` limits live flows across all sources (default 1,000,000).
+Check the flow-cache MAR supplement for refusals: each refusal can leave a gap in coverage.
+Allow additional memory for output queues, captured data and each source model's bucket
+array, including each sFlow exporter. The default array reserves 128 MiB per model on
+64-bit systems. See [table sizing](configuration.md#flow-model) before reducing it.
 
 ```bash
 # Check for actual memory leaks (generic tool, not Argus-specific)

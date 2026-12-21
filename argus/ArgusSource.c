@@ -439,6 +439,8 @@ ArgusOpenDevice(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *device,
          for (i = 0; i < count; i++) {
             struct ArgusDeviceStruct *dev = (struct ArgusDeviceStruct *) ArgusPopFrontList(device->list, ARGUS_LOCK);
             if (!(dev->status & ARGUS_DONT_OPEN)) {
+               if (src->ArgusInterfaces >= ARGUS_MAXINTERFACE)
+                  ArgusLog(LOG_ERR, "Too many interfaces (maximum %d)", ARGUS_MAXINTERFACE);
                if ((infs = ArgusOpenInterface(src, dev, &src->ArgusInterface[src->ArgusInterfaces])) > 0) {
                   src->ArgusInterfaces += infs;
                } else {
@@ -955,8 +957,10 @@ ArgusOpenInterface(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *devi
 #endif
                }
 
-               if ((type = pcap_datalink(inf->ArgusPd)) >= 0) 
+               if ((type = pcap_datalink(inf->ArgusPd)) >= 0) {
+                  inf->ArgusPcap.linktype = type;
                   inf->ArgusCallBack = Arguslookup_pcap_callback(type);
+               }
 
                if (inf->ArgusCallBack == NULL) {
                   if (type > 0) {
@@ -1052,11 +1056,14 @@ ArgusInitSource (struct ArgusSourceStruct *src)
            device;
            device = (struct ArgusDeviceStruct *)device->nxt) {
 
+         if (src->ArgusInterfaces >= ARGUS_MAXINTERFACE)
+            ArgusLog(LOG_ERR, "Too many interfaces (maximum %d)", ARGUS_MAXINTERFACE);
          bzero ((char *)&src->ArgusInterface[src->ArgusInterfaces], sizeof(src->ArgusInterface[0]));
 
          switch (device->type) {
             case ARGUS_LIVE_DEVICE:
-               src->ArgusInterfaces += ArgusOpenDevice(src, device, &src->ArgusInterface[src->ArgusInterfaces]);
+               /* ArgusOpenDevice advances the count for each group member. */
+               ArgusOpenDevice(src, device, &src->ArgusInterface[src->ArgusInterfaces]);
                break;
 
             case ARGUS_FILE_DEVICE:
@@ -1135,6 +1142,38 @@ ArgusInitSource (struct ArgusSourceStruct *src)
 }
 
 
+/* The parent source lock serializes management snapshots and retirement.
+ * Read each total just once: a capture thread can advance it between reads. */
+unsigned int
+ArgusCollectSourceCounters(struct ArgusSourceStruct *src, struct ArgusSourceCounters *totals)
+{
+   unsigned int i;
+   for (i = 0; i < ARGUS_MAXINTERFACE && i < src->ArgusInterfaces; i++) {
+      struct ArgusInterfaceStruct *inf = &src->ArgusInterface[i];
+      /* Capture handles belong to the worker. It can close or reopen one
+       * between reports, and raw ERF has no libpcap handle at all. */
+      int type = inf->ArgusInterfaceType;
+      if (type != ARGUSLIBPPKTFILE && type != ARGUSERFPKTFILE)
+         break;
+      long long packets = atomic_load_explicit(&inf->ArgusTotalPkts, memory_order_relaxed);
+      long long bytes = atomic_load_explicit(&inf->ArgusTotalBytes, memory_order_relaxed);
+      long long dropped = atomic_load_explicit(&inf->ArgusTotalDrop, memory_order_relaxed);
+      totals->packets += packets - inf->ArgusLastPkts;
+      totals->bytes += bytes - inf->ArgusLastBytes;
+      totals->dropped += dropped - inf->ArgusLastDrop;
+      inf->ArgusLastPkts = packets;
+      inf->ArgusLastBytes = bytes;
+      inf->ArgusLastDrop = dropped;
+   }
+   if (src->ArgusModel) {
+      struct ArgusModelerStruct *model = src->ArgusModel;
+      long long flows = atomic_load_explicit(&model->ArgusTotalNewFlows, memory_order_relaxed);
+      totals->flows += flows - model->ArgusLastNewFlows;
+      model->ArgusLastNewFlows = flows;
+   }
+   return i;
+}
+
 int
 ArgusCloseOneSource(struct ArgusSourceStruct *src)
 {
@@ -1167,6 +1206,7 @@ ArgusCloseOneSource(struct ArgusSourceStruct *src)
             src->ArgusInterface[j].ArgusPcap.fd = -1;
          }
       }
+      src->ArgusInterfaces = 0;
 
       if (src->ArgusInputFilter) {
          free (src->ArgusInputFilter);
@@ -1178,7 +1218,8 @@ ArgusCloseOneSource(struct ArgusSourceStruct *src)
          src->ArgusDeviceStr = NULL; 
       }
 
-      if (src->ArgusMarIncludeInterface) {
+      /* The output worker still needs the parent ID for the final MAR. */
+      if (src != ArgusSourceTask && src->ArgusMarIncludeInterface) {
          free(src->ArgusMarIncludeInterface);
          src->ArgusMarIncludeInterface =  NULL;
       }
@@ -1240,6 +1281,13 @@ ArgusCloseSource(struct ArgusSourceStruct *stask)
          pthread_join(src->thread, NULL);
          src->thread = 0;
       }
+      /* Keep management snapshots out of the child during teardown. */
+      pthread_mutex_lock(&stask->lock);
+#endif
+      ArgusCollectSourceCounters(src, &stask->pending);
+      stask->srcs[i] = NULL;
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&stask->lock);
 #endif
       /*
        * Flush this child source's flows while keeping ArgusOutputProcess open
@@ -1252,10 +1300,14 @@ ArgusCloseSource(struct ArgusSourceStruct *stask)
       }
 
       err = ArgusCloseOneSource(src);
+      ArgusFree(src);
       if (err < 0)
          ret = -1;
    }
 
+#if !defined(ARGUS_THREADS)
+   ArgusCollectSourceCounters(stask, &stask->pending);
+#endif
    if (stask->ArgusModel == ArgusModel)
       stask->ArgusModel = NULL;
 
@@ -1287,8 +1339,10 @@ ArgusDeleteSource(struct ArgusSourceStruct *src)
       }
 
 #if defined(ARGUS_THREADS)
+      pthread_cond_destroy(&src->cond);
       pthread_mutex_destroy(&src->lock);
 #endif
+      free(src->ArgusMarIncludeInterface);
       ArgusFree (src);
    }
 
@@ -2860,6 +2914,17 @@ struct pcap_pkthdr_32 {
 };
 
 
+/* A single capture thread writes each interface. Publish totals for the
+ * output thread without an atomic read-modify-write on every packet. */
+static inline void
+ArgusCountPacket(struct ArgusInterfaceStruct *inf, unsigned int length)
+{
+   long long packets = atomic_load_explicit(&inf->ArgusTotalPkts, memory_order_relaxed);
+   long long bytes = atomic_load_explicit(&inf->ArgusTotalBytes, memory_order_relaxed);
+   atomic_store_explicit(&inf->ArgusTotalPkts, packets + 1, memory_order_relaxed);
+   atomic_store_explicit(&inf->ArgusTotalBytes, bytes + length, memory_order_relaxed);
+}
+
 void
 ArgusEtherPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
@@ -2886,9 +2951,6 @@ ArgusEtherPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (p != NULL) {
       unsigned int ind = src->ArgusThisIndex;
 
-      if (src->ArgusReadingOffLine)
-         src->ArgusInputOffset = ftell(src->ArgusPacketInput);
-
       ArgusModel->ArgusGlobalTime = *tvp;
       src->ArgusModel->ArgusGlobalTime  = *tvp;
       src->lasttime = *tvp;
@@ -2898,8 +2960,7 @@ ArgusEtherPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
       if (p && (length >= sizeof(struct ether_header))) {
          struct ether_header *ep;
  
-         src->ArgusInterface[ind].ArgusTotalPkts++;
-         src->ArgusInterface[ind].ArgusTotalBytes += length;
+         ArgusCountPacket(&src->ArgusInterface[ind], length);
          src->ArgusInterface[ind].ArgusPacketBuffer = (u_char *) p;
          ep = (struct ether_header *) p;
 
@@ -2942,8 +3003,7 @@ ArgusDagPacketRecord(struct ArgusSourceStruct *src, uint8_t type, uint64_t ts,
       return;
    caplen = payload_len;
 
-   src->ArgusInterface[ind].ArgusTotalPkts++;
-   src->ArgusInterface[ind].ArgusTotalBytes += length;
+   ArgusCountPacket(&src->ArgusInterface[ind], length);
 
    tvp->tv_sec = (ts >> 32);
 
@@ -2959,12 +3019,6 @@ ArgusDagPacketRecord(struct ArgusSourceStruct *src, uint8_t type, uint64_t ts,
       tvp->tv_sec++;
    }
 #endif
-
-   if (src->ArgusReadingOffLine) {
-      off_t offset = lseek(src->ArgusInterface[ind].ArgusPcap.fd, 0, SEEK_CUR);
-      if (offset >= 0)
-         src->ArgusInputOffset = (long)offset;
-   }
 
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime = *tvp;
@@ -3162,9 +3216,6 @@ ArgusArcnetPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
-
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime  = *tvp;
    if (src->ArgusModel->ArgusGlobalTime.tv_sec < 0) {
@@ -3248,12 +3299,8 @@ ArgusHdlcPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
-   src->ArgusInterface[ind].ArgusTotalPkts++;
-   src->ArgusInterface[ind].ArgusTotalBytes += length;
+   ArgusCountPacket(&src->ArgusInterface[ind], length);
    src->ArgusInterface[ind].ArgusPacketBuffer = (u_char *) p;
-
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
 
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime = *tvp;
@@ -3347,12 +3394,8 @@ ArgusPppHdlcPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
-   src->ArgusInterface[ind].ArgusTotalPkts++;
-   src->ArgusInterface[ind].ArgusTotalBytes += length;
+   ArgusCountPacket(&src->ArgusInterface[ind], length);
    src->ArgusInterface[ind].ArgusPacketBuffer = (u_char *) p;
-
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
 
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime = *tvp;
@@ -3583,9 +3626,6 @@ Argus802_11Packet (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
-
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime  = *tvp;
 
@@ -3630,9 +3670,6 @@ ArgusJuniperPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
-
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
 
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime  = *tvp;
@@ -4280,9 +4317,6 @@ ArgusIpPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
-
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime  = *tvp;
    src->ArgusModel->ArgusSnapLength  = caplen;
@@ -4336,9 +4370,6 @@ ArgusEncPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
-
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
 
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime  = *tvp;
@@ -4502,9 +4533,6 @@ ArgusFddiPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    src->ArgusInterface[ind].ArgusPacketBuffer = src->ArgusInterface[ind].ArgusPacketBufferBuffer;
    ep = (struct ether_header *) src->ArgusInterface[ind].ArgusPacketBuffer;
 
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
-
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime  = *tvp;
    src->ArgusModel->ArgusThisEncaps  = ARGUS_ENCAPS_FDDI;
@@ -4552,9 +4580,6 @@ ArgusATMPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
    ep = (struct ether_header *) src->ArgusInterface[ind].ArgusPacketBuffer;
-
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
 
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime  = *tvp;
@@ -4615,9 +4640,6 @@ ArgusPppPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
-
    src->ArgusModel->ArgusMatchProtocol = 0;
 
    if (p && (length > PPP_HDRLEN) && (caplen >= PPP_HDRLEN)) {
@@ -4660,9 +4682,6 @@ ArgusPppBsdosPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
-
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
 
    if ((p == NULL) || (caplen == 0) || (length == 0))
       return;
@@ -4749,9 +4768,6 @@ ArgusSlipPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
-
    if (p && (length > SLIP_HDRLEN) && (caplen >= SLIP_HDRLEN)) {
       ip = (struct ip *) (p + SLIP_HDRLEN);
       ArgusModel->ArgusGlobalTime = *tvp;
@@ -4796,9 +4812,6 @@ ArgusSllPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    u_short pkttype;
 
    ArgusGetPcapPkthdrTime(src, h, tvp);
-
-   if (src->ArgusReadingOffLine)
-      src->ArgusInputOffset = ftell(src->ArgusPacketInput);
 
    ArgusModel->ArgusGlobalTime = *tvp;
    model->ArgusGlobalTime  = *tvp;
@@ -4975,6 +4988,18 @@ extern char *ArgusPidPath;
 
 unsigned ArgusSourceCount = 0;
 
+#if defined(ARGUS_THREADS)
+static void
+ArgusRegisterSource(struct ArgusSourceStruct *stask, struct ArgusSourceStruct *src)
+{
+   if (ArgusSourceCount >= ARGUS_MAXINTERFACE)
+      ArgusLog(LOG_ERR, "Too many sources (maximum %d)", ARGUS_MAXINTERFACE);
+   pthread_mutex_lock(&stask->lock);
+   stask->srcs[ArgusSourceCount++] = src;
+   pthread_mutex_unlock(&stask->lock);
+}
+#endif
+
 void
 ArgusSourceProcess (struct ArgusSourceStruct *stask)
 {
@@ -5050,7 +5075,6 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
                }
 
                ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *) device, ARGUS_LOCK);
-               stask->srcs[ArgusSourceCount++] = src;
                src->ArgusDeviceStr = strdup(device->name);
 
                lookup_interface(interfacetable, (const u_char *)device->name);
@@ -5065,12 +5089,15 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
                         ArgusLog (LOG_ERR, "ArgusInitOutput: setuid error %s", strerror(errno));
                   }
 
-                  src->status |= ARGUS_LAUNCHED;
+                  /* A signal during startup can mark the parent for shutdown.
+                   * Only the worker can mark its offline input complete. */
+                  src->status = (src->status & ~ARGUS_SHUTDOWN) | ARGUS_LAUNCHED;
                   if ((pthread_create(&src->thread, NULL, ArgusGetPackets, (void *) src)) != 0)
                      ArgusLog (LOG_ERR, "ArgusNewEventProcessor() pthread_create error %s\n", strerror(errno));
 
                   ArgusThreadCount++;
                }
+               ArgusRegisterSource(stask, src);
             }
          }
 #else
@@ -5141,7 +5168,9 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
                                  found = 1;
                            }
                            if (!found) {
+                              pthread_mutex_lock(&stask->lock);
                               src->status |= ARGUS_SHUTDOWN;
+                              pthread_mutex_unlock(&stask->lock);
                            }
                            ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *) device, ARGUS_NOLOCK);
                            pthread_mutex_unlock(&src->ArgusDeviceList->lock);
@@ -5249,7 +5278,7 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
                                        ArgusThreadCount++;
                                  }
 
-                                 stask->srcs[ArgusSourceCount++] = src;
+                                 ArgusRegisterSource(stask, src);
 
                                  if ((sptr = strchr (stask->ArgusDeviceStr, '/')) != NULL)
                                     srcid = sptr;
@@ -5328,7 +5357,7 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
                                        ArgusThreadCount++;
                                     }
 
-                                    stask->srcs[ArgusSourceCount++] = src;
+                                    ArgusRegisterSource(stask, src);
                                     ArgusPushBackList(src->ArgusDeviceList, (struct ArgusListRecord *) dev, ARGUS_LOCK);
                                  }
                               }
@@ -5368,7 +5397,12 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
             tts->tv_sec++;
             tts->tv_nsec -= 1000000000;
          }
-         if ((retn = pthread_cond_timedwait(&stask->cond, &stask->lock, tts))) {
+         /* A short replay can finish before we start waiting. Check the
+          * completion flags under the same lock as the worker notification. */
+         for (i = 0; i < ArgusSourceCount; i++)
+            if (stask->srcs[i]->status & ARGUS_SHUTDOWN)
+               break;
+         if (i == ArgusSourceCount && (retn = pthread_cond_timedwait(&stask->cond, &stask->lock, tts))) {
             switch (retn) {
                case EINVAL:
                   ArgusLog(LOG_WARNING, "ArgusSourceProcess: pthread_cond_timedwait() error EINVAL\n");
@@ -5385,18 +5419,24 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
                if (src->status & ARGUS_SHUTDOWN) {
                   pthread_t thread = 0;
                   if (src->status & ARGUS_LAUNCHED) {
+                     /* A removed live interface may still be finishing. The
+                      * worker takes the parent lock to announce completion. */
+                     if ((thread = src->thread) != 0) {
+                        pthread_mutex_unlock(&stask->lock);
+                        pthread_join(thread, NULL);
+                        pthread_mutex_lock(&stask->lock);
+                        src->thread = 0;
+                     }
                      if (src->eNflag == 0)
                         stask->status |= ARGUS_SHUTDOWN;
 
-                     if ((thread = src->thread) != 0) {
-                        /* Prevent ArgusCloseModeler from stopping the output
-                         * process
-                         */
-                        if (src->ArgusModel)
-                           src->ArgusModel->ArgusOutputList = NULL;
-                     }
+                     if (src->ArgusModel)
+                        src->ArgusModel->ArgusOutputList = NULL;
                   }
 
+                  ArgusCollectSourceCounters(src, &stask->pending);
+                  stask->srcs[i] = NULL;
+                  pthread_mutex_unlock(&stask->lock);
                   pthread_mutex_lock(&src->ArgusDeviceList->lock);
                   struct ArgusDeviceStruct *device = (struct ArgusDeviceStruct *)ArgusPopFrontList(src->ArgusDeviceList, ARGUS_NOLOCK);
                   delete_interface((const u_char *) device->name);
@@ -5404,7 +5444,8 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
                   pthread_mutex_unlock(&src->ArgusDeviceList->lock);
 
                   ArgusCloseOneSource(src);
-                  stask->srcs[i] = NULL;
+                  ArgusFree(src);
+                  pthread_mutex_lock(&stask->lock);
                   if (thread != 0) {
                      ArgusThreadCount--;
 #ifdef ARGUSDEBUG
@@ -5412,11 +5453,6 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
 #endif
                   }
                   source_closed++;
-
-                  if (stask->srcs[i])
-                     src->status &= ~(ARGUS_SHUTDOWN | ARGUS_LAUNCHED);
-                  else
-                     ArgusFree(src);
 
                } else {
                   if (!(src->status & (ARGUS_LAUNCHED | ARGUS_NOSOURCES))) {
@@ -5445,18 +5481,16 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
 #ifdef ARGUSDEBUG
             ArgusDebug(2, "%s: compacting stask array\n", __func__);
 #endif
-            /* remove any empty entries from the end */
-            while ((ArgusSourceCount > 0) && (stask->srcs[ArgusSourceCount-1] == NULL))
-               ArgusSourceCount--;
-
+            /* Several workers can finish in the same turn. Keep every
+             * remaining source visible to the next scan and shutdown. */
+            int live = 0;
             for (i = 0; i < ArgusSourceCount; i++) {
-               if (stask->srcs[i] == NULL) {
-                  /* swap this empty entry with the last entry */
-                  stask->srcs[i] = stask->srcs[ArgusSourceCount-1];
-                  stask->srcs[ArgusSourceCount-1] = NULL;
-                  ArgusSourceCount--;
-               }
+               if (stask->srcs[i])
+                  stask->srcs[live++] = stask->srcs[i];
             }
+            for (i = live; i < ArgusSourceCount; i++)
+               stask->srcs[i] = NULL;
+            ArgusSourceCount = live;
          }
 
          if (stask->ArgusRfileList && ArgusSourceCount == 0)
@@ -5466,6 +5500,26 @@ ArgusSourceProcess (struct ArgusSourceStruct *stask)
       } while (!(stask->status & ARGUS_SHUTDOWN));
 #endif /* ARGUS_THREADS */
    }
+}
+
+/* In follow mode libpcap may deliver several packets and then return an
+ * error for a partially appended packet. Resume after the last delivery,
+ * and count those packets towards -N even on that error path. */
+struct ArgusFollowInput {
+   struct ArgusSourceStruct *src;
+   pcap_handler callback;
+   FILE *input;
+   long offset;
+   int delivered;
+};
+
+static void
+ArgusFollowPacket(u_char *user, const struct pcap_pkthdr *header, const u_char *packet)
+{
+   struct ArgusFollowInput *follow = (struct ArgusFollowInput *)user;
+   follow->offset = ftell(follow->input);
+   follow->delivered++;
+   follow->callback((u_char *)follow->src, header, packet);
 }
 
 void *
@@ -5758,41 +5812,39 @@ ArgusGetPackets (void *arg)
                   } while (noerror && (src->eNflag != 0) && (!(ArgusShutDownFlag)));
                
                } else {
-                  long ioffset = 0, offset = 0;
-
-                  ioffset = ftell(src->ArgusPacketInput);
-                  offset = ioffset;
-
                   for (i = 0; i < src->ArgusInterfaces; i++) {
                      int retn = 0;
                      src->ArgusThisIndex = i;
 
-                     if (getArgusfflag(src)) {  // reading the tail of the file, so be ready to sleep if nothing there
+                     if (getArgusfflag(src)) {
+                        struct ArgusFollowInput follow = {
+                           .src = src, .callback = src->ArgusInterface[i].ArgusCallBack,
+                           .input = pcap_file(src->ArgusInterface[i].ArgusPd)
+                        };
+                        if (follow.input == NULL)
+                           ArgusLog(LOG_ERR, "ArgusGetPackets: no capture file to follow");
+                        follow.offset = ftell(follow.input);
                         do {
-                           char *estr;
+                           int packets = src->ArgusPcapDispatchNum;
+                           if (src->eNflag > 0 && (packets <= 0 || packets > src->eNflag))
+                              packets = src->eNflag;
 
-                           if (offset > 0)
-                              fseek(src->ArgusPacketInput, offset, SEEK_SET);
-
-                           if ((retn = pcap_dispatch (src->ArgusInterface[i].ArgusPd, src->ArgusPcapDispatchNum, src->ArgusInterface[i].ArgusCallBack, (u_char *)src)) < 0) {
-                              if ((estr = pcap_geterr(src->ArgusInterface[i].ArgusPd)) != NULL) {
-#ifdef ARGUSDEBUG
-                                    ArgusDebug (2, "ArgusGetPackets () pcap_dispatch returned %s\n", estr);
-#endif
-                              }
-                           }
-
+                           follow.delivered = 0;
+                           retn = pcap_dispatch(src->ArgusInterface[i].ArgusPd, packets,
+                                                ArgusFollowPacket, (u_char *)&follow);
+                           if (src->eNflag > 0)
+                              src->eNflag -= follow.delivered;
                            if (retn > 0) {
-                              if (src->eNflag > 0)
-                                 src->eNflag -= retn;
 #ifdef ARGUSDEBUG
                               ArgusDebug (2, "ArgusGetPackets () pcap_dispatch read %d packets\n", retn);
 #endif
-                              offset = src->ArgusInputOffset;
-
                            } else {
                               struct timespec tsbuf = {0, 100000000}, *ts = &tsbuf;
 
+                              if (retn < 0 && follow.offset >= 0)
+                                 fseek(follow.input, follow.offset, SEEK_SET);
+                              else
+                                 clearerr(follow.input);
 #ifdef ARGUSDEBUG
                               ArgusDebug (2, "ArgusGetPackets () pcap_dispatch read 0 packets...sleeping", retn);
 #endif
@@ -5808,17 +5860,14 @@ ArgusGetPackets (void *arg)
                         } while (getArgusfflag(src) && (src->eNflag != 0) && !ArgusShutDownFlag);
 
                      } else {
-                        for (i = 0; i < src->ArgusInterfaces; i++) {
-                           src->ArgusThisIndex = i;
-                           if ((pcap_dispatch (src->ArgusInterface[i].ArgusPd, src->eNflag, src->ArgusInterface[i].ArgusCallBack, (u_char *)src)) < 0) {
-                              if (!(strncmp (pcap_geterr(src->ArgusInterface[i].ArgusPd), "recvfrom", 8))) {
-                                 ArgusLog (LOG_ERR, "ArgusGetPackets: pcap_dispatch() returned %s\n", pcap_geterr(src->ArgusInterface[i].ArgusPd));
-                              }
+                        if ((pcap_dispatch (src->ArgusInterface[i].ArgusPd, src->eNflag, src->ArgusInterface[i].ArgusCallBack, (u_char *)src)) < 0) {
+                           if (!(strncmp (pcap_geterr(src->ArgusInterface[i].ArgusPd), "recvfrom", 8))) {
+                              ArgusLog (LOG_ERR, "ArgusGetPackets: pcap_dispatch() returned %s\n", pcap_geterr(src->ArgusInterface[i].ArgusPd));
                            }
-#if !defined(ARGUS_THREADS)
-                           ArgusOutputProcess(ArgusOutputTask);
-#endif
                         }
+#if !defined(ARGUS_THREADS)
+                        ArgusOutputProcess(ArgusOutputTask);
+#endif
                      }
                   }
                }
@@ -5881,11 +5930,7 @@ ArgusGetPackets (void *arg)
          }
       }
 
-      setArgusFarReportInterval (src->ArgusModel, "0");
-      ArgusQueueManager(src->ArgusModel);
-#if !defined(ARGUS_THREADS)
-      ArgusOutputProcess(ArgusOutputTask);
-#endif
+      ArgusFlushStatusQueue(src->ArgusModel);
 
       ArgusGetTimeOfDay(src, &src->ArgusEndTime);
    }
@@ -5895,7 +5940,12 @@ ArgusGetPackets (void *arg)
    ArgusDebug (4, "ArgusGetPackets () returning\n");
 #endif
 
-   if (src != NULL) src->status |= ARGUS_SHUTDOWN;
+   if (src != NULL) {
+      pthread_mutex_lock(&ArgusSourceTask->lock);
+      src->status |= ARGUS_SHUTDOWN;
+      pthread_cond_signal(&ArgusSourceTask->cond);
+      pthread_mutex_unlock(&ArgusSourceTask->lock);
+   }
    pthread_exit(retn);
 #endif /* ARGUS_THREADS */
 
@@ -6019,9 +6069,11 @@ pcap_open_offline_with_tstamp_precision() takes an  additional  precision  argum
          inf->ArgusInterfaceType = ARGUSLIBPPKTFILE;
          inf->ArgusDevice = (struct ArgusDeviceStruct *) device;
 
-         if ((type = pcap_datalink(inf->ArgusPd)) >= 0)
+         if ((type = pcap_datalink(inf->ArgusPd)) >= 0) {
+            inf->ArgusPcap.linktype = type;
             if ((inf->ArgusCallBack = Arguslookup_pcap_callback(type)) == NULL)
                ArgusLog(LOG_ERR, "ArgusOpenInputPacketFile(%s) unsupported device type %d\n", device->name, type);
+         }
 
          inf->ArgusLocalNet = 0;
          inf->ArgusNetMask = 0;
@@ -6213,7 +6265,9 @@ ArgusGetInterfaceStatus (struct ArgusSourceStruct *src)
                       (src->ArgusInterface[i].ifr.ifr_flags & IFF_UP) ? "up" : "down");
          }
 
-         pcap_stats (src->ArgusInterface[i].ArgusPd, &src->ArgusInterface[i].ArgusStat);
+         struct pcap_stat stats;
+         if (pcap_stats(src->ArgusInterface[i].ArgusPd, &stats) == 0)
+            src->ArgusInterface[i].ArgusTotalDrop = stats.ps_drop;
       } else {
       }
    }
@@ -6426,11 +6480,6 @@ ArgusSflowPacket (struct ArgusSourceStruct *src, struct timeval *tvp, const u_ch
       caplen = (unsigned int)len;
       length = caplen;
 
-/*
-      if (src->ArgusReadingOffLine)
-         if (src->ArgusPacketInput) 
-            src->ArgusInputOffset = ftell(src->ArgusPacketInput);
-*/
       ArgusModel->ArgusGlobalTime = *tvp;
       src->ArgusModel->ArgusGlobalTime  = *tvp;
       src->lasttime = *tvp;
@@ -6440,8 +6489,7 @@ ArgusSflowPacket (struct ArgusSourceStruct *src, struct timeval *tvp, const u_ch
       if (p && (length >= sizeof(struct ether_header))) {
          struct ether_header *ep;
  
-         src->ArgusInterface[ind].ArgusTotalPkts++;
-         src->ArgusInterface[ind].ArgusTotalBytes += length;
+         ArgusCountPacket(&src->ArgusInterface[ind], length);
          src->ArgusInterface[ind].ArgusPacketBuffer = (u_char *) p;
          ep = (struct ether_header *) p;
 

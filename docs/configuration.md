@@ -111,10 +111,21 @@ that way.
 | `ARGUS_FLOW_KEY` | none | Space/`+`-separated combination of: `CLASSIC_5_TUPLE`, `LAYER_2`, `LOCAL_MPLS`, `COMPLETE_MPLS`, `VLAN`, `LAYER_2_MATRIX`, `LAYER_3_MATRIX`. Default is `CLASSIC_5_TUPLE` if unset. |
 | `ARGUS_IP_TIMEOUT`, `ARGUS_TCP_TIMEOUT`, `ARGUS_ICMP_TIMEOUT`, `ARGUS_IGMP_TIMEOUT`, `ARGUS_FRAG_TIMEOUT`, `ARGUS_ARP_TIMEOUT`, `ARGUS_OTHER_TIMEOUT` | none | Per-protocol flow-cache idle timeout in seconds. Defaults: IP 30, TCP 60, ICMP 5, IGMP 30, Frag 5, ARP 5, Other 30. Max 65534. |
 | `ARGUS_TCP_FALLOW_TIMEOUT` | none | Moves an idle TCP flow into an extended "fallow" timeout queue (instead of deleting it) when its last observed state was not LISTEN/CLOSED/CLOSING, to retain syn/synack-direction knowledge for long-lived, otherwise-quiet sessions. `0` (default) disables the feature; valid range when enabled is 1–65533 seconds. |
-| `ARGUS_HASHTABLE_SIZE` | `-H <size>` | Flow classification hash table size. Default 4096 (suited to <1M flows/day). For 40–100G sensors, the man page recommends >10M (`0x1000000`). |
+| `ARGUS_HASHTABLE_SIZE` | `-H <size>` | Bucket count per flow table. Compiled default: 16,777,216. Use a positive decimal integer. |
 | `ARGUS_FLOW_CACHE_MAX_FLOWS` | none | Maximum live flow objects across all source models (default 1,000,000). Objects are allocated on demand. When full, the sensor declines new flows and continues tracking existing ones until slots are freed. |
 | `ARGUS_TRACK_DUPLICATES` / `ARGUS_DEDUP` | none | Duplicate packet detection/handling. |
 | `ARGUS_GENERATE_HASH_METRICS` | none | Export the flow hash value as a DSR (`ARGUS_FLOW_HASH_DSR` — see `docs/data-model.md`). |
+
+Size each table for the flows active **at the same time**. Each source model, including
+each sFlow exporter, has its own table. On a 64-bit sensor the default array reserves
+128 MiB of address space per model. The allocator can supply zero-filled pages on demand;
+even a short capture with many distinct flows can touch most pages. Budget for the full
+array separately from `ARGUS_FLOW_CACHE_MAX_FLOWS`.
+
+The sample configurations explicitly select 4,096 or 8,192 buckets (32 or 64 KiB on
+64-bit systems). These settings suit small working sets. More simultaneous flows per
+bucket increase lookup costs. Changing the bucket count also changes the index in
+the optional flow hash DSR. Keep the same setting when comparing those indices.
 
 ### Metrics / feature toggles
 
@@ -162,8 +173,8 @@ must be accompanied by the captured supervision payload in the existing User Dat
 | `ARGUS_OUTPUT_FILE` | `-w <file>` | Write to file. Supports up to 5 concurrent files, each with its own optional filter: `ARGUS_OUTPUT_FILE=/path/to/file "filter expr"`. |
 | `ARGUS_OUTPUT_STREAM` | `-w argus-udp://host:port` | Write to a remote host over UDP (unregistered/unsolicited push), up to 5 concurrent streams, each with its own optional filter: `ARGUS_OUTPUT_STREAM="argus-udp://224.0.20.21:561 'filter'"`. |
 | `ARGUS_ACCESS_PORT` | `-P <port>` | Enables a **listening** TCP port for clients to pull data. `0` disables the listener. With a positive port and no `ARGUS_BIND_IP`, Argus listens only on `::1` and `127.0.0.1`; external TCP access requires both a positive port and an explicit non-loopback bind address. This is distinct from `ARGUS_OUTPUT_STREAM`'s sensor-push model. |
-| `ARGUS_FLOW_STATUS_INTERVAL` | `-S <secs>` | How often a status record is emitted for ongoing flows. |
-| `ARGUS_MAR_STATUS_INTERVAL` | `-M <secs>` | MAR (management/health) record interval — see `docs/data-model.md` §6 for what's in a MAR. |
+| `ARGUS_FLOW_STATUS_INTERVAL` | `-S <secs>` | Status interval for active flows. Default 5 seconds. Fractional seconds are supported. |
+| `ARGUS_MAR_STATUS_INTERVAL` | `-M <secs>` | Management/health record interval. Default 60 seconds. See `docs/data-model.md` §6. |
 | `ARGUS_MAR_INTERFACE_INTERVAL` | none | Interface-specific MAR interval. |
 
 **Note:** file output is `ARGUS_OUTPUT_FILE`, remote output is `ARGUS_OUTPUT_STREAM` — they are not
@@ -285,6 +296,4 @@ timeout 60 argus -F /etc/argus.conf -i eth0 -w /tmp/test.argus
 1. `ARGUS_COLLECTOR` and `ARGUS_JITTER_HISTOGRAM` appear in `ArgusResourceFileStr[]` and are recognized by
    the config parser, but `ARGUS_COLLECTOR` has an empty `case` body (`break;`) and `ARGUS_JITTER_HISTOGRAM`
    has no `case` handler in `ArgusParseResourceFile()` — both are legacy or reserved no-ops.
-2. A handful of default values above (`ARGUS_HASHTABLE_SIZE=4096`, `ARGUS_MIN_SSF`/`ARGUS_MAX_SSF`
-   bounds) are transcribed from the man page rather than independently re-derived from source; treat as
-   generally reliable but not exhaustively cross-checked.
+2. The `ARGUS_MIN_SSF`/`ARGUS_MAX_SSF` bounds above are transcribed from the man page.

@@ -139,10 +139,11 @@ Print an explanation of all the arguments.
 .TP 5 5
 .B \-H
 <size>
-Specify the size of the internal flow classification hash table.
-Larger values improve lookup performance for sensors that must
-track a large number of concurrent flows, at the cost of additional
-memory.  The default is 4096.
+Specify the number of flow classification buckets per source model
+as a positive decimal integer.  The compiled default is 16777216
+(128 MiB of address space per table on 64-bit systems).
+Smaller tables save memory but can slow lookups at high concurrent
+flow counts.  The size also affects the optional exported hash index.
 .TP 5 5
 .BI \-i
 <interface>
@@ -183,7 +184,7 @@ value to use with the \fB-i\fP option.
 <secs>
 Specify the interval in <secs> of argus status records.  These records
 are used to report the internal status of argus itself.  The default is
-300 seconds.
+60 seconds.
 .TP 5 5
 .B \-m
 Provide MAC addresses information in \fBargus\fP records.
@@ -227,9 +228,9 @@ expect and process.  Supported types are '' (default), 'cisco' (process packet
 payloads as NetFlow records), and 'sflow' (process packet payloads as sFlow v5
 datagrams).
 
-Argus will read from only one input packet file at a time, and will open the files
-in lexigraphic order.  Care should be taken to ensure that the timestamps
-in the packets are ordered, or unexpected behavior may result.
+Threaded builds can process multiple files concurrently.  Record order
+across inputs depends on scheduling.  At end of input Argus reports all
+pending flows, even when more than 4096 reports remain.
 If the
 .B \-r
 option is specified,
@@ -249,6 +250,7 @@ Specify the packet snaplen.
 .B \-S
 <secs>
 Specify the status reporting interval in <secs> for all traffic flows.
+The default is 5 seconds.  Fractional seconds are supported.
 .TP 5 5
 .B \-t
 Indicate that the expected packet capture input file is a

@@ -55,6 +55,20 @@ check_expiry_and_netflow(struct ArgusModelerStruct *model)
    assert(model->ArgusTotalNewFlows == created + 2);
    assert(ArgusGetFlowCacheStats().active == 0 && ArgusGetFlowCacheStats().refused == refused + 2);
    ArgusDeleteCiscoTemplateCache(model);
+
+   /* F-1: the last usable timeout queue has index ARGUSTIMEOUTQS - 1. */
+   flow = ArgusNewFlow(model, &key, NULL, NULL);
+   assert(flow != NULL);
+   flow->timeout = ARGUSTIMEOUTQS;
+   ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
+   model->ArgusGlobalTime.tv_sec++;
+   ArgusQueueManager(model);
+   assert(flow->timeout == ARGUSTIMEOUTQS - 1);
+   assert(flow->qhdr.queue == model->ArgusTimeOutQueue[ARGUSTIMEOUTQS - 1]);
+   model->ArgusGlobalTime.tv_sec += ARGUSTIMEOUTQS - 1;
+   ArgusQueueManager(model);
+   assert(ArgusGetFlowCacheStats().active == 0);
+   puts("PASS: timeout is clamped to the final queue and expires there");
    ArgusModelerCleanUp(model);
 }
 

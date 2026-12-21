@@ -39,6 +39,7 @@
 #endif
 
 #include <unistd.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -391,6 +392,15 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
             if ((client->sock = ArgusNewSocket(client->fd)) == NULL)
                ArgusLog (LOG_ERR, "ArgusInitOutput: ArgusNewSocket error %s", strerror(errno));
 
+            /* Only unpaced replay to an unfiltered regular file can combine
+             * writes. Pipes, datagrams and live clients keep record boundaries. */
+            if (output->ArgusSrc->ArgusReadingOffLine && !getArgusRealTime(output->ArgusSrc) &&
+                !getArgusfflag(output->ArgusSrc) && !client->host && !client->ArgusFilterInitialized) {
+               struct stat st;
+               if (fstat(client->fd, &st) == 0 && S_ISREG(st.st_mode))
+                  client->sock->fileBatch = ArgusMalloc(ARGUS_FILE_BATCH_BYTES);
+            }
+
             if (client->host != NULL) {
                if ((retn = sendto(client->fd, (char *) output->ArgusInitMar, len, 0, client->host->ai_addr, client->host->ai_addrlen)) < 0)
                   ArgusLog (LOG_ERR, "ArgusInitOutput: sendto(): retn %d %s", retn, strerror(errno));
@@ -467,9 +477,11 @@ ArgusCloseOutput(struct ArgusOutputStruct *output)
    ArgusDebug (1, "ArgusCloseOutput(%p) scheduling closure after %d records\n", output, output->ArgusInputList->count);
 #endif
    if ((output != NULL) && (output->thread != 0)) {
+      pthread_mutex_lock(&output->ArgusInputList->lock);
       output->status |= ARGUS_SHUTDOWN;
-      if (output->thread)
-         pthread_join(output->thread, &retn);
+      pthread_cond_signal(&output->ArgusInputList->cond);
+      pthread_mutex_unlock(&output->ArgusInputList->lock);
+      pthread_join(output->thread, &retn);
    } else {
 #ifdef ARGUSDEBUG
       ArgusDebug (4, "ArgusCloseOutput(%p) no output or output->thread available\n", output);
@@ -611,11 +623,12 @@ ArgusOutputProcess(void *arg)
       nanosleep (ts, NULL);
    }
 
-   while (!(output->status & ARGUS_SHUTDOWN) || ((output->status & ARGUS_SHUTDOWN) && !ArgusListEmpty(list))) {
+   for (;;) {
 #else
       if ((list = output->ArgusInputList) != NULL) {
 #endif
          struct ArgusRecordStruct *rec = NULL;
+         int have_input, closing;
 
          gettimeofday (&output->ArgusGlobalTime, 0L);
          if (output->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) 
@@ -714,7 +727,10 @@ ArgusOutputProcess(void *arg)
          }
 
 #if defined(ARGUS_THREADS)
-         if (ArgusListEmpty(list)) {
+         /* Test the predicate under the same lock used by producers. A
+          * missed empty-to-nonempty transition costs a full 100 ms tick. */
+         pthread_mutex_lock(&list->lock);
+         if (ArgusListEmpty(list) && !(output->status & ARGUS_SHUTDOWN)) {
             struct timeval tvp;
             struct timespec tsbuf, *ts = &tsbuf;
             gettimeofday (&tvp, 0L);
@@ -728,24 +744,19 @@ ArgusOutputProcess(void *arg)
 #ifdef ARGUSDEBUG
             ArgusDebug (6, "ArgusOutputProcess() waiting for input list\n");
 #endif
-            if (pthread_mutex_lock(&list->lock)) {
-#ifdef ARGUSDEBUG
-               ArgusDebug (6, "ArgusOutputProcess() pthread_mutex_lock error %s\n", strerror(errno));
-#endif
-            }
-
             if (pthread_cond_timedwait(&list->cond, &list->lock, ts) == EINVAL) {
 #ifdef ARGUSDEBUG
                ArgusDebug (6, "ArgusOutputProcess() pthread_cond_timedwait error bad value\n");
 #endif
             }
-
-            if (pthread_mutex_unlock(&list->lock)) {
-#ifdef ARGUSDEBUG
-               ArgusDebug (6, "ArgusOutputProcess() pthread_mutex_lock error %s\n", strerror(errno));
-#endif
-            }
          }
+#endif
+         have_input = !ArgusListEmpty(list);
+         closing = output->status & ARGUS_SHUTDOWN;
+#if defined(ARGUS_THREADS)
+         pthread_mutex_unlock(&list->lock);
+         if (closing && !have_input)
+            break;
 #endif
 
          if (ArgusOutputStatusTime(output)) {
@@ -799,11 +810,12 @@ ArgusOutputProcess(void *arg)
          }
 
 
-         if (output->ArgusOutputList && !(ArgusListEmpty(list))) {
+         if (output->ArgusOutputList && have_input) {
             int done = 0;
             ArgusLoadList(list, output->ArgusOutputList);
 
-            while (!done && ((rec = (struct ArgusRecordStruct *) ArgusPopFrontList(output->ArgusOutputList, ARGUS_LOCK)) != NULL)) {
+            /* After the transfer only this consumer owns the output list. */
+            while (!done && ((rec = (struct ArgusRecordStruct *) ArgusPopFrontList(output->ArgusOutputList, ARGUS_NOLOCK)) != NULL)) {
                output->ArgusTotalRecords++;
 
                switch (rec->hdr.type & 0xF0) {
@@ -819,7 +831,14 @@ ArgusOutputProcess(void *arg)
 #endif
                if (((rec->hdr.type & 0xF0) == ARGUS_MAR) && ((rec->hdr.cause & 0xF0) == ARGUS_STOP)) {
                   done++;
+                  closing = ARGUS_SHUTDOWN;
+#if defined(ARGUS_THREADS)
+                  pthread_mutex_lock(&list->lock);
+#endif
                   output->status |= ARGUS_SHUTDOWN;
+#if defined(ARGUS_THREADS)
+                  pthread_mutex_unlock(&list->lock);
+#endif
                   ArgusFreeListRecord(rec);
                   if ((rec = ArgusGenerateStatusMarRecord(output, ARGUS_STOP, &supplement)) == NULL)
                      break;
@@ -916,7 +935,7 @@ ArgusOutputProcess(void *arg)
 
             for (i = 0; i < output->ArgusClients->count; i++) {
                if ((client->fd != -1) && (client->sock != NULL)) {
-                  if (output->status & ARGUS_SHUTDOWN) {
+                  if (closing) {
                      ArgusWriteOutSocket (output, client);
                      ArgusDeleteSocket(output, client);
                   } else {
@@ -1643,6 +1662,9 @@ ArgusGenerateInitialMar (struct ArgusOutputStruct *output)
    retn->argus_mar.argusMrInterval = getArgusMarReportInterval(output)->tv_sec;
 
    if ((ArgusSrc = output->ArgusSrc) != NULL) {
+#if defined(ARGUS_THREADS)
+      pthread_mutex_lock(&ArgusSrc->lock);
+#endif
       for (x = 0, done = 0; x < ARGUS_MAXINTERFACE && !done; x++) {
          if ((aSrc = ArgusSrc->srcs[x]) != NULL) {
             if (aSrc->ArgusInterface[0].ArgusLocalNet != 0) {
@@ -1652,6 +1674,9 @@ ArgusGenerateInitialMar (struct ArgusOutputStruct *output)
             }
          }
       }
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&ArgusSrc->lock);
+#endif
    }
   
    retn->argus_mar.nextMrSequenceNum = output->ArgusOutputSequence + 1;
@@ -1795,6 +1820,22 @@ ArgusGenerateMarInterfaceRecord (struct ArgusOutputStruct *output, unsigned char
 }
 
 
+static unsigned int
+ArgusMarQueueCount(struct ArgusQueueStruct *queue)
+{
+   unsigned int count = 0;
+   if (queue) {
+#if defined(ARGUS_THREADS)
+      pthread_mutex_lock(&queue->lock);
+#endif
+      count = queue->count;
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&queue->lock);
+#endif
+   }
+   return count;
+}
+
 static struct ArgusRecordStruct *
 ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char status, struct ArgusRecordStruct *supplement)
 {
@@ -1812,8 +1853,7 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
    }
 
    if (retn) {
-      extern long long ArgusAllocTotal, ArgusFreeTotal;
-      extern long long ArgusAllocBytes;
+      unsigned int buffers, bytes;
       struct ArgusAddrStruct asbuf, *asptr = &asbuf;
       struct ArgusSourceStruct *aSrc = NULL;
       struct ArgusFlowCacheRecord *cache = (struct ArgusFlowCacheRecord *)&supplement->canon;
@@ -1886,56 +1926,39 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
       rec->argus_mar.record_len = -1;
 
       if (ArgusSourceTask != NULL) {
-         int x;
-
-         rec->argus_mar.pktsRcvd   = 0;
-         rec->argus_mar.bytesRcvd  = 0;
-         rec->argus_mar.dropped    = 0;
-         rec->argus_mar.interfaces = 0;
-         rec->argus_mar.flows      = 0;
-         rec->argus_mar.queue      = 0;
-
-         for (x = 0; x < ARGUS_MAXINTERFACE; x++) {
-            if ((aSrc = ArgusSourceTask->srcs[x]) != NULL) {
+         struct ArgusSourceCounters *totals = &ArgusSourceTask->pending;
+#if defined(ARGUS_THREADS)
+         /* A replay worker may finish as soon as it queues its records.
+          * Keep each source and its model alive during this snapshot. */
+         pthread_mutex_lock(&ArgusSourceTask->lock);
+         for (int x = 0; x < ARGUS_MAXINTERFACE; x++) {
+            aSrc = ArgusSourceTask->srcs[x];
+#else
+         {
+            aSrc = ArgusSourceTask;
+#endif
+            if (aSrc != NULL) {
                struct ArgusModelerStruct *model = aSrc->ArgusModel;
-
-               if (aSrc->ArgusInterface[0].ArgusPd != NULL) {
-                  int i;
-                  rec->argus_mar.interfaceType = pcap_datalink(aSrc->ArgusInterface[0].ArgusPd);
+               unsigned int interfaces = ArgusCollectSourceCounters(aSrc, totals);
+               rec->argus_mar.interfaces += interfaces;
+               if (interfaces) {
+                  rec->argus_mar.interfaceType = aSrc->ArgusInterface[0].ArgusPcap.linktype;
                   rec->argus_mar.interfaceStatus = getArgusInterfaceStatus(aSrc);
-
-                  for (i = 0; i < ARGUS_MAXINTERFACE; i++) {
-                     if (aSrc->ArgusInterface[i].ArgusPd != NULL) {
-
-                        rec->argus_mar.interfaces++;
-
-                        rec->argus_mar.pktsRcvd  += aSrc->ArgusInterface[i].ArgusTotalPkts - 
-                                                    aSrc->ArgusInterface[i].ArgusLastPkts;
-                        rec->argus_mar.bytesRcvd += aSrc->ArgusInterface[i].ArgusTotalBytes -
-                                                    aSrc->ArgusInterface[i].ArgusLastBytes;
-                        rec->argus_mar.dropped   += aSrc->ArgusInterface[i].ArgusStat.ps_drop - 
-                                                    aSrc->ArgusInterface[i].ArgusLastDrop;
-
-                        aSrc->ArgusInterface[i].ArgusLastPkts  = aSrc->ArgusInterface[i].ArgusTotalPkts;
-                        aSrc->ArgusInterface[i].ArgusLastDrop  = aSrc->ArgusInterface[i].ArgusStat.ps_drop;
-                        aSrc->ArgusInterface[i].ArgusLastBytes = aSrc->ArgusInterface[i].ArgusTotalBytes;
-                     } else 
-                        break;
-                  }
                }
-
                if (model != NULL) {
-                  rec->argus_mar.flows += model->ArgusTotalNewFlows - model->ArgusLastNewFlows;
-                  model->ArgusLastNewFlows = model->ArgusTotalNewFlows;
-
-                  if (model->ArgusStatusQueue)
-                     rec->argus_mar.queue += model->ArgusStatusQueue->count;
-
-                  if (model->ArgusFallowQueue)
-                     rec->argus_mar.fallow += model->ArgusFallowQueue->count;
+                  rec->argus_mar.queue += ArgusMarQueueCount(model->ArgusStatusQueue);
+                  rec->argus_mar.fallow += ArgusMarQueueCount(model->ArgusFallowQueue);
                }
             }
          }
+         rec->argus_mar.pktsRcvd = totals->packets;
+         rec->argus_mar.bytesRcvd = totals->bytes;
+         rec->argus_mar.dropped = totals->dropped;
+         rec->argus_mar.flows = totals->flows;
+         *totals = (struct ArgusSourceCounters){0};
+#if defined(ARGUS_THREADS)
+         pthread_mutex_unlock(&ArgusSourceTask->lock);
+#endif
       }
 
 
@@ -1950,8 +1973,9 @@ ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char sta
 
       rec->argus_mar.clients = output->ArgusClients->count;
 
-      rec->argus_mar.bufs     = ArgusAllocTotal - ArgusFreeTotal;
-      rec->argus_mar.bytes    = ArgusAllocBytes;
+      ArgusGetAllocationStats(&buffers, &bytes);
+      rec->argus_mar.bufs = buffers;
+      rec->argus_mar.bytes = bytes;
 
       memset(supplement, 0, sizeof(*supplement));
       cache->hdr.type = ARGUS_DATASUP | ARGUS_VERSION;

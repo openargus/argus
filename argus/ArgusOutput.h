@@ -130,6 +130,7 @@ struct ArgusOutputStruct {
    long long ArgusTotalRecords, ArgusLastRecords;
 
    int ArgusWriteStdOut;
+   int ArgusFileError; /* read by main after joining the output worker */
    int ArgusOutputSequence;
 
 #if defined(HAVE_GETADDRINFO)
