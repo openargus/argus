@@ -40,3 +40,16 @@ interface churn, capture accounting and final output on the combined revision.
 sensor must not emit the `ARGUS_DATASUP` flow-cache supplement. The
 [client handoff](releases/5.2.0/client-handoff.md) now reflects that target;
 integration and verification on the combined candidate are pending.
+
+## 2026-12-21 — OpenCode — Combined interface-status candidate
+
+Local checkpoints `679b5cf` (engineering records) and `d9968e5` (sensor,
+configuration and tests) preserve the RC work. Integration commit `0b10a1b`
+has parents `d9968e5` and `2c43e3e`. Source retirement collects the worker's
+remaining counters before removing it from the MAR snapshot; the output worker
+retains its final drain and emits no flow-cache supplement.
+
+**Verification:** [V003](releases/5.2.0/verification.md#v003) records the
+macOS suite, notification fixture, deferred delivery and non-threaded checks.
+**Next:** Review the combined revision before advancing the RC. Linux,
+real interface churn and the separate-sensor soak remain release checks.

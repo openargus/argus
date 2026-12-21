@@ -38,6 +38,35 @@ development files. All five finding IDs were unique and linked from the
 dashboard. The script paths below existed and `sh -n` accepted the command
 block. These checks cover the documentation only.
 
+## V003
+
+**2026-12-21 · OpenCode · Interface-status integration · `0b10a1b`**
+
+- macOS arm64, default threaded nanosecond build with allocation tracking:
+  `./configure`, `make -j4`, `sh security-review/regression-tests/run_all.sh`.
+  All 34 scripts passed, including 20/20 concurrent replay iterations in the
+  scratch ASan/UBSan build. An initial integration build caught an obsolete
+  `ArgusStat` reference in the managed-interface path; this revision publishes
+  the libpcap drop count through the RC's `ArgusTotalDrop` field.
+- `bin/argus -X -l` listed 23 devices including `lo0` once. The
+  [notification fixture](../../../tests/interface-status.c) checked the
+  host inventory and synthetic address/link/deletion/reappearance messages.
+  [Flow-cache replay](../../../security-review/regression-tests/test_flow_cache_limit.sh)
+  checked fixed-length MARs, final STOP and absence of the cache supplement;
+  [multi-source replay](../../../security-review/regression-tests/test_replay_batches.sh)
+  retained the retiring sources' counts.
+- A paced synthetic Ethernet/UDP replay with 128-byte capture data, one
+  compressed program event per second, a regular file and a paused local
+  socket produced byte-identical output after the reader resumed. Both
+  outputs contained 1,034 unique flows, 1,034 packets, 76,516 bytes,
+  nine intact events, nine status MARs and one final STOP; exit zero.
+- Separately configured `--without-threads --without-nanoseconds`, rebuilt
+  and passed `test_flow_cache_limit.sh` and `test_sensor_configuration.sh`.
+  The standalone packet harness also built with the new interface module.
+- No Linux or physical interface churn test, sustained soak, client
+  qualification or release-wide performance run in this entry. The suite does
+  not close the specific acceptance cases in [findings 001–005](findings.md).
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.
