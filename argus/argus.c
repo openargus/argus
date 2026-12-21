@@ -1128,7 +1128,7 @@ getArguspidflag ()
    return (pidflag);
 }
 
-#define ARGUS_RCITEMS				73
+#define ARGUS_RCITEMS				75
 
 #define ARGUS_MONITOR_ID			0
 #define ARGUS_MONITOR_ID_INCLUDE_INF		1
@@ -1203,6 +1203,8 @@ getArguspidflag ()
 #define ARGUS_PRP0_HEURISTIC                    70
 #define ARGUS_FLOW_CACHE_MAX_FLOWS              71
 #define ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER  72
+#define ARGUS_GENERATE_LOCALITY                 73
+#define ARGUS_INTERFACE_ADDRESS                 74
 
 char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_MONITOR_ID=",
@@ -1277,7 +1279,9 @@ char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_GENERATE_CREATION_TIME=",
    "ARGUS_PRP0_HEURISTIC=",
    "ARGUS_FLOW_CACHE_MAX_FLOWS=",
-   "ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER="
+   "ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER=",
+   "ARGUS_GENERATE_LOCALITY=",
+   "ARGUS_INTERFACE_ADDRESS="
 };
 
 
@@ -2081,6 +2085,15 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            setArgusSflowExporterLimit(ArgusSourceTask, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, INT_MIN, INT_MAX));
                            break;
                         }
+                        case ARGUS_GENERATE_LOCALITY:
+                           if (strcasecmp(optarg, "yes") && strcasecmp(optarg, "no"))
+                              ArgusLog(LOG_ERR, "%s:%d: ARGUS_GENERATE_LOCALITY requires yes or no", file, linenum);
+                           ArgusSourceTask->ArgusGenerateLocality = !strcasecmp(optarg, "yes");
+                           break;
+                        case ARGUS_INTERFACE_ADDRESS:
+                           if (!ArgusParseLocalAddress(ArgusSourceTask, optarg))
+                              ArgusLog(LOG_ERR, "%s:%d: ARGUS_INTERFACE_ADDRESS requires source,address/prefix", file, linenum);
+                           break;
                         case ARGUS_GENERATE_CREATION_TIME: {
                            if (!(strncasecmp(optarg, "yes", 3)))
                               setArgusCreationTime(model, 1);
@@ -2181,6 +2194,8 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
    setArgusManInf(ArgusSourceTask, NULL);
    setArgusPcapBufSize(ArgusSourceTask, 0);
    setArgusInterfaceScanInterval(ArgusSourceTask, 2);
+   ArgusSourceTask->ArgusGenerateLocality = 0;
+   ArgusFreeLocalAddresses(&ArgusSourceTask->ArgusLocalConfig);
    setArgusTimestampType("default");
    setArgusDeDup("no");
    setArgusHashTableSize(model, ARGUS_HASHTABLESIZE);

@@ -4278,7 +4278,8 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
 
                                  case ARGUS_TYPE_ARP: {
                                     struct ArgusArpFlow *arp = &((struct ArgusFlow *)dsr)->flow_un.arp;
-                                    dsr->argus_dsrvl8.len = 4 + (arp->hln + 3)/4;
+                                    /* Header and fixed ARP fields occupy five words. */
+                                    dsr->argus_dsrvl8.len = 5 + (arp->hln + 3)/4;
                                     len = dsr->argus_dsrvl8.len;
 
                                     dsrptr[0] = ((unsigned int *)dsr)[0];
@@ -4286,6 +4287,8 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
                                     dsrptr[2] = ((unsigned int *)dsr)[2];
                                     dsrptr[3] = ((unsigned int *)dsr)[3];
                                     dsrptr[4] = ((unsigned int *)dsr)[4];
+                                    if (arp->hln % 4)
+                                       dsrptr[len - 1] = 0;
                                     bcopy (&arp->haddr,  &((char *)&dsrptr[5])[0], arp->hln);
                                     dsrptr += dsr->argus_dsrvl8.len;
                                     break;
@@ -5131,6 +5134,10 @@ ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
                            case ARGUS_VLAN_INDEX:      retn->dsrs[i] = &retn->canon.vlan.hdr; break;
                            case ARGUS_GENEVE_INDEX:    retn->dsrs[i] = &retn->canon.gen.hdr; break;
                            case ARGUS_CONTEXT_INDEX:   retn->dsrs[i] = &retn->canon.context.hdr; break;
+                           case ARGUS_LOCAL_INDEX:
+                              retn->local = rec->local;
+                              retn->dsrs[i] = &retn->local.hdr;
+                              break;
                            case ARGUS_GRE_INDEX:       retn->dsrs[i] = &retn->canon.gre.hdr; break;
                            case ARGUS_VXLAN_INDEX:     retn->dsrs[i] = &retn->canon.vxlan.hdr; break;
                            case ARGUS_MPLS_INDEX:      retn->dsrs[i] = &retn->canon.mpls.hdr; break;
@@ -5433,6 +5440,15 @@ ArgusGenerateListRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruc
                retn->dsrs[ARGUS_DSTUSERDATA_INDEX] = NULL;
                retn->dsrindex &= ~(0x01 << ARGUS_DSTUSERDATA_INDEX);
             }
+         }
+
+         if (model->ArgusSrc && model->ArgusSrc->ArgusGenerateLocality &&
+             (retn->dsrindex & (1U << ARGUS_FLOW_INDEX))) {
+            int imported = (flow->canon.hdr.type & 0xf0) == ARGUS_NETFLOW;
+            int input = flow->srcint >= 0 ? flow->srcint : flow->dstint;
+            if (imported || input < 0)
+               input = model->ArgusSrc->ArgusThisIndex;
+            dsrlen += ArgusRecordLocality(model->ArgusSrc, input, imported, retn);
          }
 
          retn->srate     = ArgusFetchSrcRate(retn);

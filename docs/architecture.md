@@ -15,7 +15,8 @@ flow's state and aggregate metrics as packets arrive, and periodically emit flow
 whole scope. Everything else — correlation across records, enrichment from external data sources
 (GeoIP, DNS, ASN lookups), clustering/aggregation across many flows — is a client-side capability and is
 architecturally excluded from the sensor by design (it requires data the sensor doesn't have access to at
-packet-capture time).
+packet-capture time). Optional endpoint locality uses the capture source's own
+interface assignments and is computed when a flow report is queued.
 
 ## 2. Process Structure
 

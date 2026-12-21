@@ -85,6 +85,7 @@ variable is not in this list, the sensor's config-file parser does not recognize
 |---|---|---|
 | `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
 | `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Fallback interface scan interval for `ind:all` (1–60 seconds, default 2). Threaded macOS and Linux sensors use kernel notifications when available. `ind:all` includes loopback and interfaces without IP addresses. |
+| `ARGUS_INTERFACE_ADDRESS` | none | Repeatable `source,address/prefix` fallback for [endpoint locality](#endpoint-locality). Does not configure an OS interface. |
 | `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). New pairs are dropped at capacity. The source ID's `inf` field carries the numeric sFlow sub-agent ID; this limit does not restrict its value. |
 | `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |
@@ -142,6 +143,7 @@ the optional flow hash DSR. Keep the same setting when comparing those indices.
 | `ARGUS_GENERATE_TCP_PERF_METRIC` | none | TCP performance metrics. |
 | `ARGUS_GENERATE_BIDIRECTIONAL_TIMESTAMPS` | none | Separate src/dst timestamps. |
 | `ARGUS_GENERATE_CREATION_TIME` | none | Emit persistent flow creation timestamp DSR (`ARGUS_CONTEXT_DSR`, slot 25) preserved across status-window resets. Default `yes`. |
+| `ARGUS_GENERATE_LOCALITY` | none | Emit numeric `sloc` and `dloc` in `ARGUS_LOCAL_DSR` for IP endpoints, including IPv4 ARP. Default `no`. |
 | `ARGUS_GENERATE_START_RECORDS` | none | Emit an explicit record at flow start (in addition to status/stop). |
 | `ARGUS_CAPTURE_DATA_LEN` | `-U <bytes>` | Number of user/application payload bytes to capture (`ARGUS_DATA_DSR` — see `docs/data-model.md` §4). **Data-sensitivity implication: nonzero here means raw payload bytes, not just metadata, are captured.** |
 | `ARGUS_ENCAPS_CAPTURE` | none | Capture encapsulation headers for debugging unknown tunnel types. Default `no`. |
@@ -165,6 +167,30 @@ ordinary Metric DSR continues to count physical packets and bytes without PRP co
 PRP supervision frames (post-VLAN EtherType `0x88fb`) use the Network DSR and are emitted independently of
 the MAC option. Enable `ARGUS_CAPTURE_FULL_CONTROL_DATA=yes` / `-C` when the bounded supervision metadata
 must be accompanied by the captured supervision payload in the existing User Data DSR.
+
+#### Endpoint locality
+
+```ini
+ARGUS_GENERATE_LOCALITY=yes
+ARGUS_INTERFACE_ADDRESS=en0,192.0.2.10/24
+ARGUS_INTERFACE_ADDRESS=en0,2001:db8:1::10/64
+```
+
+For each endpoint, an assigned address scores **0**, another address on an assigned
+subnet scores **1**, and any other address scores **2**. No assignment for that
+family means `2,2`; disabling labeling omits the DSR entirely. Specify a **host
+address and prefix**, retaining host bits. `/32` and `/128` match only the host.
+Live assignments (including aliases) take precedence over configured addresses
+for the same interface and family. `ind:` sources are separate; `bond:` and
+`dup:` use the union of their members' effective assignments.
+
+Labels use the assignments in effect when each report is generated. Live
+inventory updates use interface notifications where available and
+`ARGUS_INTERFACE_SCAN_INTERVAL` for fallback scans. For `-r`, use the exact input
+path as the source name (without the `sflow:` or `cisco:` mode prefix). For a
+live sFlow listener use its full `sflow://...` input name. Explicit assignments
+on an import input apply to all its exporters; neither imports nor file replay
+inherit addresses from the collector host. `-X` resets both settings.
 
 ### Output
 

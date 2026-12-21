@@ -84,6 +84,7 @@ argus/ArgusGre.c
 argus/ArgusL2TP.c
 argus/ArgusIfnam.c
 argus/ArgusInterfaceStatus.c
+argus/ArgusLocality.c
 argus/ArgusGeneve.c
 common/argus_util.c
 common/argus_code.c

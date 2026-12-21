@@ -348,6 +348,10 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
    src->ArgusInterface[0].ArgusDevice = ArgusCloneDevice(input_device);
    device = src->ArgusInterface[0].ArgusDevice;
    device->src = src;
+   /* Samples describe a remote observation point. Only an explicit
+    * assignment on this input may contribute to the exporter's locality. */
+   if (src->ArgusGenerateLocality)
+      ArgusRefreshLocalAddresses(src, NULL);
    /*
     * Keep src->mode cleared so sampled inner UDP packets are modeled normally
     * rather than re-entering ArgusParseSflowRecord() via ArgusApp.c.
@@ -467,6 +471,7 @@ ArgusFreeSflowExporter(struct ArgusSourceStruct *src)
 
    if (src->ArgusInputFilter != NULL)
       free(src->ArgusInputFilter);
+   ArgusFreeLocalAddresses(&src->ArgusLocalAddresses);
    if (src->ArgusDeviceList != NULL)
       ArgusDeleteList(src->ArgusDeviceList, ARGUS_DEVICE_LIST);
 

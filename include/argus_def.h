@@ -320,7 +320,7 @@ extern "C" {
  
 /* Argus Record Data Specific Record (DSR) Types */
 
-#define ARGUSMAXDSRTYPE				26
+#define ARGUSMAXDSRTYPE				27
 
 /* Argus Data Specific Record (DSR) Formats
       There are two types of DSR, 1) a Type Value (TV) record
@@ -1911,6 +1911,12 @@ extern "C" {
 /* Argus Context DSR Type */
 #define ARGUS_CONTEXT_DSR               0x52
 #define ARGUS_CONTEXT_INDEX             25
+
+/* Netspatial locality: wire type shared with the labeler; slot is sensor-private. */
+#define ARGUS_LOCAL_DSR                 0x6A
+#define ARGUS_LOCAL_INDEX               26
+#define ARGUS_SRC_LOCAL                 0x01
+#define ARGUS_DST_LOCAL                 0x02
 
 /*
     0                   1                   2                   3

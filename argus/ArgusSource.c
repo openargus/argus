@@ -181,6 +181,7 @@ ArgusCloneSource(struct ArgusSourceStruct *src)
    retn->ArgusPcapBufSize = src->ArgusPcapBufSize;
    retn->ArgusPcapDispatchNum = src->ArgusPcapDispatchNum;
    retn->ArgusInterfaceScanInterval = src->ArgusInterfaceScanInterval;
+   retn->ArgusGenerateLocality = src->ArgusGenerateLocality;
    retn->ArgusSflowExporterLimit = src->ArgusSflowExporterLimit;
 
    if (src->ArgusDeviceList) {
@@ -489,20 +490,25 @@ ArgusOpenInterface(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *devi
          device = inf->ArgusDevice;
       else
          return retn;
+   } else {
+      /* Set once at open. The inventory manager can read it while a worker
+       * reopens the same device by passing NULL. */
+      inf->ArgusDevice = device;
    }
 
    switch (device->mode) {
       case ARGUS_SFLOW_DATA_SOURCE: {
 
-         inf->ArgusDevice = device;
 #if defined(ARGUS_NANOSECONDS)
          src->timeStampType = ARGUS_TYPE_UTC_NANOSECONDS;
 #else
          src->timeStampType = ARGUS_TYPE_UTC_MICROSECONDS;
 #endif
-         inf->hostname = device->name;
          inf->mode = device->mode;
-         hostname = inf->hostname;
+         /* Parse a scratch copy: device->name is the locality configuration key. */
+         char *spec = strdup(device->name);
+         if (!spec) ArgusLog(LOG_ERR, "%s: out of memory", __func__);
+         hostname = spec;
 
          while ((sptr = strtok_r(hostname, " ", &saveptr)) != NULL) {
             tptr = sptr;
@@ -648,8 +654,9 @@ ArgusOpenInterface(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *devi
          }
 
          inf->portnum = portnum;
-         inf->servname = strdup(servname);
-         inf->hostname = strdup(hptr);
+         inf->servname = servname ? strdup(servname) : NULL;
+         inf->hostname = hptr ? strdup(hptr) : NULL;
+         free(spec);
 
          if ((inf->ArgusReadBuffer = (u_char *)ArgusCalloc (1, ARGUS_MAX_STREAM)) == NULL)
             ArgusLog (LOG_ERR, "ArgusCalloc error %s", strerror(errno));
@@ -680,7 +687,6 @@ ArgusOpenInterface(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *devi
          if ((errbuf = (char *) ArgusMalloc (PCAP_ERRBUF_SIZE+1)) == NULL)
             ArgusLog (LOG_ERR, "%s: ArgusMalloc %s\n", __func__, strerror(errno));
 
-         inf->ArgusDevice = device;
          src->timeStampType = ARGUS_TYPE_UTC_MICROSECONDS;
 
          if ((inf->ArgusPd = pcap_create(device->name, errbuf)) != NULL) {
@@ -877,6 +883,7 @@ ArgusInitSource (struct ArgusSourceStruct *src)
             ArgusLog(LOG_ERR, "Too many interfaces (maximum %d)", ARGUS_MAXINTERFACE);
          bzero ((char *)&src->ArgusInterface[src->ArgusInterfaces], sizeof(src->ArgusInterface[0]));
 
+         int first = src->ArgusInterfaces;
          switch (device->type) {
             case ARGUS_LIVE_DEVICE:
                /* ArgusOpenDevice advances the count for each group member. */
@@ -888,6 +895,8 @@ ArgusInitSource (struct ArgusSourceStruct *src)
                                                                  &src->ArgusInterface[src->ArgusInterfaces]);
                break;
          }
+         for (int j = first; j < src->ArgusInterfaces; j++)
+            src->ArgusInterface[j].ArgusLocalityGroup = first;
       }
 #if defined(ARGUS_THREADS)
       pthread_mutex_unlock(&src->ArgusDeviceList->lock);
@@ -895,6 +904,8 @@ ArgusInitSource (struct ArgusSourceStruct *src)
    }
 
    if (src->ArgusInterfaces > 0) {
+      if (src->ArgusGenerateLocality)
+         ArgusRefreshLocalAddresses(src, ArgusSourceTask->ArgusInventory.devices);
       cmdbuf = ArgusCopyArgv(&src->ArgusArgv[src->ArgusOptind]);
 
       if (cmdbuf) {
@@ -1082,6 +1093,8 @@ ArgusCloseOneSource(struct ArgusSourceStruct *src)
          src->ArgusModel = NULL;
       }
 
+      ArgusFreeLocalAddresses(&src->ArgusLocalAddresses);
+      ArgusFreeLocalAddresses(&src->ArgusLocalConfig);
       src->status |= ARGUS_SHUTDOWN;
 
 #if defined(ARGUS_THREADS)
@@ -4919,6 +4932,8 @@ ArgusRefreshInterfaces(struct ArgusSourceManager *manager)
    pthread_mutex_lock(&task->lock);
    for (unsigned int i = 0; i < manager->count; i++) {
       struct ArgusSourceStruct *src = task->srcs[i];
+      if (src->ArgusGenerateLocality)
+         ArgusRefreshLocalAddresses(src, next.devices);
       if (!src->ArgusManagedInterface) continue;
       pcap_if_t *d = next.devices;
       while (d && strcmp(src->ArgusDeviceStr, d->name)) d = d->next;
@@ -5002,9 +5017,10 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
 
 #ifdef ARGUS_THREADS
    struct ArgusSourceManager manager = { .task = task };
-   int monitor = -1, refresh = task->ArgusMonitorAll, inventory_valid = 0;
+   int watch = task->ArgusMonitorAll || (task->ArgusGenerateLocality && !task->ArgusRfileList);
+   int monitor = -1, refresh = watch, inventory_valid = 0;
    time_t next_scan = 0;
-   if (task->ArgusMonitorAll) {
+   if (watch) {
       /* Subscribe first: changes during startup are queued by the kernel. */
       monitor = ArgusOpenInterfaceMonitor();
       if (monitor < 0)
@@ -5019,7 +5035,7 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
    int startup = 1;
    while (!ArgusShutDownFlag && !(task->status & ARGUS_SHUTDOWN)) {
       time_t now = time(NULL);
-      if (task->ArgusMonitorAll && (refresh || (next_scan && now >= next_scan))) {
+      if (watch && (refresh || (next_scan && now >= next_scan))) {
          int failed = ArgusRefreshInterfaces(&manager);
          next_scan = (failed || monitor < 0) ? now + task->ArgusInterfaceScanInterval : 0;
          inventory_valid = !failed;
@@ -5027,7 +5043,7 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
       }
       int removed = ArgusReapSources(&manager);
       if (task->status & ARGUS_SHUTDOWN) break;
-      if (inventory_valid && (refresh || removed))
+      if (task->ArgusMonitorAll && inventory_valid && (refresh || removed))
          ArgusAddDiscoveredInterfaces(&manager);
       refresh = 0;
       if (startup) {
@@ -5760,6 +5776,19 @@ ArgusGetInterfaceStatus (struct ArgusSourceStruct *src)
    if (ArgusShutDownFlag)
       return;
 
+#ifndef ARGUS_THREADS
+   if (src && src->ArgusGenerateLocality && !src->ArgusReadingOffLine &&
+       time(NULL) >= src->ArgusNextLocalityScan) {
+      struct ArgusInterfaceList list;
+      char error[PCAP_ERRBUF_SIZE];
+      if (argus_findalldevs(&list, error) == 0) {
+         ArgusRefreshLocalAddresses(src, list.devices);
+         argus_freealldevs(&list);
+      } else
+         ArgusLog(LOG_WARNING, "%s: %s", __func__, error);
+      src->ArgusNextLocalityScan = time(NULL) + src->ArgusInterfaceScanInterval;
+   }
+#endif
 #if defined(PCAP_IF_UP) && !defined(CYGWIN)
    if (src && src->ArgusManagedInterface) {
       struct ArgusInterfaceStruct *inf = &src->ArgusInterface[0];

@@ -987,6 +987,13 @@ ArgusHtoN (struct ArgusRecord *argus)
                      actor->keyStroke.dst.n_strokes  = htonl(actor->keyStroke.dst.n_strokes);
                      break;
                   }
+                  case ARGUS_LOCAL_DSR: {
+                     struct ArgusNetspatialStruct *local = (void *)dsr;
+                     local->status = htons(local->status);
+                     local->sorg = htons(local->sorg);
+                     local->dorg = htons(local->dorg);
+                     break;
+                  }
                   case ARGUS_CONTEXT_DSR: {
                      struct ArgusContextStruct *context = (struct ArgusContextStruct *) dsr;
                      context->ctime.tv_sec  = htonl(context->ctime.tv_sec);

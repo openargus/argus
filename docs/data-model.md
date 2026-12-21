@@ -14,9 +14,9 @@ first — nearly every protocol parser in `argus/Argus*.c` ultimately populates 
 programs, but the two do not populate the same subset of it.** This is a deliberate architectural split,
 not an inconsistency:
 
-- **The sensor** (`argus` daemon, this repo) can only produce DSRs that are derivable from packet content
-  or packet dynamics as observed at capture time — addresses, ports, protocol fields, TCP state, timing,
-  jitter, MPLS/VLAN/tunnel headers, etc. It has no access to external context (routing tables, DNS,
+- **The sensor** (`argus` daemon, this repo) produces DSRs from packet content,
+  packet dynamics and its capture source. Optional endpoint locality uses that source's interface
+  addresses and prefixes. The sensor does not query external context (routing tables, DNS,
   geolocation databases, other flow records) at the moment it emits a record.
 - **The clients** (`argus-clients` repo — `radium`, `racluster`, `ralabel`, `radns`, `rahisto`, etc.)
   operate on already-emitted flow records, often streams of them, and can therefore add DSRs that require
@@ -181,7 +181,7 @@ The in-memory, fully-parsed representation of one flow is `struct ArgusRecordStr
 (`include/argus_out.h:1061`), which contains a fixed-size array of DSR pointers:
 
 ```c
-#define ARGUSMAXDSRTYPE   26          // argus_def.h:322
+#define ARGUSMAXDSRTYPE   27
 
 struct ArgusRecordStruct {
    struct ArgusQueueHeader qhdr;
@@ -294,6 +294,14 @@ document for why the split exists.
 | 23 | `ARGUS_GRE_DSR` | `0x41` | `ArgusGreStruct` | **Sensor** | GRE flags/proto + inner flow |
 | 24 | `ARGUS_GENEVE_DSR` | `0x45` | `ArgusGeneveStruct` | **Sensor** | Geneve VNI/options + inner flow |
 | 25 | `ARGUS_CONTEXT_DSR` | `0x52` | `ArgusContextStruct` | **Sensor** | Persistent flow creation timestamp (`ctime`, sticky across status-window resets; see §4.3) |
+| 26 | `ARGUS_LOCAL_DSR` | `0x6A` | `ArgusNetspatialStruct` | **Sensor or client labeler** | Optional endpoint locality in report direction. Clients decode the type into their own slot 23. |
+
+The sensor's locality DSR is 12 bytes: `6a 00 03 03`, a zero 16-bit `status`,
+one byte each for `sloc` and `dloc`, and zero 16-bit `sorg` and `dorg`. Both
+qualifier bits are present even for a zero score. Scores apply to the reported
+endpoints after resolving a reversed flow key, like directional counters.
+For example `6a 00 03 03 00 00 00 01 00 00 00 00` means interface source,
+on-subnet destination. See [endpoint locality](configuration.md#endpoint-locality).
 
 **sFlow source IDs (Transport DSR, index 0):** The address is the IPv4 or IPv6 agent address
 from the sFlow datagram. With the `ARGUS_SFLOW_SUBAGENT` subtype bit (`0x04`) and the

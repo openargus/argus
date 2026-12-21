@@ -315,6 +315,7 @@ struct ArgusInterfaceStruct {
    struct ifreq ifr;
 
    unsigned int ArgusLocalNet, ArgusNetMask;
+   unsigned int ArgusLocalityGroup; /* first capture index of this logical source */
 
    int ArgusReadDone, ArgusBufferLen;
    unsigned char *ArgusReadBuffer, *ArgusConvBuffer;
@@ -815,6 +816,11 @@ struct ArgusSourceStruct {
    time_t ArgusNextOpen;
    char *ArgusAllDlt, *ArgusAllSrcid;
    struct ArgusInterfaceList ArgusInventory;
+   int ArgusGenerateLocality;
+#ifndef ARGUS_THREADS
+   time_t ArgusNextLocalityScan;
+#endif
+   struct ArgusLocalAddress *ArgusLocalConfig, *ArgusLocalAddresses;
 
    struct timeval ArgusStartTime, ArgusEndTime, lasttime;
 
@@ -871,6 +877,10 @@ struct ArgusSourceStruct {
 
 
 int setArgusListInterfaces (struct ArgusSourceStruct *, int);
+int ArgusParseLocalAddress(struct ArgusSourceStruct *, char *);
+void ArgusFreeLocalAddresses(struct ArgusLocalAddress **);
+void ArgusRefreshLocalAddresses(struct ArgusSourceStruct *, const pcap_if_t *);
+int ArgusRecordLocality(struct ArgusSourceStruct *, int, int, struct ArgusRecordStruct *);
 unsigned int ArgusCollectSourceCounters(struct ArgusSourceStruct *, struct ArgusSourceCounters *);
 void ArgusCountPacket(struct ArgusInterfaceStruct *, unsigned int);
 void setArgusSflowExporterLimit (struct ArgusSourceStruct *, int);

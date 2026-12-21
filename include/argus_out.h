@@ -792,6 +792,13 @@ struct ArgusContextStruct {
    struct ArgusTime ctime;
 };
 
+struct ArgusNetspatialStruct {
+   struct ArgusDSRHeader hdr;
+   uint16_t status;
+   int8_t sloc, dloc;
+   uint16_t sorg, dorg;
+};
+
 struct ArgusServiceStruct {
    struct ArgusDSRHeader hdr;
    char name[16];
@@ -1138,6 +1145,7 @@ struct ArgusRecordStruct {
    float pcr, sploss, dploss;
    long long offset;
 
+   struct ArgusNetspatialStruct local; /* calculated at report time */
    struct ArgusCanonRecord canon;
 };
 
