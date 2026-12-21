@@ -1460,6 +1460,8 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                               setArgusID (ArgusSourceTask, optarg, slen, ARGUS_TYPE_STRING);
 
                            } else {
+                              /* ArgusParseSourceID copies the expanded value before returning. */
+                              char buf[128];
                               if (optarg && (*optarg == '`')) {
                                  char *ptr = NULL;
                                  char *tptr = strchr((optarg + 1), '`');
@@ -1475,7 +1477,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                     *tptr = '\0';
                                     if (!(strcmp (optarg, "hostname"))) {
                                        if ((fd = popen("hostname", "r")) != NULL) {
-                                          char buf[128], *sptr;
+                                          char *sptr;
                                           ptr = NULL;
                                           clearerr(fd);
                                           while ((ptr == NULL) && !(feof(fd)))
@@ -1496,7 +1498,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                           else
                                              snprintf(buf, sizeof(buf), "\"%s\"",  ptr);
 
-                                          optarg = strdup(buf);
+                                          optarg = buf;
 
                                        } else
                                           ArgusLog (LOG_ERR, "ArgusParseResourceFile(%s) System error: popen() %s\n", file, strerror(errno));
@@ -1506,20 +1508,19 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                        uuid_t id;
                                        struct timespec ts = {0,0};
                                        if (gethostuuid(id, &ts) == 0) {
-                                          char buf[128], sbuf[64];
+                                          char sbuf[64];
                                           uuid_unparse(id, sbuf);
 
                                           if (appendInf)
                                              snprintf(buf, sizeof(buf), "%s/inf", sbuf);
                                           else
                                              snprintf(buf, sizeof(buf), "%s", sbuf);
-                                          optarg = strdup(buf);
+                                          optarg = buf;
                                        } else
                                           ArgusLog (LOG_ERR, "ArgusParseResourceFile(%s) System error: gethostuuid() %s\n", file, strerror(errno));
 #else
 # ifdef HAVE_MACHINE_ID
                                        char uuidstr[64];
-                                       char buf[128];
 
                                        bzero(uuidstr, 64);
                                        if (__linux_get_machine_id_uuid(uuidstr, 37) == 0) {
@@ -1527,7 +1528,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                              snprintf(buf, sizeof(buf), "%s/inf", uuidstr);
                                           else
                                              snprintf(buf, sizeof(buf), "%s", uuidstr);
-                                          optarg = strdup(buf);
+                                          optarg = buf;
                                        } else {
                                           ArgusLog(LOG_ERR, "%s(%s) unable to "
                                                    "read system UUID\n",
@@ -1536,14 +1537,13 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
 #else
 #  ifdef CYGWIN
                                        char uuidstr[64];
-                                       char buf[128];
 
                                        if (__wmic_get_uuid(uuidstr, 37) == 0) {
                                           if (appendInf)
                                              snprintf(buf, sizeof(buf), "%s/inf", uuidstr);
                                           else
                                              snprintf(buf, sizeof(buf), "%s", uuidstr);
-                                          optarg = strdup(buf);
+                                          optarg = buf;
                                        } else {
                                           ArgusLog(LOG_ERR, "%s(%s) unable to " "read system UUID\n", __func__, file);
                                        }

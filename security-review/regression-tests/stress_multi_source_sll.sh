@@ -112,12 +112,14 @@ fi
 
 echo "Running $ITERATIONS iterations of an $(echo $SLL_FIXTURES | wc -w | tr -d ' ')-source concurrent SLL playback..."
 
+# Exercise monitor ID expansion under LeakSanitizer without loading /etc/argus.conf.
+echo 'ARGUS_MONITOR_ID=`hostname`' >"$BUILD_DIR/stress.conf" || exit 2
 crash_count=0
 for i in $(seq 1 "$ITERATIONS"); do
    OUT="$(mktemp -t argus_regress_stress_out.XXXXXX)"
    LOG="$(mktemp -t argus_regress_stress_log.XXXXXX)"
 
-   HOME=/tmp "$ASAN_ARGUS" -r $SLL_FIXTURES -w "$OUT" -P 0 -D 0 >"$LOG" 2>&1
+   HOME=/tmp "$ASAN_ARGUS" -F "$BUILD_DIR/stress.conf" -r $SLL_FIXTURES -w "$OUT" -P 0 -D 0 >"$LOG" 2>&1
    RC=$?
 
    if [ "$RC" -ne 0 ] || grep -qE "ERROR: AddressSanitizer|ERROR: UndefinedBehaviorSanitizer|runtime error:|SUMMARY: (Address|Undefined)Sanitizer" "$LOG"; then
