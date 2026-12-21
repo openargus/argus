@@ -59,11 +59,18 @@ The Argus can be configured to support a large number of
 flow types.  The Argus can provide either type, i.e.
 uni-directional or bi-directional flow tracking and
 the flow can be further defined by specifying the key.
-Select CLASSIC_5_TUPLE, LAYER_2_MATRIX or LAYER_3_MATRIX as the base.
-Optional modifiers are LAYER_2, LOCAL_MPLS, COMPLETE_MPLS and VLAN.
-Separate terms with spaces or a plus sign.
-If the base is omitted, Argus uses CLASSIC_5_TUPLE.
-For example, VLAN alone means CLASSIC_5_TUPLE+VLAN.
+Omitting ARGUS_FLOW_KEY selects CLASSIC_5_TUPLE.
+Each explicit definition requires exactly one base: CLASSIC_5_TUPLE,
+LAYER_2_MATRIX or LAYER_3_MATRIX.
+Any base can include VLAN and at most one of LOCAL_MPLS and COMPLETE_MPLS.
+Both MPLS names currently use only the first label stack entry.
+LAYER_2 can extend CLASSIC_5_TUPLE or LAYER_3_MATRIX.
+.PP
+Use complete, case-insensitive names in any order.
+Separate terms with whitespace or a plus sign.
+Missing, unknown, repeated or conflicting terms stop startup.
+For example, replace VLAN alone with CLASSIC_5_TUPLE+VLAN to track
+individual conversations by VLAN.
 
 There is no commandline equivalent.
 

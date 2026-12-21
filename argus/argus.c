@@ -323,6 +323,61 @@ ArgusConfigInteger(const char *name, const char *value, int min, int max)
    return ArgusConfigIntegerBase(name, value, min, max, 10);
 }
 
+static unsigned int
+ArgusConfigFlowKey(const char *file, int line, const char *value)
+{
+   static const struct {
+      const char *name;
+      unsigned int flag;
+   } terms[] = {
+      { "CLASSIC_5_TUPLE", ARGUS_FLOW_KEY_CLASSIC5TUPLE },
+      { "LAYER_2_MATRIX",  ARGUS_FLOW_KEY_LAYER_2_MATRIX },
+      { "LAYER_3_MATRIX",  ARGUS_FLOW_KEY_LAYER_3_MATRIX },
+      { "LAYER_2",         ARGUS_FLOW_KEY_LAYER_2 },
+      { "VLAN",            ARGUS_FLOW_KEY_VLAN },
+      { "LOCAL_MPLS",      ARGUS_FLOW_KEY_LOCAL_MPLS },
+      { "COMPLETE_MPLS",   ARGUS_FLOW_KEY_COMPLETE_MPLS }
+   };
+   unsigned int key = 0, base;
+   const char *p = value;
+
+   /* Whitespace can separate terms or surround a single '+'. */
+   for (;;) {
+      unsigned int flag = 0;
+      p += strspn(p, " \t");
+      size_t len = strcspn(p, " \t+");
+      if (!len)
+         ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_KEY: missing term in '%s'", file, line, value);
+      for (size_t i = 0; i < sizeof(terms) / sizeof(terms[0]); i++) {
+         if (strlen(terms[i].name) == len && !strncasecmp(p, terms[i].name, len)) {
+            flag = terms[i].flag;
+            break;
+         }
+      }
+      if (!flag)
+         ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_KEY: unknown term '%.*s'", file, line, (int)len, p);
+      if (key & flag)
+         ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_KEY: repeated term '%.*s'", file, line, (int)len, p);
+      key |= flag;
+      p += len;
+      p += strspn(p, " \t");
+      if (!*p)
+         break;
+      if (*p == '+')
+         p++;
+   }
+
+   base = key & (ARGUS_FLOW_KEY_CLASSIC5TUPLE | ARGUS_FLOW_KEY_LAYER_2_MATRIX | ARGUS_FLOW_KEY_LAYER_3_MATRIX);
+   if (!base || (base & (base - 1)))
+      ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_KEY: '%s' requires exactly one base: "
+               "CLASSIC_5_TUPLE, LAYER_2_MATRIX or LAYER_3_MATRIX", file, line, value);
+   if (base == ARGUS_FLOW_KEY_LAYER_2_MATRIX && (key & ARGUS_FLOW_KEY_LAYER_2))
+      ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_KEY: LAYER_2_MATRIX already includes LAYER_2", file, line);
+   if ((key & ARGUS_FLOW_KEY_LOCAL_MPLS) && (key & ARGUS_FLOW_KEY_COMPLETE_MPLS))
+      ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_KEY: choose only one of LOCAL_MPLS and COMPLETE_MPLS", file, line);
+   return key;
+}
+
 static int
 ArgusBufferSize(const char *value)
 {
@@ -1839,46 +1894,15 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                               setArgusFlowType (model, ARGUS_BIDIRECTIONAL);
                            break;
 
-                        case ARGUS_FLOW_KEY: {
-                           char *tok = NULL, *saveptr = NULL;
-
-                           model->ArgusFlowKey = 0;
-
-                           while ((tok = strtok_r(optarg, " +\t", &saveptr)) != NULL) {
-                              if (!(strncasecmp(tok, "CLASSIC_5_TUPLE", 14)))
-                                 setArgusFlowKey (model, ARGUS_FLOW_KEY_CLASSIC5TUPLE);
-                              else
-                              if (!(strncasecmp(tok, "LAYER_2", 10)))
-                                 setArgusFlowKey (model, ARGUS_FLOW_KEY_LAYER_2);
-                              else
-                              if (!(strncasecmp(tok, "LOCAL_MPLS", 10)))
-                                 setArgusFlowKey (model, ARGUS_FLOW_KEY_LOCAL_MPLS);
-                              else
-                              if (!(strncasecmp(tok, "COMPLETE_MPLS", 10)))
-                                 setArgusFlowKey (model, ARGUS_FLOW_KEY_COMPLETE_MPLS);
-                              else
-                              if (!(strncasecmp(tok, "VLAN", 4)))
-                                 setArgusFlowKey (model, ARGUS_FLOW_KEY_VLAN);
-                              else
-                              if (!(strncasecmp(tok, "LAYER_2_MATRIX", 14)))
-                                 setArgusFlowKey (model, ARGUS_FLOW_KEY_LAYER_2_MATRIX);
-                              else
-                              if (!(strncasecmp(tok, "LAYER_3_MATRIX", 14)))
-                                 setArgusFlowKey (model, ARGUS_FLOW_KEY_LAYER_3_MATRIX);
-                              else
-                                 ArgusLog(LOG_ERR, "%s:%d: unknown flow key %s", file, linenum, tok);
-
-                              optarg = NULL;
+                        case ARGUS_FLOW_KEY:
+                           if (quoted) {
+                              const char *tail = qptr + strspn(qptr, " \t\r\n");
+                              if (*tail && (tail == qptr || strncmp(tail, "//", 2)))
+                                 ArgusLog(LOG_ERR, "%s:%d: ARGUS_FLOW_KEY: unexpected text after closing quote",
+                                          file, linenum);
                            }
-                           if (!model->ArgusFlowKey)
-                              ArgusLog(LOG_ERR, "%s:%d: missing flow key", file, linenum);
-                           /* Modifiers extend a base descriptor, even when listed first. */
-                           if (!(model->ArgusFlowKey & (ARGUS_FLOW_KEY_CLASSIC5TUPLE |
-                                                       ARGUS_FLOW_KEY_LAYER_2_MATRIX |
-                                                       ARGUS_FLOW_KEY_LAYER_3_MATRIX)))
-                              setArgusFlowKey(model, ARGUS_FLOW_KEY_CLASSIC5TUPLE);
+                           model->ArgusFlowKey = ArgusConfigFlowKey(file, linenum, optarg);
                            break;
-                        }
 
                         case ARGUS_CAPTURE_FULL_CONTROL_DATA:
                            if (!(strncasecmp(optarg, "yes", 3))) {

@@ -204,26 +204,33 @@ with tempfile.TemporaryDirectory() as tmp:
     print('PASS: -f resumes a growing capture without skipping or repeating packets')
 
     # Two UDP tuples between the same endpoints, each with a reverse packet.
-    # A modifier alone must use the classic base, while a matrix groups ports.
-    def keyed_flows(key, encapsulation):
-        conf.write_text(f'ARGUS_FLOW_KEY={key}\n')
+    # An explicit classic base keeps both tuples; matrix bases group ports.
+    def keyed_flows(key, encapsulation, second_encapsulation=None, reset=False):
+        conf.write_text(f'ARGUS_FLOW_KEY={key}\n' if key else '')
         frames = bytearray(header)
         for tick, (port, reverse) in enumerate(((12000, False), (12000, True),
                                                 (12001, False), (12001, True))):
             mac = ethernet[6:12] + ethernet[:6] if reverse else ethernet[:12]
             addresses = ip[16:] + ip[12:16] if reverse else ip[12:]
             ports = (9000, port) if reverse else (port, 9000)
-            frame = mac + bytes.fromhex(encapsulation) + ip[:12] + addresses + struct.pack('!4H', *ports, 8, 0)
+            encap = second_encapsulation if port == 12001 and second_encapsulation else encapsulation
+            frame = mac + bytes.fromhex(encap) + ip[:12] + addresses + struct.pack('!4H', *ports, 8, 0)
             frames.extend(struct.pack('<4I', 1000, tick, len(frame), len(frame)) + frame)
         capture.write_bytes(frames)
-        data = subprocess.check_output(command + ['-H', '16'], timeout=5)
+        args = command.copy()
+        if reset:
+            args.insert(args.index('-F') + 2, '-X')
+        data = subprocess.check_output(args + ['-H', '16'], timeout=5)
         return [(fields[2], fields[0x10][4:]) for fields in flows(data)]
 
+    classic = keyed_flows('CLASSIC_5_TUPLE', '0800')
+    assert keyed_flows(None, '0800') == classic
+    assert keyed_flows('LAYER_3_MATRIX', '0800', reset=True) == classic
     for key, encap in [('VLAN', '810000070800'), ('LAYER_2', '0800'),
                        ('VLAN+LAYER_2', '810000070800'), ('LOCAL_MPLS', '884700007140'),
                        ('COMPLETE_MPLS', '884700007140')]:
-        observed = keyed_flows(key, encap)
-        assert observed == keyed_flows('CLASSIC_5_TUPLE+' + key, encap), key
+        observed = keyed_flows('CLASSIC_5_TUPLE+' + key, encap)
+        assert observed == keyed_flows(f'"{key.lower()}  +  classic_5_tuple" // key', encap), key
         assert sorted(struct.unpack_from('!H', flow, 14)[0] for flow, _ in observed) == [12000, 12001], key
         size = 40 + len(bytes.fromhex(encap))
         assert all(metric == bytes([1, size, 1, size]) for _, metric in observed), key
@@ -232,7 +239,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert metric == bytes([2, 84, 2, 84]), key
         (_, metric), = keyed_flows('VLAN+' + key, '810000070800')
         assert metric == bytes([2, 92, 2, 92]), key
-    print('PASS: modifier-only keys retain classic bidirectional flows and matrix keys group ports')
+        # Moving the second conversation to another VLAN must split the matrix.
+        split = keyed_flows(key + '+VLAN', '810000070800', '810000080800')
+        assert [metric for _, metric in split] == [bytes([1, 46, 1, 46])] * 2, key
+    replacement = 'LAYER_3_MATRIX\nARGUS_FLOW_KEY=VLAN\tCLASSIC_5_TUPLE'
+    assert keyed_flows(replacement, '810000070800') == keyed_flows('CLASSIC_5_TUPLE+VLAN', '810000070800')
+    print('PASS: explicit classic and matrix keys preserve grouping regardless of term order')
 
     # Exercise both sizes of the private flow allocation and the v5 Behavior DSR.
     with capture.open('wb') as out:

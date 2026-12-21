@@ -8,6 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 run_sensor_fixture sensor_configuration "$tmp"
 
 python3 - <<'PY'
+from itertools import combinations, product
 from pathlib import Path
 import struct
 import subprocess
@@ -21,6 +22,37 @@ def run(config, *args):
             ['bin/argus', '-X', '-F', str(path), '-H', '16', '-P', '0', '-M', '0',
              *args, '-r', 'security-review/regression-tests/fixtures/lsp-ping-timestamp.pcap',
              '-w', '-'], capture_output=True, timeout=5)
+
+def reject_key(value):
+    p = run(f'# flow model\nARGUS_FLOW_KEY={value}')
+    assert p.returncode == 1 and not p.stdout, (value, p.returncode, p.stderr)
+    assert b'argus.conf:2: ARGUS_FLOW_KEY' in p.stderr, (value, p.stderr)
+
+# Check all subsets against the supported combinations, including the empty set.
+bases = ('CLASSIC_5_TUPLE', 'LAYER_2_MATRIX', 'LAYER_3_MATRIX')
+terms = bases + ('VLAN', 'LAYER_2', 'LOCAL_MPLS', 'COMPLETE_MPLS')
+allowed = set()
+for base in bases:
+    layer2 = ('',) if base == 'LAYER_2_MATRIX' else ('', 'LAYER_2')
+    for modifiers in product(('', 'VLAN'), layer2, ('', 'LOCAL_MPLS', 'COMPLETE_MPLS')):
+        allowed.add((base,) + tuple(filter(None, modifiers)))
+for count in range(len(terms) + 1):
+    for parts in combinations(terms, count):
+        value = '+'.join(parts)
+        if parts in allowed:
+            p = run(f'ARGUS_FLOW_KEY={value}')
+            assert p.returncode == 0 and p.stdout, (value, p.stderr)
+        else:
+            reject_key(value)
+
+for value in ('""', '"  "', '+CLASSIC_5_TUPLE', 'CLASSIC_5_TUPLE+',
+              'CLASSIC_5_TUPLE++VLAN', 'CLASSIC_5_TUPLE + + VLAN',
+              'CLASSIC_5_TUPL', 'LAYER_3_MATRIX_OTHER', 'CLASSIC_5_TUPLE+VLANx',
+              'CLASSIC_5_TUPLE+LOCAL_MPLSX', 'CLASSIC_5_TUPLE+UNKNOWN',
+              'CLASSIC_5_TUPLE+classic_5_tuple', 'VLAN+LAYER_3_MATRIX+vlan',
+              '"CLASSIC_5_TUPLE"+VLAN', 'VLAN+LAYER_2+LAYER_2_MATRIX'):
+    reject_key(value)
+print('PASS: explicit flow keys require one compatible base and complete, distinct terms')
 
 for proto in ('IP', 'TCP', 'ICMP', 'IGMP', 'FRAG', 'ARP', 'OTHER'):
     name = f'ARGUS_{proto}_TIMEOUT'

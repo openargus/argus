@@ -43,7 +43,11 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 
 ### Sensor Performance & Replay
 
-- Modifier-only `ARGUS_FLOW_KEY` settings use the classic five-tuple as their base. Explicit matrix keys retain their grouping.
+- **Configuration change:** Each `ARGUS_FLOW_KEY` must name exactly one base.
+  Replace modifier-only settings such as `VLAN` with `CLASSIC_5_TUPLE+VLAN`
+  to retain the earlier RC's implicit five-tuple grouping. Invalid definitions
+  stop startup. Omitting the directive still selects `CLASSIC_5_TUPLE`.
+  See [supported combinations](docs/configuration.md#flow-model).
 - IPv6 `LAYER_3_MATRIX` records now carry the captured address pair. Previously,
   unrelated IPv6 pairs could be merged under `::,::`, losing their identity and
   preventing correct locality scores. Existing records cannot recover the lost addresses.

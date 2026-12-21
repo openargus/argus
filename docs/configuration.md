@@ -109,13 +109,26 @@ that way.
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_FLOW_TYPE` | none | `Uni` or `Bi` (case-insensitive prefix match — `"Uni..."` / `"Bi..."`), i.e. unidirectional or bidirectional flow tracking. |
-| `ARGUS_FLOW_KEY` | none | Select a base (`CLASSIC_5_TUPLE`, `LAYER_2_MATRIX` or `LAYER_3_MATRIX`) and optional modifiers (`LAYER_2`, `LOCAL_MPLS`, `COMPLETE_MPLS`, `VLAN`). Separate terms with spaces or `+`. The default base is `CLASSIC_5_TUPLE`, so `VLAN` alone means `CLASSIC_5_TUPLE+VLAN`. |
+| `ARGUS_FLOW_KEY` | none | Defaults to `CLASSIC_5_TUPLE` when omitted. Each explicit definition requires exactly one base. See the combinations below. |
 | `ARGUS_IP_TIMEOUT`, `ARGUS_TCP_TIMEOUT`, `ARGUS_ICMP_TIMEOUT`, `ARGUS_IGMP_TIMEOUT`, `ARGUS_FRAG_TIMEOUT`, `ARGUS_ARP_TIMEOUT`, `ARGUS_OTHER_TIMEOUT` | none | Per-protocol flow-cache idle timeout in seconds. Defaults: IP 30, TCP 60, ICMP 5, IGMP 30, Frag 5, ARP 5, Other 30. Max 65534. |
 | `ARGUS_TCP_FALLOW_TIMEOUT` | none | Moves an idle TCP flow into an extended "fallow" timeout queue (instead of deleting it) when its last observed state was not LISTEN/CLOSED/CLOSING, to retain syn/synack-direction knowledge for long-lived, otherwise-quiet sessions. `0` (default) disables the feature; valid range when enabled is 1–65533 seconds. |
 | `ARGUS_HASHTABLE_SIZE` | `-H <size>` | Bucket count per flow table. Compiled default: 16,777,216. Use a positive decimal integer. |
 | `ARGUS_FLOW_CACHE_MAX_FLOWS` | none | Maximum live flow objects across all source models (default 1,000,000). Objects are allocated on demand. When full, the sensor declines new flows and continues tracking existing ones until slots are freed. |
 | `ARGUS_TRACK_DUPLICATES` / `ARGUS_DEDUP` | none | Duplicate packet detection/handling. |
 | `ARGUS_GENERATE_HASH_METRICS` | none | Export the flow hash value as a DSR (`ARGUS_FLOW_HASH_DSR` — see `docs/data-model.md`). |
+
+Choose one base: `CLASSIC_5_TUPLE`, `LAYER_2_MATRIX` or `LAYER_3_MATRIX`.
+Any base can include `VLAN` and one of `LOCAL_MPLS` or `COMPLETE_MPLS`.
+`LAYER_2` can extend the classic or layer-3 base; `LAYER_2_MATRIX` already
+includes those fields. Both MPLS names currently use the first label stack
+entry, including its control bits and TTL. Neither compares the full stack.
+
+Use complete, case-insensitive names in any order, separated by whitespace
+or `+`. For example, `CLASSIC_5_TUPLE+VLAN` keeps conversations separate
+within each VLAN, while `VLAN+LAYER_3_MATRIX` groups ports by address pair
+and VLAN. Each line replaces the previous key. A missing base (`VLAN` alone),
+conflicting or repeated terms, and empty terms such as `CLASSIC_5_TUPLE++VLAN`
+stop startup with a configuration error.
 
 Size each table for the flows active **at the same time**. Each source model, including
 each sFlow exporter, has its own table. On a 64-bit sensor the default array reserves
