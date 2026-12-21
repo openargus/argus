@@ -1,25 +1,29 @@
 # Argus 5.2.0 sensor readiness
 
-**Decision pending.** Target release before the end of 2026. The initial review
-covered `625875f` plus local changes on `argus-5.2.0.rc`. No clean candidate has
-been qualified in this record. See [V001](verification.md#v001) for scope.
+**Release on hold.** The sensor at `a7acf86` includes the fixes from
+`13ead87`. It passed the macOS acceptance cases for findings 001–004
+and matched the pre-locality memory footprint. [V010](verification.md#v010)
+identifies the clean commit. [V011](verification.md#v011) and
+[V012](verification.md#v012) cover the additional test and documentation
+changes with the same sensor sources.
 
-**Next action** Resolve or disposition [the four review findings](findings.md),
-starting with the two P1 items. Identify the candidate commit and confirm how
-CI will exercise it before recording release results.
+**Next action** Exercise real interface changes and sustained live capture
+on a dedicated sensor. The remaining Linux checks were skipped this session.
+Cross-platform evidence for 005 and 006 remains outstanding. The maintainer
+retains the release decision.
 
-| Area | State | Completion criteria and evidence |
+| Area | State | Evidence and remaining work |
 | --- | --- | --- |
-| Architecture and lifecycle | In review | Trace source, model, event and output ownership through shutdown. [V001](verification.md#v001) covers static review. |
-| Flow identity and accounting | Open | Resolve [001](findings.md#argus-520-001). Check reverse traffic, directional totals, window resets and persistent creation time. |
-| Output and concurrency | Open | Resolve [002](findings.md#argus-520-002). Check retries, multiple sources, final drain and STOP in both threading modes. |
-| Configuration compatibility | Open | Resolve [003](findings.md#argus-520-003) and [004](findings.md#argus-520-004). Check defaults, explicit files, resets and boundaries. |
-| Build coverage | Open | [V013](verification.md#v013): Linux optional features passed at `1316f3a2`; non-threaded replay failed. Matching macOS coverage outstanding. See [005](findings.md#argus-520-005). |
-| Memory and regression tests | Pending | Record suite, sanitizer and stress results, including skips and outstanding failures. |
-| v5 compatibility | Pending | Compare matched replay with `v5.0.4`. Explain differences in sensor identity, timing, counts and wire layouts. |
-| Performance | Partial | [V013](verification.md#v013) measures Linux flow creation and lookup at `1316f3a2`; matched throughput, memory and drain comparisons remain pending. |
-| Packaging and documentation | Pending | Build and install from a fresh archive. Reconcile version, release date, examples, manuals and migration notes. |
-| Client handoff | Started | Complete [sensor examples and expectations](client-handoff.md) for changed fields. Client qualification follows sensor release. |
+| Architecture and lifecycle | Partial | [V011](verification.md#v011) covers inventory and synthetic notifications. Physical interface changes and an extended live soak remain. |
+| Flow identity and accounting | Verified locally | [001](findings.md#argus-520-001), [V011](verification.md#v011) and [V012](verification.md#v012) cover modifier and matrix keys, raw IPv6 direction and 500,000 packets across all four build combinations. |
+| Output and concurrency | Verified locally | [002](findings.md#argus-520-002) passed file-limit and final drain checks. [V012](verification.md#v012) matched paced file and socket output through STOP. |
+| Configuration compatibility | Verified locally | [003](findings.md#argus-520-003), [004](findings.md#argus-520-004) and hostname expansion passed in all four [V011 builds](verification.md#v011). |
+| Build coverage | Partial | [005](findings.md#argus-520-005) needs hosted results or equivalent Linux evidence with libwrap. [V013](verification.md#v013) covers Linux SASL and libwrap on the older `1316f3a` only. |
+| Memory and regression tests | Verified locally | [V011](verification.md#v011) confirms 35/35 threaded, 34/34 alternate and 20/20 stress iterations with the new test. The 735-input replay was on [V007](verification.md#v007). |
+| v5 compatibility | Partial | [V012](verification.md#v012) matched 40,000 decoded rows. Default `ralabel` 5.0.4 correction can [swap IPv4 and IPv6 locality scores](client-handoff.md#endpoint-locality-client-release-action). |
+| Performance | Partial | [V012](verification.md#v012) confirms 157 MiB peak RSS on macOS. [006](findings.md#argus-520-006) remains open for Linux. |
+| Packaging and documentation | Partial | [V012](verification.md#v012) checks both staged RC builds. Set the final version and date at approval, then rebuild and verify the release artifact. |
+| Client handoff | Open | [Examples and expected fields](client-handoff.md) updated. Client qualification follows sensor release. |
 
 ## Release decision
 

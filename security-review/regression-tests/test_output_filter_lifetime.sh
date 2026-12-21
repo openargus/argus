@@ -7,6 +7,6 @@ trap 'rm -rf "$tmp"' EXIT
 # Only the compiler's pipe reads are substituted for fault injection.
 make -s -C common -f Makefile -f - TEST_DIR="$tmp" filter-object <<'MAKE'
 filter-object:
-	$(CC) $(CFLAGS) -Dread=fixture_filter_read -c argus_code.c -o "$(TEST_DIR)/filter.o"
+	$(CC) $(CFLAGS) -include ../security-review/regression-tests/fixtures/filter_read.h -c argus_code.c -o "$(TEST_DIR)/filter.o"
 MAKE
 run_sensor_fixture output_filter_lifetime "$tmp" "$tmp/filter.o"

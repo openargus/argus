@@ -59,14 +59,11 @@ The Argus can be configured to support a large number of
 flow types.  The Argus can provide either type, i.e.
 uni-directional or bi-directional flow tracking and
 the flow can be further defined by specifying the key.
-The argus supports a set of well known key strategies,
-such as 'CLASSIC_5_TUPLE', 'LAYER_3_MATRIX', 'LAYER_2_MATRIX',
-\&'MPLS', and/or 'VLAN', or the argus can be configured to
-formulate key strategies from a list of the specific
-objects that the Argus understands.  See the man page for
-a complete description.
-
-The default is the classic 5-tuple IP flow, CLASSIC_5_TUPLE.
+Select CLASSIC_5_TUPLE, LAYER_2_MATRIX or LAYER_3_MATRIX as the base.
+Optional modifiers are LAYER_2, LOCAL_MPLS, COMPLETE_MPLS and VLAN.
+Separate terms with spaces or a plus sign.
+If the base is omitted, Argus uses CLASSIC_5_TUPLE.
+For example, VLAN alone means CLASSIC_5_TUPLE+VLAN.
 
 There is no commandline equivalent.
 
@@ -351,7 +348,8 @@ No commandline equivalent
 This is the number of seconds between interface scans for \fBind:all\fP
 when kernel notifications are unavailable. While notifications are active,
 Argus discovers changes without periodic interface scans.
-Must be a positive integer less than or equal to 60.
+Argus limits the interval to 1 through 60 seconds. Decimal 10, octal 010
+and hexadecimal 0x10 select 10, 8 and 16 seconds respectively.
 The default value is 2 seconds.
 
 .nf
@@ -584,7 +582,7 @@ The default values have been chosen to aggresively timeout flow
 caches to conserve memory utilization.  Increasing values can have
 an impact on argus memory use, so take care when modifying values.
 
-The maxium value for any timeout is 65534 seconds.
+The maximum for the protocol timeouts below is 65534 seconds.
 
 If you think there is a flow type that doesn't have appropriate
 timeout support, send email to the developer's list, we'll add one
@@ -613,8 +611,7 @@ rather than deleting it immediately.  This is useful for long-lived,
 otherwise quiet, TCP sessions.
 
 This feature is disabled by default (a value of 0 turns it off).  When
-enabled, the value must be in the range 1 to 65533 seconds, consistent
-with the other flow timeout variables.
+enabled, the value must be in the range 1 to 65533 seconds.
 
 No commandline equivalent
 
@@ -806,6 +803,11 @@ scores 1, and all other addresses score 2. With no assignment for the address
 family both endpoints score 2. Independent inputs use their own assignments;
 bond and duplex inputs use the union of their members. Each report uses the
 current assignments. Older client symbolic locality names use a different scale.
+.PP
+Default direction correction in \fBralabel\fP 5.0.4 can swap IPv4 and IPv6
+endpoint scores even with \fBRALABEL_LOCALITY_OVERWRITE=no\fP.
+To preserve the scores, set \fBRA_RECORD_CORRECTION=no\fP in the client
+configuration passed to \fBralabel \-F\fP.
 .SH ARGUS_INTERFACE_ADDRESS
 Repeat this setting to supply fallback host addresses with CIDR prefix lengths.
 Live addresses take precedence separately for each interface and IP family.

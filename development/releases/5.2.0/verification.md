@@ -106,16 +106,404 @@ block. These checks cover the documentation only.
 - **Pending:** independent Codex review, Linux, real interface renumbering,
   full regression/stress run on the combined RC and downstream qualification.
 
+## V005
+
+**2026-12-21 · Codex · Independent candidate review · `1316f3a`**
+
+Clean `git archive` exports of `1316f3a2f04e54a24d89869b9fd1bb6ee3a4c1ed`,
+macOS arm64, Darwin 27.3.0, Apple clang 21.0.0. Only `.threads` of the four
+build markers was tracked. Both builds defined `ARGUSMEMDEBUG`. In separate
+directories run the following, using the alternate flags only in the second.
+
+```sh
+export CFLAGS="-O2 -g"
+./configure
+# Alternate: ./configure --without-threads --without-nanoseconds
+make -j4
+export RA_BIN=$(command -v ra) RALABEL_BIN=$(command -v ralabel)
+# Alternate: export SKIP_STRESS_TEST=1
+sh security-review/regression-tests/run_all.sh
+```
+
+| Build | Passed | Failed scripts |
+| --- | --- | --- |
+| Threads, nanoseconds | 33/35 including 20/20 scratch sanitizer stress iterations | `test_replay_batches.sh`, `test_sensor_configuration.sh` |
+| No threads, microseconds | 32/34, stress omitted | Same two |
+
+These are complete reruns with interface and loopback access. Discarded
+sandbox runs denied socket operations. The registry script retried empty
+port selections indefinitely and required termination. The datagram script
+printed a live PASS despite sender permission errors. Check sender exit status
+and bound port-selection retries before relying on restricted runners.
+
+### Findings 001–005
+
+Both builds gave the results below. Each failing script stops early. To
+reproduce the independent probes, reuse `keyed_flows` and its setup from
+[batch replay](../../../security-review/regression-tests/test_replay_batches.sh)
+and `run` from [sensor configuration](../../../security-review/regression-tests/test_sensor_configuration.sh)
+in isolation. Evaluate each input separately so one failure cannot hide another.
+
+- **001** Four packets, two ports, forward and reverse. `VLAN`, `LAYER_2` and
+  `LOCAL_MPLS` alone each logged zero-length keys and emitted zero FARs.
+  Prefixing `CLASSIC_5_TUPLE+` yielded two flows, ports 12000 and 12001,
+  one packet each way, respectively 46, 42 and 46 bytes per direction.
+  Both explicit matrix keys grouped the plain frames into one flow with
+  two packets and 84 bytes each way.
+- **002** The 8,209-flow file/pipe comparison passed. With `RLIMIT_FSIZE`
+  8193 and default `SIGXFSZ`, subprocess status was -25 instead of 1.
+  The prefix equality and healthy pipe checks were not reached. Separate
+  replay of the Python blocks excluding the file-limit and modifier cases
+  passed eight-source totals through one STOP, raw ERF, follow mode and
+  optional TCP history. These checks do not change the script failures.
+- **003** Each of IP, TCP, ICMP, IGMP, FRAG, ARP and OTHER accepted 65533
+  and rejected both 65534 and 65535. The documented 65534 must work.
+  TCP fallow correctly stopped at 65533. The cache fixture independently
+  passed final-queue clamping and expiration.
+- **004** The C fixture stopped at `0x10`. Individual scan interval probes
+  rejected `0x10`, `0x10junk` and `999999999999999999999` and accepted
+  `010`, `10` and `08`. The parser uses decimal conversion. Recheck effective
+  values and clamping in the fixture after restoring base detection.
+- **005** GitHub Actions queries for the exact SHA returned zero `push` and
+  zero `pull_request` runs. The workflow targets `main`. Linux remains open.
+
+### Resource use, portability and packaging
+
+The cache fixture confirmed shared admission limits, continued updates,
+slot reuse, pool retention of 20,000 records after a burst and absence of
+the cache supplement. Interface inventory and synthetic notifications,
+events, signal shutdown, exporter isolation and PRP fixtures passed.
+
+- Fresh clang build with `CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=all"`.
+  Run `test_{locality,flow_cache_limit,event_output,replay_timing,prp_mac_v2}.sh`
+  individually with `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1` and
+  `UBSAN_OPTIONS=halt_on_error=1`. All five passed. No claim about leak
+  detection, alignment (see V004), full sanitizer coverage or saved corpus.
+- `./configure --with-sasl=/usr` with the optimized flags, `make -j4` and
+  `test_sasl_authentication.sh` passed with SASL enabled. macOS logged
+  auxiliary plugin errors. The fixture uses a test verifier. Default builds
+  tested operation without libwrap. No enabled libwrap build or real
+  interface renumbering, long soak or repeated paced slow-client run.
+- In a disposable export run `./configure && make dist`. Unpack
+  `argus-5.2.0.rc.tar.gz` into a fresh directory, run `./configure && make -j4`
+  and `make install DESTDIR="$stage"`. The staged `usr/local/sbin/argus`
+  replayed `fixtures/babel.pcap` from the regression tree with `-X -r` and
+  a fresh `-w` file (1,840 bytes). This was an RC smoke test. Reconcile
+  `VERSION` (5.2.0.rc) and the 2026-12-04 release notes heading at sign-off.
+
+### Locality and v5 comparison
+
+[Locality](../../../argus/ArgusLocality.c) filters by input group, address
+family and capture/import usage. Report generation swaps reversed endpoints
+before scoring. The inventory and copy fixture passed in both modes. The
+[handoff recipe](client-handoff.md#endpoint-locality-client-release-action)
+passed with correction disabled. Default label rewriting misplaced scores
+for both IPv4 and IPv6 on this host. Client qualification remains separate.
+
+Use the generated `locality.pcap` with `-X -H 16 -e 99 -S 1 -P 0 -M 0`,
+locality off. Both candidate builds emitted seven FARs and one final STOP.
+MAR totals were seven packets and 332 bytes. The first two reports had
+opposite directional counts and the same context creation time (100 s).
+Against threaded `2507d13` only the compact ARP request flow DSR differed
+among FAR fields (six to seven words). Against `v5.0.4` the six common rows
+matched the V006 reader fields. The old stream lacked the Ethernet IPv6
+UDP row and final STOP despite matching MAR packet and byte totals. This
+fixture does not exercise raw DLT_IPV6.
+
+## V006
+
+**2026-12-21 · Codex · Matched replay and performance · [006](findings.md#argus-520-006)**
+
+Use V005 optimized threaded builds of `v5.0.4` (`93dd829`), pre-locality
+`2507d13` and `1316f3a`. Generate `bench.pcap` with Python 3 in a fresh
+directory. SHA-256 is `8f598d8a8af69957521b1d154e6cc842e162b197440530a33d8527b38fb4a458`.
+
+```python
+import struct
+
+frame = bytes.fromhex("02000000000202000000000108004500001c0001000040110000c0000201c6336402")
+with open("bench.pcap", "xb") as capture:
+    capture.write(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+    for i in range(500000):
+        capture.write(struct.pack("<IIII", 1000, i, 42, 42))
+        capture.write(frame + struct.pack("!4H", 12000 + i % 40000, 9000, 8, 0))
+```
+
+```sh
+"$sensor" -X -H 65536 -e 99 -P 0 -S 60 -M 0 -r bench.pcap -w "$fresh"
+ra -F /dev/null -n -r "$fresh" -c , -s srcid,stime,ltime,proto,saddr,sport,daddr,dport,spkts,dpkts,sbytes,dbytes | LC_ALL=C sort
+```
+
+Sorted `ra` 5.0.4 output matched across all three threaded builds. Direct
+v5 checks including the alternate candidate build found 40,000 distinct keys.
+Ports 12000–31999 had 13 packets each and 32000–51999 had 12, all 42 bytes.
+First and last times matched the packet index in microseconds after second
+1000, accounting for each build's time units. MARs summed to 500,000 packets
+and 21,000,000 bytes in each stream. Both candidate modes and `2507d13`
+ended with one STOP. The old stream ended with a status MAR.
+
+For timing use `-w -` redirected to `/dev/null`. Reverse build order each
+round, discard one warm-up per build and take the median of five measured
+rounds per metric. Measure elapsed time
+with `time.monotonic()` around spawn through `os.wait4`, sum user and
+system CPU and convert Darwin `ru_maxrss` bytes to MiB.
+
+| Revision | Wall ms | CPU ms | Peak RSS MiB |
+| --- | ---: | ---: | ---: |
+| `v5.0.4` | 6682.6 | 6491.0 | 177.7 |
+| `2507d13` | 212.0 | 208.0 | 157.0 |
+| `1316f3a` | 239.1 | 234.5 | 182.0 |
+
+An alternating two-build repeat (one warm-up, 11 measured rounds) gave
+212.5 vs 238.2 ms, 209.1 vs 233.8 ms CPU and 157.0 vs 183.2 MiB for
+`2507d13` vs `1316f3a` with locality disabled. Throughput fell from 2.35
+to 2.10 million packets/s. In a separate `-r -` run, flush the same bytes
+to stdin, time close through process exit (same round counts). Medians were
+58.9 vs 60.7 ms. This includes residual input processing and shutdown.
+
+Run `BENCH_MODE=create BENCH_WINDOWS=8 sh security-review/regression-tests/bench_flow_table.sh`
+three times each with defaults. Median of the three reported means for
+8,388,608 operations of each kind was 172.56 vs 202.68 ns/insert and
+106.85 vs 114.07 ns/hit. The host was shared. Flow and queued record
+structure sizes rose from 2000 to 2008 and 1556 to 1576 bytes respectively
+on this ABI. These sizes alone do not explain the RSS delta. Repeat under
+controlled load before attributing a cause or extrapolating to deployment.
+
+## V007
+
+**2026-12-21 · Codex · Corrected sensor on `1316f3a` · findings 001–005**
+
+The implementation is local. Identify the tested changes with
+`git diff --binary 1316f3a -- argus common include | shasum -a 256`
+(`ef9ef44c3e4c7b271ea9aebfd0b481f30e43f32fd5a3238548aa7ca8b4465628`).
+Use clean exports of the base with those changes and the updated regression
+fixtures. Repeat V005 on macOS arm64 with the same compiler, flags and
+explicit `RA_BIN` and `RALABEL_BIN`. Check generated thread and timestamp
+defines. These results apply to this source snapshot.
+
+| Configuration | Checks | Result |
+| --- | --- | --- |
+| Threaded nanoseconds | `run_all.sh` with local loopback access | 35/35 including 20/20 scratch sanitizer stress iterations |
+| `--without-threads --without-nanoseconds` | `SKIP_STRESS_TEST=1`, same runner | 34/34 |
+| `--without-threads` alone and `--without-nanoseconds` alone | Replay batches, sensor configuration, flow cache limit, locality | 4/4 in each |
+| V005 ASan/UBSan flags and environment | Same four tests, then `sh security-review/fuzz/build.sh plain` and the CI saved-input loop | 4/4 and 735/735 inputs. Alignment and leak checks excluded |
+| `--with-sasl=/usr` | `test_sasl_authentication.sh` | Both checks passed with the test verifier. System auxiliary plugin warnings remain |
+
+- **001** [Batch replay](../../../security-review/regression-tests/test_replay_batches.sh)
+  compared implicit and explicit classic keys for VLAN, LAYER_2, both MPLS
+  forms and VLAN+LAYER_2. Each preserved two distinct bidirectional flows.
+  Both matrix keys grouped the ports with and without a preceding VLAN term.
+- **002** The same test set the default file-size signal disposition. The
+  limited file contained exactly the first 8,193 bytes, the healthy pipe
+  carried all 8,209 flows once plus final STOP and the process returned 1.
+- **003–004** [Configuration](../../../security-review/regression-tests/test_sensor_configuration.sh)
+  accepted 65534 for all seven ordinary protocols, rejected 65535, and kept
+  the fallow ceiling at 65533. The [queue fixture](../../../security-review/regression-tests/fixtures/flow_cache_limit.c)
+  retained the flow at 65533 and expired it at 65534, including a clamped
+  internal value of 65535. Scan interval `0x10`, `010` and `10` produced
+  16, 8 and 10. Range, syntax and overflow checks passed.
+- **005** The local [workflow](../../../.github/workflows/ci.yml) now covers
+  the RC branch, both runner operating systems and both non-threaded time
+  precisions on Linux. YAML parsed locally. No hosted run is claimed. The
+  installed Ubuntu VM could not start because the virtualization license
+  expired. Linux with enabled TCP wrappers remains outstanding.
+- The live sFlow tests now propagate sender failures and allocate two
+  distinct local ports together. Both passed with loopback access and
+  exited 1 when socket operations were denied, without hanging.
+- Rebuilt the workspace with its existing debug configuration using
+  `make clean && make -j4`. The four targeted scripts passed there too.
+- Repeated V006 for the first two builds. Both emitted 40,000 distinct keys,
+  exact per-port counts and timestamps, 500,000 packets, 21,000,000 bytes
+  and a single final STOP. Both sorted reader outputs matched V006 byte
+  for byte (SHA-256 `334bc70e8e1fb529f7fba82d64b29af334c24514169485e8ea6b6efd72c7451b`).
+
+## V008
+
+**2026-12-21 · Codex · Flow allocation and replay · finding 006**
+
+Same local implementation and host as V007. With `ARGUSMEMDEBUG`,
+`ArgusAllocFlow(0)` requests the live flow size plus the allocation header.
+Measured with `posix_memalign(&p, 64, bytes)` and Darwin `malloc_size(p)`
+in a probe built against each tree's configured headers. Only the immediate
+return address was ever stored. Keeping one frame slot removes 16 unused
+bytes. The queued record allocation stayed in the 1,792-byte size class.
+
+| Revision | Flow + header bytes | Allocated bytes | Wall ms | CPU ms | Peak MiB | Close to exit ms | Insert ns | Hit ns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2507d13` | 2000 + 48 | 2048 | 208.8 | 204.5 | 157.0 | 60.3 | 166.97 | 103.98 |
+| `1316f3a` | 2008 + 48 | 2560 | 233.7 | 233.0 | 183.2 | 62.4 | 195.75 | 108.54 |
+| V007 | 2008 + 32 | 2048 | 195.3 | 191.6 | 157.0 | 59.5 | 165.06 | 97.49 |
+
+Repeat the V006 replay and stdin close measurements for all three builds
+in alternating order, one warm-up and 11 measured rounds each. Use the
+median of three V006 create-mode benchmark runs per build. At 40,000 live
+flows the 512-byte allocation difference accounts for 19.5 MiB before
+allocator overhead. The full RSS difference was 26.1 MiB. The measured
+regression cleared on this host. The runs shared the machine, and allocator
+size classes and timing can differ on Linux. Do not infer deployment rates.
+
+## V009
+
+**2026-12-21 · Codex · RC packaging and paced output · V007 source**
+
+On the same host, in a disposable tree run `./configure && make dist`.
+The tested `argus-5.2.0.rc.tar.gz` had SHA-256
+`f534e6e049100fa057116d7908742b60f9869f5fa1f0a4e6f1e082861213246c`.
+This identifies one build. Archive metadata may vary. Extract the archive,
+run `./configure && make -j4`, then `make install DESTDIR="$stage"` and
+`make install-doc DESTDIR="$stage"` with a fresh absolute staging directory.
+Checked changed distribution files against the working tree. The staged
+sensor replayed the regression fixture `babel.pcap` with `-X -r` and a fresh
+`-w` file (1,840 bytes). Manuals and release notes were installed.
+`mandoc -T lint` reported existing formatting warnings and no errors.
+
+From the repository, use the staged executable with the optional
+[paced fixture](../../../security-review/regression-tests/fixtures/paced_output.py).
+
+```sh
+ARGUS_BIN="$stage/usr/local/sbin/argus" python3 security-review/regression-tests/fixtures/paced_output.py
+```
+
+The reader paused for five seconds at the start of a three-minute replay.
+The file and local socket matched byte for byte. All 36,000 ports occurred
+once, the MARs totaled 36,000 packets and 1,512,000 bytes, all 179 events
+decompressed to the expected input, and a single STOP ended the stream.
+A separate optimized run matched both streams and the same totals. These
+bounded tests leave real interface turnover and a long live soak open.
+The RC keeps its existing version until the final release decision.
+
+## V010
+
+**2026-12-21 · Codex · Committed sensor on macOS · findings 001–005**
+
+`13ead87` contains the V007 corrections. The SHA-256 of
+`git diff --binary 1316f3a 13ead87 -- argus common include` matches V007.
+The next commit, `a7acf86b9db7f12b827b44fb5a7bbc8df9fed4cb`, keeps expanded
+monitor IDs in the parser's local buffer through conversion and updates the
+configuration, concurrent replay and output filter fixtures.
+
+Checked the saved macOS build and test logs against their source trees.
+The decompressed Git archive matched `git archive a7acf86` byte for byte.
+All 1,023 tracked files in each build matched the export. Both used
+Apple clang 21 on Darwin 27.3.0 arm64 with allocation tracking. In separate
+exports use `make -j4` after configuration, set the V005 reader variables
+and run `sh security-review/regression-tests/run_all.sh`.
+
+| Configuration | Saved result |
+| --- | --- |
+| `touch .memory && ./configure`, threaded nanoseconds | 35/35 scripts, including 20/20 eight-source stress iterations |
+| `CFLAGS="-O2 -g" ./configure --without-threads --without-nanoseconds` | 34/34 scripts with `SKIP_STRESS_TEST=1` |
+
+Both passed the V007 acceptance cases for 001–004, the expanded hostname
+check in the initial MAR and the partial filter read test. The stress build
+used ASan/UBSan. These results do not establish leak detection or cover
+enabled SASL, libwrap or hosted CI. Remaining Linux checks were skipped
+at the maintainer's request. Findings 005 and 006 remain open.
+
+## V011
+
+**2026-12-21 · Codex · Raw IPv6 replay and client interpretation · `a7acf86`**
+
+Used the V010 host and fresh exports with the local
+[batch replay script](../../../security-review/regression-tests/test_replay_batches.sh)
+(SHA-256 `4ecb3bc2b69519c7ab3568d852d625743c0b55239b5b0343838dd57b841abeaa`).
+Sensor sources were unchanged. Set `CC=clang` and `CFLAGS="-O2 -g"`, then
+repeat V005 for all four combinations of default or `--without-threads`
+and default or `--without-nanoseconds`. Run the following after each build
+with the V005 reader variables.
+
+```sh
+for name in replay_batches sensor_configuration locality flow_cache_limit output_filter_lifetime
+do
+    sh "security-review/regression-tests/test_$name.sh" || exit 1
+done
+```
+
+All five passed in each combination and again with the V005 ASan/UBSan
+flags and exclusions. The separate `test_interface_status.sh` could not open
+the notification monitor inside the sandbox. It passed with monitor access
+using native inventory and synthetic changes. No host interfaces changed.
+
+Reran `sh security-review/regression-tests/run_all.sh` with the new test,
+monitor access and local loopback. Threaded nanoseconds passed 35/35
+including 20/20 stress iterations. Non-threaded microseconds passed 34/34
+with `SKIP_STRESS_TEST=1`. Both runs included the optional numeric reader
+and labeler round trip.
+
+- **Raw IPv6** The new `DLT_IPV6` case writes a 226-byte pcap with link
+  type 229 and three UDP packets. It assigns `2001:db8:1::10/64` to the
+  replay path. The single FAR reported `2001:db8:1::99` port 12000 to
+  `2001:db8:1::10` port 9000 with 2 packets / 100 bytes forward, 1 packet /
+  54 bytes reverse and locality `1,0`. Status and STOP MARs totaled
+  3 packets, 154 bytes, one new flow and zero drops. One STOP came last.
+  For a reader check, save `data` from the raw IPv6 block before the next
+  replay. With the staged sensor, `ra` 5.0.4 confirmed the tuple and metrics using
+  `-F /dev/null -n -r "$stream" -c , -s proto,saddr,sport,daddr,dport,spkts,dpkts,sbytes,dbytes,sloc,dloc`.
+- **Client caveat** Repeated the [handoff procedure](client-handoff.md#endpoint-locality-client-release-action)
+  with `ra` and `ralabel` 5.0.4. Direct numeric display and the rewrite
+  with correction disabled preserved the scores. Default correction
+  reproduced the V005 IPv4 and IPv6 swaps even with overwrite disabled.
+  Updated the release notes, configuration guide and manual. Full client
+  qualification follows the sensor release.
+
+## V012
+
+**2026-12-21 · Codex · Staged RC and matched replay · `a7acf86` · finding 006**
+
+Repeated the V009 distribution build, staged installation and `babel.pcap`
+replay on the V010 host, first from the clean export and then with the
+three V011 documentation changes. Both produced 1,840-byte smoke outputs
+and passed the V011 script with `ARGUS_BIN` pointing at the installed
+sensor. This selects the replay cases only. The build-tree runs also
+exercise the C output drain fixture.
+
+| `argus-5.2.0.rc.tar.gz` build | SHA-256 |
+| --- | --- |
+| Clean `a7acf86` | `735755a77a15632da4c5883927cadc14506cc9f9fdf93b6a3e9f6c065e679ee7` |
+| Same sensor with documentation updates | `90a285efccdd5545ecb178586fc898bdbcef4359cab856eeb5c375e3aa1338f3` |
+
+Compared all 202 regular file paths and contents in the archives. Only
+`RELEASE_NOTES.md`, `docs/configuration.md` and `man/man5/argus.conf.5`
+differed. Verified the updated staged notes and manual. `mandoc -T lint`
+reported the same 27 style messages on both versions of `argus.conf.5`.
+The clean staged sensor passed the V009 three-minute replay with a five-second
+reader pause. The streams matched byte for byte with 36,000 unique ports,
+36,000 packets, 1,512,000 bytes, 179 intact events and a single final STOP.
+
+Repeated V006 on the four V011 optimized builds, both staged binaries
+and a fresh optimized `2507d13`. All seven streams had 40,000 distinct
+UDP keys, correct per-port counters, first and last timestamps and creation
+times. MARs totaled 40,000 created flows, 500,000 packets, 21,000,000 bytes
+and zero drops through one final STOP. Sorted `ra` 5.0.4 output for the
+optimized threaded nanosecond candidate matched the V007 digest.
+
+For timing use the V006 alternating order, one warm-up and 11 measured
+rounds per build and metric, with locality disabled. Both used threaded
+nanoseconds and `CC=clang CFLAGS="-O2 -g"`.
+
+| Revision | Median wall ms | CPU ms | Peak RSS MiB | Stdin close to exit ms |
+| --- | ---: | ---: | ---: | ---: |
+| `2507d13` | 206.32 | 202.46 | 157.03 | 59.15 |
+| `a7acf86` | 193.83 | 190.02 | 157.02 | 59.89 |
+
+The macOS memory result agrees with V008. Both optimized threaded builds
+with nanosecond timestamps reported 40,000 flows on the status queue.
+The largest output queue snapshots were 27,666 records for `2507d13` and
+36,865 for `a7acf86`. These samples from the correctness runs can miss the
+peak. Timings are specific to this shared host. Linux, live interface
+turnover, an extended live soak and final artifact approval remain outside
+these results.
+
 ## V013
 
 **2026-12-21 · Codex · Linux CI coverage and flow-table measurement · `1316f3a2f04e54a24d89869b9fd1bb6ee3a4c1ed`**
 
 **Scope.** Local and upstream `argus-5.2.0.rc` resolved to the SHA above.
 The public GitHub Actions runs API for `openargus/argus`, queried with
-`head_sha` equal to that SHA, returned `total_count: 0`. This checkout contains
+`head_sha` equal to that SHA, returned `total_count: 0`. At the time of this run the Linux checkout contained
 V001–V004 and findings 001–005. V013 uses the requested handoff number to avoid
 reusing V005–V012; those records and the acceptance criteria for ARGUS-520-006
-were not available. No result here is credited to 006 or a newer candidate.
+were not yet available locally. No result here is credited to 006 or a newer candidate.
 
 **Builds.** Ubuntu 24.04.5 LTS, Linux 7.0.0-34-generic x86_64, AMD EPYC
 (16 logical CPUs visible), GCC 13.3.0 (`13.3.0-6ubuntu2~24.04.2`), libpcap
@@ -162,8 +550,9 @@ baseline comparison, packet throughput, drain-time measurement or soak result.
 one of the two Linux workflow jobs failed and no matching macOS run is linked.
 [V003](#v003) and [V004](#v004) cover other revisions. No new macOS, full suite,
 stress, sanitizer/corpus, microsecond build, `v5.0.4` comparison or packaging
-checks in this focused run. Obtain the missing shared records, reconcile the
-candidate, and rerun failed checks on the agreed SHA before consolidated review.
+checks in this focused run. The subsequent merge supplied V005–V012 and the 006 criteria. Repeat Linux
+qualification on the updated RC; this benchmark does not reproduce the matched
+replay in [V012](#v012).
 
 ## Planned checks
 
@@ -180,7 +569,7 @@ sh security-review/regression-tests/test_replay_batches.sh
 sh security-review/regression-tests/run_all.sh
 ```
 
-Add the missing [acceptance cases](findings.md) before claiming coverage.
+Ensure all [acceptance cases](findings.md) run through completion after fixes.
 Repeat relevant checks with `--without-threads` and `--without-nanoseconds`.
 Use the [CI configurations](../../../.github/workflows/ci.yml) for optional
 libraries and sanitizers. Follow the [regression guide](../../../security-review/regression-tests/README.md)

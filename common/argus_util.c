@@ -1255,10 +1255,6 @@ __argus_malloc (int bytes, allocator_func alloc, void *aux)
          mem->len = bytes;
 #if defined(__GNUC__)
          mem->frame[0] = __builtin_return_address(0);
-/*
-         mem->frame[1] = __builtin_return_address(1);
-         mem->frame[2] = __builtin_return_address(2);
-*/
 #endif
          if (memory.start) {
             mem->nxt = memory.start;

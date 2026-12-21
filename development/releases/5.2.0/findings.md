@@ -12,44 +12,54 @@ to the verification result. Use these states as work progresses.
 - **Deferred** or **Closed — no change required** with rationale and decision
 
 The first four entries come from the review of pending changes. [V001](verification.md#v001)
-records their scope. Runtime effects remain unverified. Entry 005 tracks
-release coverage separately.
+records their scope. [V005](verification.md#v005) confirms all four on `1316f3a`.
+Entry 005 tracks release coverage and 006 tracks measured resource costs.
 
 ## ARGUS-520-001
 
-**P1 · Open · Modifier-only flow keys**
+**P1 · Verified · Modifier-only flow keys**
 
-The working parser in [argus.c](../../../argus/argus.c) clears the default
+The parser at `1316f3a` in [argus.c](../../../argus/argus.c) clears the default
 key. `ArgusCreateFlow()` constructs a base descriptor and `ArgusCreateFlowKey()`
-appends modifiers only to a populated descriptor. A modifier alone may lose
-flow separation.
+appends modifiers only to a populated descriptor. All three modifier-only cases emitted
+zero FARs for four packets each.
 
 **Acceptance** Replay distinct tuples sharing a modifier. Compare `VLAN`,
 `LAYER_2` and `LOCAL_MPLS` individually with their explicit classic-base
 equivalents. Verify distinct flows, reverse-direction counts and explicit
 matrix behavior.
 
+**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
+
+The parser supplies a classic base only after checking the entire key.
+Both matrix bases retain their grouping, including with VLAN listed first.
+
 ## ARGUS-520-002
 
-**P1 · Open · File-size limit during output**
+**P1 · Verified · File-size limit during output**
 
-The working `ArgusBlockControlSignals()` in [ArgusUtil.c](../../../argus/ArgusUtil.c)
-omits `SIGXFSZ`. The existing [batch replay test](../../../security-review/regression-tests/test_replay_batches.sh)
-ignores it. Default signal handling may terminate the sensor before it reports
-the file error and drains other outputs.
+At `1316f3a`, `ArgusBlockControlSignals()` in [ArgusUtil.c](../../../argus/ArgusUtil.c)
+omitted `SIGXFSZ`. The [batch replay test](../../../security-review/regression-tests/test_replay_batches.sh)
+restores the default disposition. Both builds terminated on signal 25 before
+returning the expected failure status. The healthy output checks did not run then.
 
 **Acceptance** On platforms with `SIGXFSZ`, repeat the file-limit case with
 the default disposition. Check controlled failure status, no duplicate writes
 and complete delivery to a healthy output such as a pipe.
 
-**Linux result:** [V013](verification.md#v013) confirms uncontrolled SIGXFSZ
-termination in both threading modes on `1316f3a2`; acceptance failed.
+**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
+
+The daemon ignores `SIGXFSZ` before starting workers so the existing
+write-error path can finish healthy outputs. Both modes returned status 1,
+wrote the exact 8,193-byte file prefix and delivered all 8,209 flows through STOP.
+
+[V013](verification.md#v013) independently reproduced the pre-fix failure on Linux.
 
 ## ARGUS-520-003
 
-**P2 · Open · Protocol timeout upper bound**
+**P2 · Verified · Protocol timeout upper bound**
 
-The working parser uses `ARGUSTIMEOUTQS - 1` (65533) for ordinary protocol
+The parser at `1316f3a` used `ARGUSTIMEOUTQS - 1` (65533) for ordinary protocol
 timeouts. The [configuration guide](../../../docs/configuration.md) and
 [manual](../../../man/man5/argus.conf.5) permit 65534. Queue selection already
 clamps the index in `ArgusProcessQueueTimeout()`.
@@ -58,28 +68,64 @@ clamps the index in `ArgusProcessQueueTimeout()`.
 limit. Verify valid queue selection and preserve the separate TCP fallow limit
 of 65533.
 
+**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
+
+Ordinary timeouts now have a queue at index 65534. The fixture checks
+retention at 65533 seconds and expiration at 65534. The separate TCP fallow
+limit remains 65533.
+
 ## ARGUS-520-004
 
-**P2 · Open · Interface scan interval number bases**
+**P2 · Verified · Interface scan interval number bases**
 
-The working parser uses decimal `ArgusConfigInteger()` for
+The parser at `1316f3a` used decimal `ArgusConfigInteger()` for
 `ARGUS_INTERFACE_SCAN_INTERVAL`. The baseline used base autodetection.
 
 **Acceptance** Verify effective intervals of 16 seconds for `0x10`, eight for
 `010` and ten for `10`. Cover trailing junk, overflow and range handling.
 
-**Linux result:** [V013](verification.md#v013) failed the first (`0x10`) case
-on `1316f3a2`. The remaining interval cases were not reached.
+**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
+
+Only the scan interval uses base autodetection. Effective values,
+clamping and rejection of malformed input passed in both modes.
+
+[V013](verification.md#v013) also observed the pre-fix rejection of `0x10` on Linux.
 
 ## ARGUS-520-005
 
-**Confirmed · Candidate CI coverage**
+**In progress · Candidate CI coverage**
 
-The [workflow](../../../.github/workflows/ci.yml) selects pushes to `main`
+At `1316f3a` the [workflow](../../../.github/workflows/ci.yml) selected pushes to `main`
 and pull requests targeting `main`. A direct push to `argus-5.2.0.rc` alone
-does not trigger it. [V013](verification.md#v013) found no Actions runs for
-`1316f3a2`. Both Linux optional-feature checks and non-threaded sFlow passed;
-non-threaded replay failed. Same-revision macOS evidence is still needed.
+did not trigger it. GitHub returned no push or pull-request runs for `1316f3a`
+when checked on 2026-12-21 ([V005](verification.md#v005)).
 
 **Acceptance** Link CI results for the release candidate or record equivalent
 Linux and macOS checks with exact revisions and any differences in coverage.
+
+**Workflow update in `13ead87`** · [V007](verification.md#v007)
+
+The updated workflow includes pushes and pull requests targeting
+`argus-5.2.0.rc` and runs the full suite on both operating systems.
+[V010](verification.md#v010) records local macOS coverage for `a7acf86`.
+[V013](verification.md#v013) covers SASL, libwrap and non-threaded sFlow on
+`1316f3a`, not the updated candidate. Hosted results or equivalent Linux
+evidence including libwrap remain open.
+
+## ARGUS-520-006
+
+**Fixed — awaiting verification · Replay time and peak memory with locality disabled**
+
+On macOS arm64, [V006](verification.md#v006) measured 238.2 ms and
+183.2 MiB for `1316f3a` versus 212.5 ms and 157.0 MiB for `2507d13`.
+Both builds emitted the same decoded UDP rows. [V008](verification.md#v008) traces
+the memory increase to a larger allocator size class. Removing two unused
+return-address slots in `13ead87` restored the prior peak RSS and replay
+performance on macOS. [V012](verification.md#v012) confirms the result
+on `a7acf86`. [V013](verification.md#v013) measures Linux flow-table costs on
+the older sensor only; Linux matched replay confirmation remains open.
+
+**Acceptance** Repeat the matched workload with comparable optimized builds.
+Separate allocation, lookup and output costs, including peak live flows and
+queued records. Check Linux and macOS. Document the resolution or a maintainer
+decision on the measured tradeoff before sign-off.

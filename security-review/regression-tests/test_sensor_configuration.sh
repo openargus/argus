@@ -13,13 +13,13 @@ import struct
 import subprocess
 import tempfile
 
-def run(config):
+def run(config, *args):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'argus.conf'
         path.write_text(config + '\n')
         return subprocess.run(
             ['bin/argus', '-X', '-F', str(path), '-H', '16', '-P', '0', '-M', '0',
-             '-e', '"alpha"', '-r', 'security-review/regression-tests/fixtures/lsp-ping-timestamp.pcap',
+             *args, '-r', 'security-review/regression-tests/fixtures/lsp-ping-timestamp.pcap',
              '-w', '-'], capture_output=True, timeout=5)
 
 for proto in ('IP', 'TCP', 'ICMP', 'IGMP', 'FRAG', 'ARP', 'OTHER'):
@@ -44,7 +44,15 @@ assert p.returncode == 1 and not p.stdout, p.stderr
 assert b'argus.conf) unsupported command `badcommand` line 1' in p.stderr, p.stderr
 print('PASS: invalid fallow timeouts and unsupported monitor commands report configuration errors')
 
-p = run('ARGUS_TCP_FALLOW_TIMEOUT=65533')
+p = run('ARGUS_MONITOR_ID=`hostname`')
+assert p.returncode == 0, p.stderr
+name = subprocess.check_output(['hostname']).rstrip(b'\n')
+if name.endswith(b'.local'):
+    name = name[:-6]
+assert p.stdout[108:124] == name[:4].ljust(16, b'\0')
+print('PASS: expanded hostname is copied into the initial MAR')
+
+p = run('ARGUS_TCP_FALLOW_TIMEOUT=65533', '-e', '"alpha"')
 assert p.returncode == 0, p.stderr
 offset = 0
 causes = set()

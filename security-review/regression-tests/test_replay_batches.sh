@@ -9,6 +9,7 @@ if [ -z "${ARGUS_BIN:-}" ]; then
     run_sensor_fixture output_drain "$tmp"
 fi
 python3 - <<'PY'
+from ipaddress import IPv6Address
 import os
 from pathlib import Path
 import resource
@@ -60,22 +61,26 @@ def check_udp(data, count, buckets, concurrent=False):
     if concurrent:
         ports.sort()
     assert ports == list(range(12000, 12000 + count)), 'missing, reordered or repeated flow'
+    check_management(data, (count, 42 * count, count), 1)
 
+def check_management(data, expected, linktype):
     # Management records contain interval deltas. Include a source's outstanding
     # counters even if its capture thread exits before the first status report.
     packets = octets = created = stops = 0
     for kind, cause, record in records(data):
         assert not stops, 'record after STOP'
         if kind == 0x85 and cause in (0x20, 0x30):
+            assert len(record) == 128
             pkts, size = struct.unpack_from('!QQ', record, 48)
             if struct.unpack_from('!I', record, 64)[0]:
-                assert record[42] == 1, 'incorrect Ethernet link type'
+                assert record[42] == linktype, (record[42], linktype)
+            assert struct.unpack_from('!I', record, 80)[0] == 0, 'unexpected capture drops'
             packets += pkts
             octets += size
             created += struct.unpack_from('!I', record, 76)[0]
             stops += cause == 0x30
     assert stops == 1
-    assert (packets, octets, created) == (count, 42 * count, count), (packets, octets, created)
+    assert (packets, octets, created) == expected, (packets, octets, created)
 
 with tempfile.TemporaryDirectory() as tmp:
     conf = Path(tmp) / 'argus.conf'
@@ -137,6 +142,35 @@ with tempfile.TemporaryDirectory() as tmp:
     check_udp(subprocess.check_output(args, timeout=5), 1, 16)
     print('PASS: raw ERF preserves flow and management counters')
 
+    # DLT_IPV6 starts at the IPv6 header. Use unequal directions so that a
+    # swapped counter or a spurious Ethernet header changes the result.
+    neighbor = IPv6Address('2001:db8:1::99').packed
+    host = IPv6Address('2001:db8:1::10').packed
+    exchange = [(neighbor, host, 12000, 9000, 0x51b9, b''),
+                (host, neighbor, 9000, 12000, 0xf5b9, b'reply!'),
+                (neighbor, host, 12000, 9000, 0x69d7, b'test')]
+    with capture.open('wb') as out:
+        out.write(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 229))
+        for i, (src, dst, sport, dport, checksum, payload) in enumerate(exchange):
+            udp = struct.pack('!4H', sport, dport, 8 + len(payload), checksum) + payload
+            frame = struct.pack('!IHBB', 6 << 28, len(udp), 17, 64) + src + dst + udp
+            out.write(struct.pack('<4I', 1000, 100 * i, len(frame), len(frame)) + frame)
+    conf.write_text('ARGUS_GENERATE_LOCALITY=yes\n'
+                    f'ARGUS_INTERFACE_ADDRESS={capture},2001:db8:1::10/64\n')
+    data = subprocess.check_output(command + ['-H', '16', '-M', '0', '-e', '99'], timeout=5)
+    fields, = flows(data)
+    flow = fields[2]
+    assert (flow[1] & 0x3f, flow[2] & 0x1f, flow[36]) == (1, 2, 17)
+    sport, dport = struct.unpack_from('!HH', flow, 40)
+    endpoints = ((flow[4:20], sport), (flow[20:36], dport))
+    if flow[1] & 0x40:  # ARGUS_REVERSE
+        endpoints = endpoints[::-1]
+    assert endpoints == ((neighbor, 12000), (host, 9000)), endpoints
+    assert fields[0x10][4:] == bytes([2, 100, 1, 54])
+    assert fields[0x6a][2] == 3 and fields[0x6a][6:8] == bytes([1, 0])
+    check_management(data, (3, 154, 1), 229)
+    print('PASS: raw IPv6 preserves UDP direction, locality and management totals through STOP')
+
     # A single dispatch delivers two packets and encounters a partial third.
     # Wait for both reports before finishing the third and appending a fourth.
     conf.write_text('ARGUS_GENERATE_HASH_METRICS=yes\nARGUS_PCAP_DISPATCH_NUM=16\n')
@@ -185,7 +219,9 @@ with tempfile.TemporaryDirectory() as tmp:
         data = subprocess.check_output(command + ['-H', '16'], timeout=5)
         return [(fields[2], fields[0x10][4:]) for fields in flows(data)]
 
-    for key, encap in [('VLAN', '810000070800'), ('LAYER_2', '0800'), ('LOCAL_MPLS', '884700007140')]:
+    for key, encap in [('VLAN', '810000070800'), ('LAYER_2', '0800'),
+                       ('VLAN+LAYER_2', '810000070800'), ('LOCAL_MPLS', '884700007140'),
+                       ('COMPLETE_MPLS', '884700007140')]:
         observed = keyed_flows(key, encap)
         assert observed == keyed_flows('CLASSIC_5_TUPLE+' + key, encap), key
         assert sorted(struct.unpack_from('!H', flow, 14)[0] for flow, _ in observed) == [12000, 12001], key
@@ -194,6 +230,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for key in ('LAYER_2_MATRIX', 'LAYER_3_MATRIX'):
         (_, metric), = keyed_flows(key, '0800')
         assert metric == bytes([2, 84, 2, 84]), key
+        (_, metric), = keyed_flows('VLAN+' + key, '810000070800')
+        assert metric == bytes([2, 92, 2, 92]), key
     print('PASS: modifier-only keys retain classic bidirectional flows and matrix keys group ports')
 
     # Exercise both sizes of the private flow allocation and the v5 Behavior DSR.

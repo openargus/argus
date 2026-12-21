@@ -331,14 +331,16 @@ run_case() {
       "$expected_flows" "$rejected_flows" "$expected_exporters"
 }
 
-find_udp_port() {
-   python3 - <<'PY'
+find_udp_ports() {
+   python3 - "${1:-1}" <<'PY'
 import socket
+import sys
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind(("127.0.0.1", 0))
-print(sock.getsockname()[1])
-sock.close()
+# Hold both sockets until the OS has assigned distinct ports.
+sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(int(sys.argv[1]))]
+for sock in sockets:
+    sock.bind(("127.0.0.1", 0))
+print(*(sock.getsockname()[1] for sock in sockets))
 PY
 }
 
@@ -395,7 +397,7 @@ run_live_case() {
    for entry in $targets; do
       port="${entry%%=*}"
       bin_name="${entry#*=}"
-      send_datagrams "$port" "$WORKDIR/$bin_name.bin"
+      send_datagrams "$port" "$WORKDIR/$bin_name.bin" || exit 1
    done
 
    sleep 0.5
@@ -443,23 +445,21 @@ run_case "sflow_exporter_concurrent" "sflow:$WORKDIR/concurrent_left.pcap sflow:
     "10.0.0.3:1003:10.0.1.3:2003,10.0.0.6:1006:10.0.1.6:2006" \
     "192.0.2.10/0=1,2001:db8::1/0=1,192.0.2.26/0=1,2001:db8::2/0=1"
 
-LIVE_PORT_CAPACITY="$(find_udp_port)"
+LIVE_PORT_CAPACITY="$(find_udp_ports)" || exit 1
 run_live_case "sflow_live_exporter_capacity" "${LIVE_PORT_CAPACITY}=live_capacity" 1 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
     "10.0.0.3:1003:10.0.1.3:2003" \
     "192.0.2.10/0=1,2001:db8::1/0=2"
 
-LIVE_PORT_IPV6="$(find_udp_port)"
+LIVE_PORT_IPV6="$(find_udp_ports)" || exit 1
 run_live_case "sflow_live_exporter_ipv6_identity" "${LIVE_PORT_IPV6}=live_ipv6_identity" 1 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004" \
     "10.0.0.3:1003:10.0.1.3:2003" \
     "2001:db8::1/0=2,2001:db8::2/0=1"
 
-LIVE_PORT_LEFT="$(find_udp_port)"
-LIVE_PORT_RIGHT="$(find_udp_port)"
-while [ "$LIVE_PORT_LEFT" = "$LIVE_PORT_RIGHT" ]; do
-   LIVE_PORT_RIGHT="$(find_udp_port)"
-done
+ports="$(find_udp_ports 2)" || exit 1
+LIVE_PORT_LEFT="${ports% *}"
+LIVE_PORT_RIGHT="${ports#* }"
 run_live_case "sflow_live_exporter_concurrent" "${LIVE_PORT_LEFT}=live_concurrent_left ${LIVE_PORT_RIGHT}=live_concurrent_right" 2 \
     "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004,10.0.0.5:1005:10.0.1.5:2005" \
     "10.0.0.3:1003:10.0.1.3:2003,10.0.0.6:1006:10.0.1.6:2006" \
@@ -475,7 +475,8 @@ for family in 1 2; do
    fi
    name="subagents_$family"
    run_case "sflow_$name" "sflow:$WORKDIR/$name.pcap" 1 "$tuple,$tuple" "$overflow" "$counts"
-   run_live_case "sflow_live_$name" "$(find_udp_port)=$name" 1 "$tuple,$tuple" "$overflow" "$counts"
+   port="$(find_udp_ports)" || exit 1
+   run_live_case "sflow_live_$name" "$port=$name" 1 "$tuple,$tuple" "$overflow" "$counts"
 done
 
 if [ -s "$REGRESSION_FAIL_MARKER" ]; then

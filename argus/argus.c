@@ -303,11 +303,11 @@ ArgusCreatePIDFile (struct ArgusSourceStruct *src, char *pidpath, char *appname)
 
 
 static int
-ArgusConfigInteger(const char *name, const char *value, int min, int max)
+ArgusConfigIntegerBase(const char *name, const char *value, int min, int max, int base)
 {
    char *end;
    errno = 0;
-   long n = strtol(value, &end, 10);
+   long n = strtol(value, &end, base);
    if (end == value || errno == ERANGE || n < min || n > max)
       ArgusLog(LOG_ERR, "%s: expected an integer from %d to %d", name, min, max);
    while (isspace((unsigned char)*end))
@@ -315,6 +315,12 @@ ArgusConfigInteger(const char *name, const char *value, int min, int max)
    if (*end)
       ArgusLog(LOG_ERR, "%s: expected an integer from %d to %d", name, min, max);
    return (int)n;
+}
+
+static int
+ArgusConfigInteger(const char *name, const char *value, int min, int max)
+{
+   return ArgusConfigIntegerBase(name, value, min, max, 10);
 }
 
 static int
@@ -822,6 +828,11 @@ main (int argc, char *argv[])
    sigignore(SIGPIPE);
 #else
    (void) signal (SIGPIPE, SIG_IGN);
+#endif
+#ifdef SIGXFSZ
+   /* Let write() report EFBIG so the other outputs can drain in either mode. */
+   if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR)
+      ArgusLog(LOG_ERR, "Cannot ignore SIGXFSZ: %s", strerror(errno));
 #endif
  
    (void) signal (SIGHUP,  (void (*)(int)) ArgusScheduleShutDown);
@@ -1449,6 +1460,8 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                               setArgusID (ArgusSourceTask, optarg, slen, ARGUS_TYPE_STRING);
 
                            } else {
+                              /* ArgusParseSourceID copies the expanded value before returning. */
+                              char buf[128];
                               if (optarg && (*optarg == '`')) {
                                  char *ptr = NULL;
                                  char *tptr = strchr((optarg + 1), '`');
@@ -1464,7 +1477,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                     *tptr = '\0';
                                     if (!(strcmp (optarg, "hostname"))) {
                                        if ((fd = popen("hostname", "r")) != NULL) {
-                                          char buf[128], *sptr;
+                                          char *sptr;
                                           ptr = NULL;
                                           clearerr(fd);
                                           while ((ptr == NULL) && !(feof(fd)))
@@ -1485,7 +1498,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                           else
                                              snprintf(buf, sizeof(buf), "\"%s\"",  ptr);
 
-                                          optarg = strdup(buf);
+                                          optarg = buf;
 
                                        } else
                                           ArgusLog (LOG_ERR, "ArgusParseResourceFile(%s) System error: popen() %s\n", file, strerror(errno));
@@ -1495,20 +1508,19 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                        uuid_t id;
                                        struct timespec ts = {0,0};
                                        if (gethostuuid(id, &ts) == 0) {
-                                          char buf[128], sbuf[64];
+                                          char sbuf[64];
                                           uuid_unparse(id, sbuf);
 
                                           if (appendInf)
                                              snprintf(buf, sizeof(buf), "%s/inf", sbuf);
                                           else
                                              snprintf(buf, sizeof(buf), "%s", sbuf);
-                                          optarg = strdup(buf);
+                                          optarg = buf;
                                        } else
                                           ArgusLog (LOG_ERR, "ArgusParseResourceFile(%s) System error: gethostuuid() %s\n", file, strerror(errno));
 #else
 # ifdef HAVE_MACHINE_ID
                                        char uuidstr[64];
-                                       char buf[128];
 
                                        bzero(uuidstr, 64);
                                        if (__linux_get_machine_id_uuid(uuidstr, 37) == 0) {
@@ -1516,7 +1528,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                                              snprintf(buf, sizeof(buf), "%s/inf", uuidstr);
                                           else
                                              snprintf(buf, sizeof(buf), "%s", uuidstr);
-                                          optarg = strdup(buf);
+                                          optarg = buf;
                                        } else {
                                           ArgusLog(LOG_ERR, "%s(%s) unable to "
                                                    "read system UUID\n",
@@ -1525,14 +1537,13 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
 #else
 #  ifdef CYGWIN
                                        char uuidstr[64];
-                                       char buf[128];
 
                                        if (__wmic_get_uuid(uuidstr, 37) == 0) {
                                           if (appendInf)
                                              snprintf(buf, sizeof(buf), "%s/inf", uuidstr);
                                           else
                                              snprintf(buf, sizeof(buf), "%s", uuidstr);
-                                          optarg = strdup(buf);
+                                          optarg = buf;
                                        } else {
                                           ArgusLog(LOG_ERR, "%s(%s) unable to " "read system UUID\n", __func__, file);
                                        }
@@ -1861,6 +1872,11 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            }
                            if (!model->ArgusFlowKey)
                               ArgusLog(LOG_ERR, "%s:%d: missing flow key", file, linenum);
+                           /* Modifiers extend a base descriptor, even when listed first. */
+                           if (!(model->ArgusFlowKey & (ARGUS_FLOW_KEY_CLASSIC5TUPLE |
+                                                       ARGUS_FLOW_KEY_LAYER_2_MATRIX |
+                                                       ARGUS_FLOW_KEY_LAYER_3_MATRIX)))
+                              setArgusFlowKey(model, ARGUS_FLOW_KEY_CLASSIC5TUPLE);
                            break;
                         }
 
@@ -2017,11 +2033,11 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
                         }
                         case ARGUS_IP_TIMEOUT: {
-                           setArgusIpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
+                           setArgusIpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUS_MAX_TIMEOUT));
                            break;
                         }
                         case ARGUS_TCP_TIMEOUT: {
-                           setArgusTcpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
+                           setArgusTcpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUS_MAX_TIMEOUT));
                            break;
                         }
                         case ARGUS_TCP_FALLOW_TIMEOUT: {
@@ -2029,23 +2045,23 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            break;
                         }
                         case ARGUS_ICMP_TIMEOUT: {
-                           setArgusIcmpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
+                           setArgusIcmpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUS_MAX_TIMEOUT));
                            break;
                         }
                         case ARGUS_IGMP_TIMEOUT: {
-                           setArgusIgmpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
+                           setArgusIgmpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUS_MAX_TIMEOUT));
                            break;
                         }
                         case ARGUS_FRAG_TIMEOUT: {
-                           setArgusFragTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
+                           setArgusFragTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUS_MAX_TIMEOUT));
                            break;
                         }
                         case ARGUS_ARP_TIMEOUT: {
-                           setArgusArpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
+                           setArgusArpTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUS_MAX_TIMEOUT));
                            break;
                         }
                         case ARGUS_OTHER_TIMEOUT: {
-                           setArgusOtherTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUSTIMEOUTQS-1));
+                           setArgusOtherTimeout(model, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 0, ARGUS_MAX_TIMEOUT));
                            break;
                         }
 
@@ -2111,7 +2127,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                         case ARGUS_INTERFACE_SCAN_INTERVAL: {
                            long num;
 
-                           num = ArgusConfigInteger(ArgusResourceFileStr[i], optarg, INT_MIN, INT_MAX);
+                           num = ArgusConfigIntegerBase(ArgusResourceFileStr[i], optarg, INT_MIN, INT_MAX, 0);
                            if (num <= 0) {
                               ArgusLog(LOG_WARNING,
                                        "%s: Scan interval must be positive integer.  Using 1 second.\n",

@@ -190,7 +190,7 @@ sleep 1
 if ! kill -0 "$PID" 2>/dev/null; then
    fail "live sFlow listener exited before malformed datagrams were sent (see $LIVE_LOG)"
 else
-   python3 - "$SFLOW_PORT" "$WORKDIR/live_payloads.bin" <<'PY'
+   if ! python3 - "$SFLOW_PORT" "$WORKDIR/live_payloads.bin" <<'PY'
 import socket
 import struct
 import sys
@@ -207,6 +207,10 @@ with open(payload_path, "rb") as source:
         sock.sendto(source.read(length), ("127.0.0.1", port))
 sock.close()
 PY
+   then
+      fail "could not send the live sFlow test datagrams"
+      exit 1
+   fi
    sleep 1
 
    if kill -0 "$PID" 2>/dev/null; then

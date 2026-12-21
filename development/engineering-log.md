@@ -68,6 +68,46 @@ The [client release action](releases/5.2.0/client-handoff.md#endpoint-locality-c
 tracks score ordering, symbolic names and direction correction through labelers
 before client release. This feature branch does not advance the RC.
 
+## 2026-12-21 — Codex — Independent sensor review of `1316f3a`
+
+Recommend holding this candidate. [V005](releases/5.2.0/verification.md#v005)
+confirms 001–004 in both macOS builds. The threaded suite passed 33/35
+and the alternate suite 32/34. Staged installation, targeted sanitizers
+and SASL checks passed. The client handoff now includes IPv6 direction
+correction. [V006](releases/5.2.0/verification.md#v006) matched all 40,000
+decoded UDP rows across three revisions but found increased wall time and
+peak RSS relative to `2507d13` (006).
+
+Fix 001 and 002 first, resolve 003 and 004, investigate 006 and rerun the
+revised candidate. Linux CI, enabled libwrap, physical interface churn,
+sustained soak and release artifact qualification remain outstanding.
+
+## 2026-12-21 — Codex — Local corrections on `1316f3a`
+
+[V007](releases/5.2.0/verification.md#v007) identifies the local patch and
+verifies 001–004 on macOS. The full suites passed 35/35 and 34/34.
+[V008](releases/5.2.0/verification.md#v008) shows how removing unused
+allocation metadata returned peak memory to 157 MiB on the matched replay.
+[V009](releases/5.2.0/verification.md#v009) records staged installation and
+the three-minute paced check. Updated the RC workflow and client handoff.
+
+Keep release on hold until a clean candidate has cross-platform evidence.
+Linux CI with libwrap (005), Linux performance (006), physical interface
+changes, extended live operation and final artifact sign-off remain open.
+
+## 2026-12-21 — Codex — macOS qualification of `a7acf86`
+
+[V010](releases/5.2.0/verification.md#v010) ties the saved results to the
+committed sensor. Added a raw IPv6 replay case and documented the IPv4
+and IPv6 locality issue in `ralabel` 5.0.4. With the new test, the macOS
+suites passed 35/35 and 34/34 [in V011](releases/5.2.0/verification.md#v011).
+[V012](releases/5.2.0/verification.md#v012) confirms the staged RC, paced
+drain and 500,000-packet replay at the pre-locality memory footprint.
+
+Skipped remaining Linux checks by request. Findings 005 and 006 remain
+open. Next, verify physical interface changes and extended live operation
+on a dedicated sensor. Release approval and final packaging are pending.
+
 ## 2026-12-21 — Codex — Linux sensor qualification
 
 [V013](releases/5.2.0/verification.md#v013) records Linux CI-equivalent
@@ -75,5 +115,6 @@ checks and the sustained flow-table measurement at `1316f3a2`. SASL, TCP
 wrappers and non-threaded sFlow passed; file-limit replay failed in both
 threading modes and the configuration fixture rejected `0x10`. No sensor fix.
 
-**Next:** Obtain the shared records defining 006 and V005–V012, reconcile the
-candidate, and repeat failed checks before combining Linux and macOS evidence.
+**After merging `331ac4f`:** V005–V012 and the criteria for 006 are now
+available. Run the current RC workflow and matched performance replay on Linux;
+the older Linux results do not qualify the updated candidate.
