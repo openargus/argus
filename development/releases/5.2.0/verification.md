@@ -554,6 +554,113 @@ checks in this focused run. The subsequent merge supplied V005–V012 and the 00
 qualification on the updated RC; this benchmark does not reproduce the matched
 replay in [V012](#v012).
 
+## V014
+
+**2026-12-21 · Codex · Linux matched replay · [ARGUS-520-006](findings.md#argus-520-006)**
+
+Repeated [V006](#v006), [V008](#v008) and [V012](#v012) with locality off.
+Clean `git archive` exports; the uncommitted engineering log was not an input.
+No sensor, reader or fixture changes. Revisions in table order:
+
+- Pre-locality: `2507d1368c836af271662e2c37e262d5bc12350d`.
+- Pre-fix: `1316f3a2f04e54a24d89869b9fd1bb6ee3a4c1ed`.
+- Merged RC: `5d24060a187913fd81de8406c9713d6e2aea7884`; sensor sources,
+  headers and configure match the V012 sensor `a7acf86b9db7f12b827b44fb5a7bbc8df9fed4cb`.
+
+Ubuntu 24.04.5 LTS, kernel `7.0.0-34-generic`, x86_64 AMD EPYC (16 logical
+CPUs), glibc `2.39-0ubuntu8.13`, GCC `13.3.0-6ubuntu2~24.04.2`, libpcap
+1.10.4, zlib 1.3. For each export: `CC=gcc CFLAGS='-O2 -g' ./configure && make -j4`.
+Only `.threads` tracked; threads, nanoseconds, `ARGUSMEMDEBUG` and POSIX aligned
+allocation enabled, debug, SASL and libwrap disabled. All three builds passed.
+
+**Correctness.** Generated the 29,000,024-byte pcap with the V006 Python block;
+SHA-256 `8f598d8a8af69957521b1d154e6cc842e162b197440530a33d8527b38fb4a458`.
+Ran the V006 command with a fresh regular output per build. All three streams
+were 4,160,768 bytes. Direct v5 parsing verified source ID 99, the 40,000
+distinct expected IPv4 UDP tuples, exact per-port source packet/byte counts,
+first/last and context creation timestamps. Status and STOP MAR deltas summed to
+40,000 created flows, 500,000 packets, 21,000,000 bytes and zero drops; one
+STOP was last. Each stream sampled 40,000 on the status queue (all flows live)
+and 40,000 queued for output. These are separate maxima of MAR snapshots, not
+continuous queue high-water instrumentation.
+
+The installed `ra` matched the binary in the clean `f5bfd3af` client tree
+(binary SHA-256 `0493edd6da835bc15850b88701e2b6e2521e34b99c3ce78d2db6784780e86a8a`).
+Use the V006 reader command, selecting numeric UDP rows with
+`awk -F, '$4 == "17"'` before `LC_ALL=C sort | sha256sum`. This reader also
+prints a header and host-timed MARs; whole-text hashes are not comparable.
+All three sets of 40,000 UDP rows hashed to
+`4432d72be48f3833e6ded0e8521c8ff07cd783b35b60e039f51441ee7652bbd5`.
+This is a same-reader comparison, not the V007 `ra` 5.0.4 digest.
+
+**Replay.** Serial runs in the revision order above, reversing each round;
+discard one warm-up and take the median of 11 measured runs per build and
+metric. V006 options: `-X -H 65536 -e 99 -P 0 -S 60 -M 0 -r bench.pcap -w -`
+with stdout and stderr to `/dev/null`. Wall = monotonic time from spawn through
+`wait4`; CPU = child user + system time; Linux `ru_maxrss` KiB divided by
+1024. For close-to-exit, repeat separately with `-r -`: write and flush the
+same capture into stdin, then time close through exit. This includes residual
+input processing, serialization and shutdown, not just output writes.
+
+| Revision | Wall ms | CPU ms | Peak RSS MiB | M packets/s | Close to exit ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `2507d13` | 283.22 | 283.28 | 87.98 | 1.77 | 60.17 |
+| `1316f3a` | 324.32 | 322.48 | 85.64 | 1.54 | 62.28 |
+| `5d24060` | 305.80 | 305.43 | 88.07 | 1.64 | 65.08 |
+
+**Allocation.** Configured DWARF sizes for live flow / debug header / queued
+record were `1976/48/1556`, `1984/48/1576`, `1984/32/1576` bytes respectively.
+To repeat the glibc probe, retain 40,000 pairs: `posix_memalign` at 64-byte
+alignment for flow + one header, then `calloc` for record + two headers (list
+pool and debug allocator). Query `malloc_usable_size` before freeing. All
+pairs within each revision agreed:
+
+| Revision | Flow requested / usable bytes | Record requested / usable bytes |
+| --- | ---: | ---: |
+| `2507d13` | 2024 / 2024 | 1652 / 1656 |
+| `1316f3a` | 2032 / 2040 | 1672 / 1672 |
+| `5d24060` | 2016 / 2024 | 1640 / 1640 |
+
+Linux did not reproduce the Darwin 512-byte flow allocation jump. Usable
+allocation size is not total process memory: the pre-fix build had larger
+allocations but lower measured RSS. Do not infer allocator causality from RSS.
+
+**Lookup versus allocation.** Ran the unchanged `bench_flow_table.sh` in
+`security-review/regression-tests/` with `BENCH_WINDOWS=8` and `BENCH_MODE=create`
+and `table`. Three runs per mode and revision; reverse revision order in the
+middle run. Defaults: 32,768 live flows, 65,536 buckets, mixed IPv4/IPv6.
+All 18 runs passed identity and occupancy assertions. Below: median of three
+reported CPU means (8,388,608 inserts and as many hits per run after warm-up).
+Table mode reuses objects; create mode also allocates, initializes and enqueues
+them. Differences between these modes are not a pure allocator timer.
+
+| Revision | Table insert ns | Table hit ns | Create insert ns | Create hit ns |
+| --- | ---: | ---: | ---: | ---: |
+| `2507d13` | 44.69 | 57.96 | 341.25 | 124.54 |
+| `1316f3a` | 70.92 | 100.59 | 349.25 | 152.22 |
+| `5d24060` | 46.67 | 60.79 | 340.94 | 119.33 |
+
+**Two-build confirmation.** After all benchmarks finished, repeated just
+baseline and RC, with `taskset -c 2,3` inherited by the driver and children;
+same alternating order, warm-up and 11 measured rounds. Neither CPU was reserved.
+[Per-round data](v014-linux-replay.csv) includes both series; round 0 is warm-up.
+
+| Revision | Wall ms (min–max) | CPU ms | Peak RSS MiB | Close to exit ms |
+| --- | ---: | ---: | ---: | ---: |
+| `2507d13` | 296.36 (255.45–372.65) | 299.65 | 88.04 | 58.17 |
+| `5d24060` | 305.40 (283.84–357.07) | 309.04 | 88.02 | 61.70 |
+
+**Disposition.** Correctness passed; RC and pre-locality peak RSS differed
+by less than 0.1 MiB in both series. RC median wall time was 8.0% higher in
+the three-build series and 3.1% higher in the two-build repeat. Median
+close-to-exit was 4.91 and 3.54 ms longer respectively. Timing ranges overlap;
+the RC was slower in only 5 of 11 paired file runs in the repeat. These data
+neither establish a stable throughput regression nor demonstrate timing parity.
+Linux measurement is complete; obtain a maintainer decision on the timing
+tradeoff or repeat on a dedicated host with an agreed tolerance before closing
+006. No comparison to `v5.0.4`, alternate feature builds, full Linux CI (005),
+sanitizers, live capture, soak or packaging in this 006-only run.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

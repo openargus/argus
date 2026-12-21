@@ -114,7 +114,7 @@ evidence including libwrap remain open.
 
 ## ARGUS-520-006
 
-**Fixed — awaiting verification · Replay time and peak memory with locality disabled**
+**In progress · Memory fix verified; replay timing awaits disposition**
 
 On macOS arm64, [V006](verification.md#v006) measured 238.2 ms and
 183.2 MiB for `1316f3a` versus 212.5 ms and 157.0 MiB for `2507d13`.
@@ -123,9 +123,15 @@ the memory increase to a larger allocator size class. Removing two unused
 return-address slots in `13ead87` restored the prior peak RSS and replay
 performance on macOS. [V012](verification.md#v012) confirms the result
 on `a7acf86`. [V013](verification.md#v013) measures Linux flow-table costs on
-the older sensor only; Linux matched replay confirmation remains open.
+the older sensor only.
 
 **Acceptance** Repeat the matched workload with comparable optimized builds.
 Separate allocation, lookup and output costs, including peak live flows and
 queued records. Check Linux and macOS. Document the resolution or a maintainer
 decision on the measured tradeoff before sign-off.
+
+**Linux result:** [V014](verification.md#v014) verified identical decoded UDP
+rows and the pre-locality memory footprint on `5d24060`. Median replay time was
+8.0% above baseline, 3.1% in a two-build repeat with fixed affinity; the
+timing ranges overlapped. Both platforms now have matched measurements. Keep
+006 open for maintainer disposition or a dedicated-host timing repeat.

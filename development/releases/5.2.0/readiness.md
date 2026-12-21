@@ -8,8 +8,8 @@ identifies the clean commit. [V011](verification.md#v011) and
 changes with the same sensor sources.
 
 **Next action** Exercise real interface changes and sustained live capture
-on a dedicated sensor. The remaining Linux checks were skipped this session.
-Cross-platform evidence for 005 and 006 remains outstanding. The maintainer
+on a dedicated sensor. Complete Linux CI coverage for 005 and disposition the
+Linux replay timing in [V014](verification.md#v014) for 006. The maintainer
 retains the release decision.
 
 | Area | State | Evidence and remaining work |
@@ -21,7 +21,7 @@ retains the release decision.
 | Build coverage | Partial | [005](findings.md#argus-520-005) needs hosted results or equivalent Linux evidence with libwrap. [V013](verification.md#v013) covers Linux SASL and libwrap on the older `1316f3a` only. |
 | Memory and regression tests | Verified locally | [V011](verification.md#v011) confirms 35/35 threaded, 34/34 alternate and 20/20 stress iterations with the new test. The 735-input replay was on [V007](verification.md#v007). |
 | v5 compatibility | Partial | [V012](verification.md#v012) matched 40,000 decoded rows. Default `ralabel` 5.0.4 correction can [swap IPv4 and IPv6 locality scores](client-handoff.md#endpoint-locality-client-release-action). |
-| Performance | Partial | [V012](verification.md#v012) confirms 157 MiB peak RSS on macOS. [006](findings.md#argus-520-006) remains open for Linux. |
+| Performance | Partial | [V012](verification.md#v012) and [V014](verification.md#v014) match pre-locality peak RSS on macOS and Linux. [006](findings.md#argus-520-006) remains open for the Linux timing decision. |
 | Packaging and documentation | Partial | [V012](verification.md#v012) checks both staged RC builds. Set the final version and date at approval, then rebuild and verify the release artifact. |
 | Client handoff | Open | [Examples and expected fields](client-handoff.md) updated. Client qualification follows sensor release. |
 

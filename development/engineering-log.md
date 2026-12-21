@@ -118,3 +118,13 @@ threading modes and the configuration fixture rejected `0x10`. No sensor fix.
 **After merging `331ac4f`:** V005–V012 and the criteria for 006 are now
 available. Run the current RC workflow and matched performance replay on Linux;
 the older Linux results do not qualify the updated candidate.
+
+## 2026-12-21 — Codex — Linux matched replay for ARGUS-520-006
+
+[V014](releases/5.2.0/verification.md#v014) compares `5d24060` with `2507d13`
+and `1316f3a`. All three matched 40,000 UDP flows through the final STOP. RC
+peak RSS matched the pre-locality baseline; median replay time was 8.0% higher,
+or 3.1% higher in a two-build repeat. No sensor changes or full CI run.
+
+**Next:** Maintainer timing disposition or a dedicated-host repeat for 006;
+current-candidate Linux CI for 005 is separate and remains open.
