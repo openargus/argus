@@ -43,6 +43,7 @@
 #include <ArgusOutput.h>
 #include <ArgusSource.h>
 #include <ArgusUtil.h>
+#include <string.h>
 
 
 struct ArgusSystemFlow *
@@ -52,6 +53,7 @@ ArgusCreateICMPv6Flow (struct ArgusModelerStruct *model, struct icmp6_hdr *icmp)
 
    if (STRUCTCAPTURED(model, *icmp)) {
       struct ArgusICMPv6Flow *icmpv6Flow = &model->ArgusThisFlow->icmpv6_flow;
+      const struct ip6_hdr *ip = model->ArgusThisIpHdr;
 
       icmpv6Flow->type = icmp->icmp6_type;
 
@@ -102,7 +104,16 @@ ArgusCreateICMPv6Flow (struct ArgusModelerStruct *model, struct icmp6_hdr *icmp)
          }
       }
 
-      if (model->state & ARGUS_DIRECTION) {
+      /* A reply mapped to its request type must also use request-order
+       * endpoints for lookup. Keep the observed direction for accounting. */
+      if (icmpv6Flow->type != icmp->icmp6_type) {
+         memcpy(icmpv6Flow->ip_src, &ip->ip6_dst, sizeof(ip->ip6_dst));
+         memcpy(icmpv6Flow->ip_dst, &ip->ip6_src, sizeof(ip->ip6_src));
+         model->state |= ARGUS_DIRECTION;
+         model->ArgusThisFlow->hdr.subtype |= ARGUS_REVERSE;
+      } else {
+         memcpy(icmpv6Flow->ip_src, &ip->ip6_src, sizeof(ip->ip6_src));
+         memcpy(icmpv6Flow->ip_dst, &ip->ip6_dst, sizeof(ip->ip6_dst));
       }
 
       retn = (struct ArgusSystemFlow *) model->ArgusThisFlow;
@@ -240,7 +251,6 @@ ArgusCreateICMPFlow (struct ArgusModelerStruct *model, struct ip *ip)
 }
 
 
-#include <string.h>
 #include <errno.h>
 
 void ArgusUpdateICMPState (struct ArgusModelerStruct *, struct ArgusFlowStruct *, unsigned char *);

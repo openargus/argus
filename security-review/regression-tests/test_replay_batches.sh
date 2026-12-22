@@ -171,6 +171,69 @@ with tempfile.TemporaryDirectory() as tmp:
     check_management(data, (3, 154, 1), 229)
     print('PASS: raw IPv6 preserves UDP direction, locality and management totals through STOP')
 
+    # ARGUS-520-007: two router solicitations with identical type/code must
+    # remain distinct even when locality is disabled. Use UDP as a control.
+    local = IPv6Address('fe80::1234').packed
+    peer = IPv6Address('fe80::5678').packed
+    routers = IPv6Address('ff02::2').packed
+    mac = {local: ethernet[6:12], peer: ethernet[:6], routers: bytes.fromhex('333300000002')}
+
+    def replay6(proto, packets, locality='yes', options=''):
+        with capture.open('wb') as out:
+            out.write(header)
+            for i, (src, dst, body) in enumerate(packets):
+                frame = mac[dst] + mac[src] + b'\x86\xdd'
+                frame += struct.pack('!IHBB', 6 << 28, 8, proto, 255) + src + dst + bytes.fromhex(body)
+                out.write(struct.pack('<4I', 1000, i * 100, len(frame), len(frame)) + frame)
+        conf.write_text(f'ARGUS_GENERATE_LOCALITY={locality}\n'
+                        f'ARGUS_INTERFACE_ADDRESS={capture},fe80::1234/64\n' + options)
+        data = subprocess.check_output(command + ['-H', '16', '-S', '60', '-M', '0', '-e', '99'], timeout=5)
+        rows = {}
+        for fields in flows(data):
+            flow = fields[2]
+            assert (flow[1] & 0x3f, flow[2], flow[3], flow[36]) == (1, 2, 11, proto)
+            pair = flow[4:20], flow[20:36]
+            detail = struct.unpack_from('!HH' if proto == 17 else '!BB', flow, 40)
+            if flow[1] & 0x40:
+                pair = pair[::-1]
+                if proto == 17:
+                    detail = detail[::-1]
+            assert pair not in rows, pair
+            if locality == 'yes':
+                scores = {local: 0, peer: 1, routers: 2}
+                assert fields[0x6a][2] == 3 and fields[0x6a][6:8] == bytes(scores[a] for a in pair)
+            else:
+                assert 0x6a not in fields
+            metric = fields[0x10]
+            if metric[2] == 6:  # source only, short counters
+                counts = struct.unpack('!HH', metric[4:]) + (0, 0)
+            else:
+                assert metric[2] == 1  # both directions, byte counters
+                counts = struct.unpack('!4B', metric[4:])
+            rows[pair] = detail, counts
+        check_management(data, (len(packets), 62 * len(packets), len(rows)), 1)
+        return rows
+
+    single = (1, 62, 0, 0)
+    for proto, detail, first, second in [(17, (12000, 9000), '2ee0232800089e1c', '2ee02328000859d8'),
+                                         (58, (133, 0), '85006b0300000000', '850026bf00000000')]:
+        for enabled in ('no', 'yes'):
+            rows = replay6(proto, [(local, routers, first), (peer, routers, second)], enabled)
+            assert rows == {(src, routers): (detail, single) for src in (local, peer)}, (proto, enabled, rows)
+
+    # Echo identifier 1234, requests 1 and 2, one reply. The first observed
+    # packet determines report direction, even when it is the reply.
+    request = (peer, local, '8000153c04d20001')
+    reply = (local, peer, '8100143c04d20001')
+    again = (peer, local, '8000153b04d20002')
+    assert replay6(58, [request, reply, again]) == {
+        (peer, local): ((128, 0), (2, 124, 1, 62))}
+    assert replay6(58, [reply, request, again]) == {
+        (local, peer): ((128, 0), (1, 62, 2, 124))}
+    assert replay6(58, [request, reply], options='ARGUS_FLOW_TYPE=Unidirectional\n') == {
+        (peer, local): ((128, 0), single), (local, peer): ((129, 0), single)}
+    print('PASS: ICMPv6 solicitation identity, UDP control, echo direction, locality and final STOP')
+
     # A single dispatch delivers two packets and encounters a partial third.
     # Wait for both reports before finishing the third and appending a fourth.
     conf.write_text('ARGUS_GENERATE_HASH_METRICS=yes\nARGUS_PCAP_DISPATCH_NUM=16\n')
