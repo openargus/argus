@@ -96,7 +96,7 @@ clamping and rejection of malformed input passed in both modes.
 
 ## ARGUS-520-005
 
-**In progress · Candidate CI coverage**
+**Verified · Candidate CI coverage on `412415a`**
 
 At `1316f3a` the [workflow](../../../.github/workflows/ci.yml) selected pushes to `main`
 and pull requests targeting `main`. A direct push to `argus-5.2.0.rc` alone
@@ -117,8 +117,8 @@ hosted SASL/libwrap and both non-threaded precision jobs on `7fcc05f`, but
 the Ubuntu regression job passed only 33/35. [V016](verification.md#v016)
 records local investigation and corrections. [V017](verification.md#v017)
 verifies all four hosted Ubuntu jobs on `7ddc9540`, including the complete
-regression suite. [V022](verification.md#v022) records the subsequent
-Ubuntu and macOS checks for `412415a`. Recheck the chosen candidate after
+regression suite. [V022](verification.md#v022) verifies all four Ubuntu
+and three macOS jobs on `412415a`. Recheck the chosen candidate after
 integrating the ICMPv6 fix.
 
 ## ARGUS-520-006

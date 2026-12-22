@@ -185,7 +185,9 @@ Fix `08e4ef8` on `fix/icmpv6-flow-identity` passed 35/35 threaded and
 [client handoff](releases/5.2.0/client-handoff.md#ipv6-metric-counters)
 records a separate `ra` 5.2.0 counter discrepancy.
 
-[V022](releases/5.2.0/verification.md#v022) covers hosted CI on `412415a`.
+[V022](releases/5.2.0/verification.md#v022) confirms all seven hosted CI
+jobs passed on `412415a`. The macOS build passed on the third attempt
+after two runner allocation failures, closing 005 for this revision.
 [V023](releases/5.2.0/verification.md#v023) accounts for 900,000 live
 loopback packets and 60,000 bridge packets on the fix through final STOP.
 Keep the release on hold pending independent review, integration, repeat

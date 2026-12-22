@@ -825,16 +825,20 @@ added `-ltirpc` at link time. These were local checks on the fix branch.
 [Workflow 50933266946](https://github.com/openargus/argus/actions/runs/50933266946)
 ran on the push of `412415a153ac28fa606112db8e7cf50edcc4653b`. This revision
 includes the IPv6 matrix and configuration changes. It predates `08e4ef8`.
+All seven jobs passed on the same SHA after retrying the macOS build.
 
 - The [macOS threaded suite](https://github.com/openargus/argus/actions/runs/50933266946/job/157230740219)
   passed 35/35 including all 20 sanitizer stress iterations. The log confirms
   IPv6 matrix direction and locality, and classic and matrix term ordering.
   The [macOS sanitizer job](https://github.com/openargus/argus/actions/runs/50933266946/job/157230740201)
   passed its regression scripts and replayed 735/735 saved inputs.
-- GitHub cancelled the first [macOS build](https://github.com/openargus/argus/actions/runs/50933266946/job/157230739901)
-  after 15 minutes. The job had no runner and no steps; the annotations
+- GitHub cancelled the [first macOS build](https://github.com/openargus/argus/actions/runs/50933266946/job/157230739901)
+  and [second attempt](https://github.com/openargus/argus/actions/runs/50933266946/job/157239597564)
+  after 15 minutes each. Neither acquired a runner or ran a step. GitHub
   reported hosted arm64 capacity constraints. Retried only that job.
-  The local equivalent on a clean macOS arm64 export passed `./configure`,
+  The [third attempt](https://github.com/openargus/argus/actions/runs/50933266946/job/157248286250)
+  passed in 42 seconds. Its log confirms the checkout SHA and both listener
+  checks. A clean local macOS arm64 export also passed `./configure`,
   `make -j4`, `test_sasl_authentication.sh` and `test_tcp_wrappers.sh`.
   The default build rejected a required SASL configuration and operated
   TCP and Unix listeners without libwrap.

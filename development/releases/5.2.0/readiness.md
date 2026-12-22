@@ -13,7 +13,7 @@ extended operation on a dedicated sensor and artifact approval remain open.
 | Flow identity and accounting | Blocked on RC | [V020](verification.md#v020) covers explicit keys and IPv6 matrices. [V021](verification.md#v021) compares ICMPv6 on the RC and fix branch. |
 | Output and concurrency | Verified locally | [002](findings.md#argus-520-002) passed file-limit and final drain checks. [V012](verification.md#v012) matched paced file and socket output through STOP. |
 | Configuration compatibility | Verified locally | [003](findings.md#argus-520-003), [004](findings.md#argus-520-004) and hostname expansion passed in all four [V011 builds](verification.md#v011). |
-| Build coverage | RC checks | [V022](verification.md#v022) covers the pushed `412415a`. Repeat CI after integrating the ICMPv6 change. |
+| Build coverage | Verified on `412415a` | [V022](verification.md#v022) confirms all seven hosted jobs passed. Repeat CI after integrating the ICMPv6 change. |
 | Memory and regression tests | Verified locally | [V021](verification.md#v021) covers 35/35 threaded, 34/34 alternate, 20/20 stress iterations and 735 saved inputs on both platforms. |
 | v5 compatibility | Partial | [V012](verification.md#v012) matched 40,000 decoded rows. Check [locality correction](client-handoff.md#endpoint-locality-client-release-action) and [IPv6 counters](client-handoff.md#ipv6-metric-counters) during client review. |
 | Performance | Replay timing accepted | [V012](verification.md#v012) and [V014](verification.md#v014) match pre-locality peak RSS on macOS and Linux. The maintainer accepted the measured Linux slowdown for 5.2.0 ([006](findings.md#argus-520-006)); timing parity is not claimed. |
