@@ -202,12 +202,18 @@ with tempfile.TemporaryDirectory() as tmp:
     routers = IPv6Address('ff02::2').packed
     mac = {local: ethernet[6:12], peer: ethernet[:6], routers: bytes.fromhex('333300000002')}
 
-    def replay6(proto, packets, locality='yes', options=''):
+    def replay6(proto, packets, locality='yes', options='', cooked=False):
+        linktype = 113 if cooked else 1
+        frame_size = 64 if cooked else 62
         with capture.open('wb') as out:
-            out.write(header)
+            out.write(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, linktype))
             for i, (src, dst, body) in enumerate(packets):
-                frame = mac[dst] + mac[src] + b'\x86\xdd'
+                if cooked:
+                    frame = struct.pack('!HHH8sH', 2 if dst == routers else 0, 1, 6, mac[src], 0x86dd)
+                else:
+                    frame = mac[dst] + mac[src] + b'\x86\xdd'
                 frame += struct.pack('!IHBB', 6 << 28, 8, proto, 255) + src + dst + bytes.fromhex(body)
+                assert len(frame) == frame_size
                 out.write(struct.pack('<4I', 1000, i * 100, len(frame), len(frame)) + frame)
         conf.write_text(f'ARGUS_GENERATE_LOCALITY={locality}\n'
                         f'ARGUS_INTERFACE_ADDRESS={capture},fe80::1234/64\n' + options)
@@ -238,15 +244,21 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert metric[2] == 1  # both directions, byte counters
                 counts = struct.unpack('!4B', metric[4:])
             rows[key] = counts
-        check_management(data, (len(packets), 62 * len(packets), len(rows)), 1)
+        check_management(data, (len(packets), frame_size * len(packets), len(rows)), linktype)
         return rows
 
     single = (1, 62, 0, 0)
+    # ARGUS-520-010: SLL metrics count the IP packet only, while MARs
+    # include the 16-byte cooked header. No synthetic Ethernet bytes count.
+    cooked_single = (1, 48, 0, 0)
     for proto, detail, first, second in [(17, (12000, 9000), '2ee0232800089e1c', '2ee02328000859d8'),
                                          (58, (133, 0, 0), '85006b0300000000', '850026bf00000000')]:
+        packets = [(local, routers, first), (peer, routers, second)]
         for enabled in ('no', 'yes'):
-            rows = replay6(proto, [(local, routers, first), (peer, routers, second)], enabled)
+            rows = replay6(proto, packets, enabled)
             assert rows == {(src, routers, detail): single for src in (local, peer)}, (proto, enabled, rows)
+        rows = replay6(proto, packets, cooked=True)
+        assert rows == {(src, routers, detail): cooked_single for src in (local, peer)}, (proto, rows)
 
     # Interleave two IDs on the same endpoints. The second request for
     # 0x1234 changes sequence number but stays in the original flow.
@@ -272,6 +284,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert replay6(58, [request, reply], options='ARGUS_FLOW_TYPE=Unidirectional\n') == {
         (peer, local, echo): single, (local, peer, (129, 0, 0x1234)): single}
     print('PASS: ICMPv6 solicitation identity, UDP control, echo IDs and direction, locality and final STOP')
+
+    assert replay6(58, [request, other, reply, again], cooked=True) == {
+        (peer, local, echo): (2, 96, 1, 48),
+        (peer, local, (128, 0, 0x5678)): cooked_single}
+    assert replay6(58, [reply, request, again], cooked=True) == {
+        (local, peer, echo): (1, 48, 2, 96)}
+    print('PASS: Linux cooked IPv6 UDP, solicitations and echoes preserve payload and capture totals')
 
     # NetFlow v9 fields 178/179 give type/code. Field 11 (L4_DST_PORT)
     # overlaps the captured echo ID slot, but has no echo ID semantics.

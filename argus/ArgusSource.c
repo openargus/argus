@@ -4690,7 +4690,8 @@ ArgusSllPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
    length -= SLL_HDR_LEN;
    caplen -= SLL_HDR_LEN;
-   p += SLL_HDR_LEN;
+   if ((caplen > length) || (length > (unsigned int)(INT_MAX - sizeof(*ep))))
+      return;
 
    if (caplen > (sizeof(src->ArgusSllPkt) - sizeof(*ep))) {
       /*
@@ -4709,11 +4710,13 @@ ArgusSllPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
    ep->ether_type = sllp->sll_protocol;
 
-   memcpy((ep + 1), p, caplen);
+   memcpy(ep + 1, p + SLL_HDR_LEN, caplen);
 
-   model->ArgusThisSnapEnd = ((unsigned char *)ep) + sizeof(*ep) + caplen;
-   model->ArgusThisLength  = length;
-   model->ArgusSnapLength  = caplen;
+   /* The Ethernet dispatcher consumes the synthetic header. Include it
+    * in both parsing lengths, but charge only the SLL payload to the flow. */
+   model->ArgusThisLength  = sizeof(*ep) + length;
+   model->ArgusSnapLength  = sizeof(*ep) + caplen;
+   model->ArgusThisSnapEnd = (unsigned char *)ep + model->ArgusSnapLength;
    model->ArgusThisEncaps  = ARGUS_ENCAPS_SLL;
 
    if (ArgusProcessPacket (src, (char *)ep, length, tvp, ARGUS_ETHER_HDR)) {

@@ -84,6 +84,8 @@ them.
   Ethernet replays compare two ICMPv6 router solicitations with a UDP control
   with locality on and off. Echo cases check interleaved identifiers, sequence
   changes, both arrival orders, opposite initiators and unidirectional mode.
+  Short Linux cooked IPv6 replays check UDP and ICMPv6 flow identity and
+  count 48 payload bytes per flow packet and 64 captured bytes per packet.
   NetFlow v9 imports retain the destination-port bytes that share the echo ID
   field in the Flow DSR. TCP and SSH
   tracking must preserve Behavior DSR counts. CI runs it under ASan/UBSan and without threads.

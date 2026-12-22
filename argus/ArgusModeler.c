@@ -1422,18 +1422,6 @@ ArgusParsePrpRct(struct ArgusModelerStruct *model, struct ether_header *ep,
    capture_len = (unsigned int)(model->ArgusThisSnapEnd - (unsigned char *)frame);
    frame_len = (unsigned int)length;
 
-   /* DLT_LINUX_SLL has no captured Ethernet header.  ArgusSllPacket()
-    * prepends a synthetic one for the normal Ethernet dispatcher but retains
-    * the original SLL payload length for its physical packet accounting.
-    * Restore that synthetic header only for trailer positioning and LSDU
-    * validation; do not alter model->ArgusThisBytes or metric accounting. */
-    if ((model->ArgusThisEncaps & ARGUS_ENCAPS_SLL) &&
-        !(model->ArgusThisEncaps & ARGUS_ENCAPS_ETHER)) {
-      if (frame_len > (UINT_MAX - ETHER_HDRLEN))
-         return;
-      frame_len += ETHER_HDRLEN;
-   }
-
    /* Keep the original synthetic-or-physical Ethernet extent so the
     * supervision parser can distinguish a truncated capture from a malformed
     * TLV even after the regular dispatcher has advanced ArgusThisUpHdr. */
