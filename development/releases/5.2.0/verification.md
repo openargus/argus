@@ -827,6 +827,157 @@ the same merged Flow and Metric DSRs. The identity failure predates the
 locality feature. No new Linux run, full local suite or live traffic in
 this focused check.
 
+## V020
+
+**2026-12-22 · OpenCode · [007](findings.md#argus-520-007) correction and macOS regressions**
+
+Compared `e958641` with `29db759cf37e9da4d3a5e17571c3c24cc736ecbf` on
+macOS arm64, Apple clang 21. The new [replay regression](../../../security-review/regression-tests/test_replay_batches.sh)
+with `ARGUS_BIN` pointing at the original binary passed both UDP cases,
+then failed on ICMPv6 with locality off: one `::,::` flow, two source packets,
+124 bytes. The [V019](#v019) commands reproduced that result with both
+settings, including `2,2` when enabled.
+
+`ArgusCreateICMPv6Flow()` now copies the IPv6 header addresses into the
+classic descriptor. For a reply already mapped to a request type, it swaps
+the key endpoints and marks direction. Type/code mapping, echo identifier
+handling and the 11-word v5 layout are unchanged.
+
+Used clean `git archive 29db759` exports, `CC=clang CFLAGS="-O2 -g" ./configure`,
+`make -j4` and `sh security-review/regression-tests/run_all.sh`.
+
+| Build | Result |
+| --- | --- |
+| `touch .memory` before configure, threaded nanoseconds | 35/35, including 20/20 sanitizer stress iterations |
+| `--without-threads --without-nanoseconds`, `SKIP_STRESS_TEST=1` | 34/34 |
+| Separate [CI sanitizer flags](../../../.github/workflows/ci.yml), alignment and leak checks disabled | `test_replay_batches.sh` and `test_locality.sh` passed |
+
+All three builds had allocation tracking and XDR, with SASL and libwrap
+disabled. The linker emitted the same `__DATA,__common` alignment warning
+as the baseline. No new compiler warnings.
+
+- Replayed the V019 captures. Both protocols emitted two flows to `ff02::2`,
+  one source packet / 62 bytes each. `fe80::1234` scored `0,2` and
+  `fe80::5678` scored `1,2`; disabling locality omitted DSR `0x6a`. Monitor
+  ID 99, two creations, two packets, 124 bytes, zero drops and one final STOP.
+  The threaded UDP FARs matched the baseline byte for byte. `ra` 5.0.4
+  (`-F /dev/null -n -r FILE -c , -s saddr,daddr,proto,spkts,dpkts,sbytes,dbytes,sloc,dloc`)
+  agreed on endpoints, counts and enabled scores. With locality disabled it
+  displayed `4,4` for an absent DSR; presence was checked on the wire.
+- The echo fixture gave one request-first flow (2/1 packets, 124/62 bytes,
+  locality `1,0`) or one reply-first flow (1/2, 62/124, `0,1`, subtype `0x41`).
+  Unidirectional request and reply produced separate type 128 and 129 flows.
+  `ra` agreed with and without `RA_RECORD_CORRECTION=no`.
+- For an interval check, spread each three-packet echo case over seconds
+  1000, 1002 and 1004, enable hash metrics, set `ARGUS_ICMP_TIMEOUT=30`
+  and use `-H 16 -S 1 -M 0`. Each replay kept one hash, one creation and
+  three one-packet reports through STOP. The source/destination sequence was
+  source, destination, source for request first and source, destination,
+  destination for reply first. Locality stayed in the original report order.
+
+No live interface changes, extended soak, performance rerun or client
+qualification in this check.
+
+## V021
+
+**2026-12-22 · Codex · Independent verification of [007](findings.md#argus-520-007)**
+
+OpenCode recorded the result of a separate Codex review in an isolated
+clone. Codex built clean exports of `e958641` and `29db759` on macOS 27.3
+arm64 with Apple clang 21, the two optimized [V020](#v020) configurations,
+allocation tracking and XDR. It decoded v5 records independently of the
+regression assertions and compared them with the input packets.
+
+Use the [V019](#v019) commands for both locality settings, assigning
+`fe80::1234/64` to each capture. Include the V020 echo exchange in both
+arrival orders, a reply alone, and both unidirectional orders. Across the
+two revisions, two builds, two settings and seven cases, all 56 streams
+had matching packet and byte totals in FARs and MARs, zero drops and one
+final STOP. All locality-off streams omitted the Locality DSR.
+
+- The original sensor merged solicitations and attributed all three echo
+  packets (186 bytes) to source in either bidirectional order.
+- `29db759` matched [V020](#v020) for both senders, echo counters, scores
+  and reply-first direction. A reply alone retained its observed direction.
+  Both unidirectional orders gave two creations with types 128 and 129.
+  UDP FARs were identical between revisions.
+- Additional hash-enabled replays distinguished the two senders and gave
+  the same echo hash across the two arrival orders. The new 007 regression
+  section also passed in both candidate builds.
+
+Codex found no blocker for 007. Its review excluded other mapped ICMPv6
+families, the full suites, Linux, live capture and client qualification.
+
+## V022
+
+**2026-12-22 · OpenCode · Additional ICMPv6 types and staged RC, `29db759`**
+
+Checked the remaining reply mappings with one Ethernet frame per capture.
+Use the [V019](#v019) setup, source `fe80::5678`, `fe80::1234/64` assigned,
+and the following ICMPv6 types. Repeat with locality off/on and flow type
+`Bi`/`Uni` on all three [V020](#v020) builds.
+
+| Type | Destination | Input after checksum | Bidirectional key type |
+| --- | --- | --- | --- |
+| 131, 132 | `ff02::123`, `ff02::2` respectively | Four zero bytes, group `ff02::123`; IPv6 hop-by-hop Router Alert | 130 |
+| 134 | `ff02::1` | `400007080000000000000000` | 133 |
+| 136 | `fe80::1234` | `60000000` and target `fe80::5678` | 135 |
+| 203 | `fe80::1234` | `12340000` and address `fe80::5678` | 202 |
+| 1, code 4 | `fe80::1234` | Four zero bytes and V019's first IPv6 UDP packet | 1, code 4 |
+
+All 72 streams retained the observed address pair, source packet and full
+frame length, one creation, zero drops and one final STOP. Bidirectional
+types matched the table, unidirectional types matched the input. Locality
+was absent or `1,2` for multicast and `1,0` for unicast as configured.
+These are descriptor checks; the sensor does not infer a unicast response
+pair from a multicast destination.
+
+In another clean export, repeated the [V009](#v009) `make dist`, unpack,
+default build and staged install commands on macOS. This build of
+`argus-5.2.0.rc.tar.gz` had SHA-256
+`cc4dca4d56bdc4d57370926350eb32aadb1c564b0131aab2f0caa2e70b4bad1e`.
+The packaged handler and release notes matched `29db759`; both manuals
+and the notes were installed. Running `test_replay_batches.sh` from the
+export with `ARGUS_BIN="$stage/usr/local/sbin/argus"` passed, including
+007. The external-binary mode skips the linked output-drain fixture,
+which ran in V020.
+
+The staged binary also passed the [V009 paced replay](#v009) with a
+five-second reader pause: file and socket output matched byte for byte,
+36,000 packets, 1,512,000 bytes, 179 compressed events and one final STOP.
+This three-minute offline test leaves physical interface turnover and
+sustained live operation open. The archive is a test build of the RC.
+
+## V023
+
+**2026-12-22 · OpenCode · Hosted Ubuntu and macOS · [005](findings.md#argus-520-005) and [007](findings.md#argus-520-007)**
+
+All seven jobs [passed on `e958641`](https://github.com/openargus/argus/actions/runs/50976696604)
+before the correction. The five jobs running `test_replay_batches.sh` covered
+raw IPv6 UDP. [V020](#v020) shows why the new ICMPv6 case was necessary.
+
+Checked the [push run](https://github.com/openargus/argus/actions/runs/50978717629)
+with `gh run view 50978717629 --json headSha,headBranch,jobs,conclusion`
+and the individual job logs. All seven checked out
+`29db759cf37e9da4d3a5e17571c3c24cc736ecbf` and passed. All five replay
+jobs logged the new ICMPv6 pass, including the UDP control and final STOP.
+The [workflow](../../../.github/workflows/ci.yml) specifies dependencies,
+flags and test commands.
+
+| Runner and job | Observed result |
+| --- | --- |
+| Threaded [Ubuntu 26.04](https://github.com/openargus/argus/actions/runs/50978717629/job/157381370932) and [macOS 26 arm64](https://github.com/openargus/argus/actions/runs/50978717629/job/157381370812) | `touch .memory`, default configure, 35/35 scripts on each, including 20/20 stress iterations each |
+| Ubuntu without threads, [nanoseconds](https://github.com/openargus/argus/actions/runs/50978717629/job/157381370807) and [microseconds](https://github.com/openargus/argus/actions/runs/50978717629/job/157381370239) | Exporter registry, replay batches, configuration, flow-cache limit and locality passed in both jobs |
+| [Ubuntu optional libraries](https://github.com/openargus/argus/actions/runs/50978717629/job/157381370688) and [macOS default](https://github.com/openargus/argus/actions/runs/50978717629/job/157381370783) | SASL and libwrap enabled and tested on Ubuntu; disabled paths passed on macOS |
+| [macOS ASan/UBSan and corpus](https://github.com/openargus/argus/actions/runs/50978717629/job/157381370832) | Selected regressions and all 735 saved inputs passed |
+
+Ubuntu reported no `rpc/xdr.h`; macOS found it. Locally, the five
+non-threaded job scripts also passed on macOS with XDR and nanoseconds
+(`CC=clang CFLAGS="-O2 -g" ./configure --without-threads`, `make -j4`).
+This completes candidate CI coverage for 005. The [006 timing decision](findings.md#argus-520-006)
+stands on earlier measurements. No new matched benchmark, live interface
+turnover, sustained live soak, final release build or client cycle.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

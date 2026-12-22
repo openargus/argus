@@ -31,8 +31,14 @@ matrix behavior.
 
 **Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
 
-The parser supplies a classic base only after checking the entire key.
-Both matrix bases retain their grouping, including with VLAN listed first.
+Those revisions supplied a classic base after checking the entire key.
+Both matrix bases retained their grouping, including with VLAN listed first.
+
+**Superseded configuration behavior:** Since `412415a`, a configured key
+requires one [explicit base](../../../docs/configuration.md#flow-model).
+The [configuration test](../../../security-review/regression-tests/test_sensor_configuration.sh)
+checks rejection before capture. [V020](verification.md#v020) also covers
+the explicit classic and matrix combinations in batch replay.
 
 ## ARGUS-520-002
 
@@ -93,7 +99,7 @@ clamping and rejection of malformed input passed in both modes.
 
 ## ARGUS-520-005
 
-**In progress · Candidate CI coverage**
+**Verified · Candidate CI coverage**
 
 At `1316f3a` the [workflow](../../../.github/workflows/ci.yml) selected pushes to `main`
 and pull requests targeting `main`. A direct push to `argus-5.2.0.rc` alone
@@ -115,8 +121,12 @@ the Ubuntu regression job passed only 33/35. [V016](verification.md#v016)
 records local investigation and corrections. [V017](verification.md#v017)
 verifies all four hosted Ubuntu jobs on `7ddc9540`, including the complete
 regression suite. [V018](verification.md#v018) confirms the same four jobs
-on `46e3101` directly from the logs. The Linux portion of 005 is verified.
-Track candidate macOS coverage separately before closing this finding.
+on `46e3101` directly from the logs. These checks covered the Linux
+portion of 005.
+
+**Verified on `29db759`** · [V023](verification.md#v023) confirms all
+seven hosted jobs, including both full suites and the macOS sanitizer
+and corpus job, on the same sensor revision.
 
 ## ARGUS-520-006
 
@@ -148,7 +158,7 @@ parity or set a tolerance for future releases.
 
 ## ARGUS-520-007
 
-**P1 · Confirmed · ICMPv6 router solicitations lose flow identity**
+**P1 · Verified · ICMPv6 router solicitations lose flow identity**
 
 [V019](verification.md#v019) reproduced the Linux follow-up on `46e3101`
 in both macOS builds. Two different senders produced one flow with both
@@ -156,11 +166,11 @@ endpoints set to `::`, including with locality disabled. Total packets and
 bytes were correct, but the flow count and attribution were wrong. The
 pre-locality baseline `2507d13` also merged the two senders.
 
-In [ArgusModeler.c](../../../argus/ArgusModeler.c), the classic IPv6 path
-returns from the ICMPv6 case before copying addresses into the descriptor.
-[ArgusCreateICMPv6Flow()](../../../argus/ArgusIcmp.c) sets type and code
+At `e958641` the classic IPv6 path in [ArgusModeler.c](../../../argus/ArgusModeler.c)
+returned from the ICMPv6 case before copying addresses into the descriptor.
+[ArgusCreateICMPv6Flow()](../../../argus/ArgusIcmp.c) set type and code
 without populating the endpoints. [ArgusCreateFlowKey()](../../../argus/ArgusUtil.c)
-then uses that descriptor. The incorrect addresses reach the wire before
+then used that descriptor. The incorrect addresses reached the wire before
 any client processing.
 
 **Acceptance** Replay V019 with both locality settings. Require two
@@ -169,3 +179,10 @@ addresses and two creations through a single final STOP. Expect locality
 `0,2` and `1,2` when enabled and no Locality DSR when disabled. Keep the
 UDP control passing and check bidirectional request and reply attribution
 when changing the shared ICMPv6 path.
+
+**Fixed in `29db759`** · [V020](verification.md#v020) · [Independent V021](verification.md#v021) · [Hosted V023](verification.md#v023)
+
+The handler copies the address pair and reverses it for lookup when it
+maps a reply to its request type. The [replay regression](../../../security-review/regression-tests/test_replay_batches.sh)
+checks both senders, UDP controls, echo arrival order, unidirectional
+types and management totals. The v5 layout is unchanged.

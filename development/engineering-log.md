@@ -184,3 +184,20 @@ from the Linux log on macOS. Distinct router solicitations merged even
 with locality disabled and on the pre-locality baseline. Resolve
 [007](releases/5.2.0/findings.md#argus-520-007) before release and rerun
 the affected checks on both platforms. No sensor changes or live testing.
+
+## 2026-12-22 — OpenCode and Codex — ICMPv6 flow identity
+
+OpenCode reproduced [007](releases/5.2.0/findings.md#argus-520-007) on
+`e958641` and fixed endpoint population and reply direction in `29db759`.
+[V020](releases/5.2.0/verification.md#v020) covers the new regression,
+both macOS suites and numeric reader checks. [V021](releases/5.2.0/verification.md#v021)
+records Codex's independent comparison. [V022](releases/5.2.0/verification.md#v022)
+covers the other mapped types, staged RC and three-minute paced replay.
+Updated the [client handoff](releases/5.2.0/client-handoff.md), including the
+explicit flow-key base required since `412415a`.
+
+[V023](releases/5.2.0/verification.md#v023) verifies all seven Ubuntu
+and macOS jobs on `29db759`, closing [005](releases/5.2.0/findings.md#argus-520-005).
+No new performance measurement. **Next:** qualify physical interface
+changes and sustained live capture before final artifact approval.
+The full client cycle remains separate.
