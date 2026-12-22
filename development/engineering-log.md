@@ -172,3 +172,22 @@ timing differences for 5.2.0, closing [006](releases/5.2.0/findings.md#argus-520
 without a dedicated-host repeat. Together with [V017](releases/5.2.0/verification.md#v017),
 this completes Linux CI and replay qualification for `7ddc9540`. No new benchmark
 was run; physical-interface, live-soak and final artifact checks are not waived.
+
+## 2026-12-22 UTC — OpenCode — RC integration and ICMPv6 verification
+
+The RC advanced to `412415a` with the IPv6 matrix and explicit key
+corrections ([V020](releases/5.2.0/verification.md#v020)). The RC uses
+007 for ICMPv6; 008 tracks the IPv6 matrix issue. On both macOS and
+Parallels Ubuntu arm64, `412415a` merged the two router solicitations.
+Fix `08e4ef8` on `fix/icmpv6-flow-identity` passed 35/35 threaded and
+34/34 alternate scripts on each platform, including the new wire checks
+([V021](releases/5.2.0/verification.md#v021)). The
+[client handoff](releases/5.2.0/client-handoff.md#ipv6-metric-counters)
+records a separate `ra` 5.2.0 counter discrepancy.
+
+[V022](releases/5.2.0/verification.md#v022) covers hosted CI on `412415a`.
+[V023](releases/5.2.0/verification.md#v023) accounts for 900,000 live
+loopback packets and 60,000 bridge packets on the fix through final STOP.
+Keep the release on hold pending independent review, integration, repeat
+CI, physical interface changes, extended operation on a dedicated sensor
+and final artifact approval. No spare adapter was available.

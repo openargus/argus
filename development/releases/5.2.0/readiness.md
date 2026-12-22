@@ -1,28 +1,21 @@
 # Argus 5.2.0 sensor readiness
 
-**Release on hold.** The sensor at `a7acf86` includes the fixes from
-`13ead87`. It passed the macOS acceptance cases for findings 001–004
-and matched the pre-locality memory footprint. [V010](verification.md#v010)
-identifies the clean commit. [V011](verification.md#v011) and
-[V012](verification.md#v012) cover the additional test and documentation
-changes with the same sensor sources.
-
-**Linux CI and replay qualification complete for `7ddc9540`.** The hosted
-Ubuntu suite passed 35/35 and all four Ubuntu jobs passed ([V017](verification.md#v017)).
-On 2026-12-22 the maintainer accepted the [V014](verification.md#v014) replay
-timings for 5.2.0, closing [006](findings.md#argus-520-006). This is not final
-sensor release approval. Physical interface changes and sustained live capture
-remain separate checks.
+**Release on hold.** The pushed RC `412415a` includes the IPv6 matrix and
+explicit key fixes. It still merges ICMPv6 router solicitations from
+different senders. The fix branch at `08e4ef8` passed local macOS and
+Ubuntu checks ([V021](verification.md#v021)). Independent review and
+integration of [007](findings.md#argus-520-007), physical interface changes,
+extended operation on a dedicated sensor and artifact approval remain open.
 
 | Area | State | Evidence and remaining work |
 | --- | --- | --- |
-| Architecture and lifecycle | Partial | [V011](verification.md#v011) covers inventory and synthetic notifications. Physical interface changes and an extended live soak remain. |
-| Flow identity and accounting | Verified locally | [001](findings.md#argus-520-001), [V011](verification.md#v011) and [V012](verification.md#v012) cover modifier and matrix keys, raw IPv6 direction and 500,000 packets across all four build combinations. |
+| Architecture and lifecycle | Partial | [V011](verification.md#v011) covers inventory and synthetic notifications. [V023](verification.md#v023) covers controlled live traffic. Physical link changes and renumbering remain open. |
+| Flow identity and accounting | Blocked on RC | [V020](verification.md#v020) covers explicit keys and IPv6 matrices. [V021](verification.md#v021) compares ICMPv6 on the RC and fix branch. |
 | Output and concurrency | Verified locally | [002](findings.md#argus-520-002) passed file-limit and final drain checks. [V012](verification.md#v012) matched paced file and socket output through STOP. |
 | Configuration compatibility | Verified locally | [003](findings.md#argus-520-003), [004](findings.md#argus-520-004) and hostname expansion passed in all four [V011 builds](verification.md#v011). |
-| Build coverage | Ubuntu verified | [V017](verification.md#v017) covers the full suite, SASL/libwrap and both non-threaded precision jobs on `7ddc9540`. Candidate macOS coverage remains separate under [005](findings.md#argus-520-005). |
-| Memory and regression tests | Verified locally | [V011](verification.md#v011) confirms 35/35 threaded, 34/34 alternate and 20/20 stress iterations with the new test. The 735-input replay was on [V007](verification.md#v007). |
-| v5 compatibility | Partial | [V012](verification.md#v012) matched 40,000 decoded rows. Default `ralabel` 5.0.4 correction can [swap IPv4 and IPv6 locality scores](client-handoff.md#endpoint-locality-client-release-action). |
+| Build coverage | RC checks | [V022](verification.md#v022) covers the pushed `412415a`. Repeat CI after integrating the ICMPv6 change. |
+| Memory and regression tests | Verified locally | [V021](verification.md#v021) covers 35/35 threaded, 34/34 alternate, 20/20 stress iterations and 735 saved inputs on both platforms. |
+| v5 compatibility | Partial | [V012](verification.md#v012) matched 40,000 decoded rows. Check [locality correction](client-handoff.md#endpoint-locality-client-release-action) and [IPv6 counters](client-handoff.md#ipv6-metric-counters) during client review. |
 | Performance | Replay timing accepted | [V012](verification.md#v012) and [V014](verification.md#v014) match pre-locality peak RSS on macOS and Linux. The maintainer accepted the measured Linux slowdown for 5.2.0 ([006](findings.md#argus-520-006)); timing parity is not claimed. |
 | Packaging and documentation | Partial | [V012](verification.md#v012) checks both staged RC builds. Set the final version and date at approval, then rebuild and verify the release artifact. |
 | Client handoff | Open | [Examples and expected fields](client-handoff.md) updated. Client qualification follows sensor release. |

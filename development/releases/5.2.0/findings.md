@@ -17,22 +17,25 @@ Entry 005 tracks release coverage and 006 tracks measured resource costs.
 
 ## ARGUS-520-001
 
-**P1 · Verified · Modifier-only flow keys**
+**P1 · Fixed — awaiting verification · Explicit flow key validation**
 
 The parser at `1316f3a` in [argus.c](../../../argus/argus.c) clears the default
 key. `ArgusCreateFlow()` constructs a base descriptor and `ArgusCreateFlowKey()`
 appends modifiers only to a populated descriptor. All three modifier-only cases emitted
 zero FARs for four packets each.
 
-**Acceptance** Replay distinct tuples sharing a modifier. Compare `VLAN`,
-`LAYER_2` and `LOCAL_MPLS` individually with their explicit classic-base
-equivalents. Verify distinct flows, reverse-direction counts and explicit
-matrix behavior.
+**Earlier RC behavior** · [V007](verification.md#v007) and
+[V010](verification.md#v010) verified that `13ead87` supplied an implicit
+classic base for modifier-only settings.
 
-**Fixed in `13ead87`** · [V007](verification.md#v007) · [V010 on `a7acf86`](verification.md#v010)
+**Revised maintainer decision · `412415a`** · [V020](verification.md#v020).
+Require one explicit base. Migrate `VLAN` to `CLASSIC_5_TUPLE+VLAN`.
+Omitting the directive still selects the classic default.
 
-The parser supplies a classic base only after checking the entire key.
-Both matrix bases retain their grouping, including with VLAN listed first.
+**Acceptance** Verify the [supported combinations](../../../docs/configuration.md#flow-model)
+in either term order. Reject invalid settings with a diagnostic and no
+records. Check distinct classic flows, matrix grouping, VLAN separation,
+reverse counts, defaults and `-X` reset.
 
 ## ARGUS-520-002
 
@@ -114,8 +117,9 @@ hosted SASL/libwrap and both non-threaded precision jobs on `7fcc05f`, but
 the Ubuntu regression job passed only 33/35. [V016](verification.md#v016)
 records local investigation and corrections. [V017](verification.md#v017)
 verifies all four hosted Ubuntu jobs on `7ddc9540`, including the complete
-regression suite. The Linux portion of 005 is verified; track candidate
-macOS coverage separately before closing the cross-platform finding.
+regression suite. [V022](verification.md#v022) records the subsequent
+Ubuntu and macOS checks for `412415a`. Recheck the chosen candidate after
+integrating the ICMPv6 fix.
 
 ## ARGUS-520-006
 
@@ -144,3 +148,31 @@ timing ranges overlapped. Peak RSS was within 0.1 MiB of baseline in both series
 Linux replay timing differences for 5.2.0. No dedicated-host repeat is required
 to close 006. This accepts the observed tradeoff; it does not establish timing
 parity or set a tolerance for future releases.
+
+## ARGUS-520-007
+
+**P1 · Fixed — awaiting verification · ICMPv6 router solicitations lose flow identity**
+
+On `412415a`, classic IPv6 dispatch returned from `ArgusCreateICMPv6Flow()`
+without copying the endpoints. Different senders collapsed into one `::,::`
+flow even with locality disabled. `08e4ef8` populates the addresses, pairs
+replies in request order and retains echo IDs in the existing Flow DSR.
+
+**Acceptance** Replay two solicitations from `fe80::1234` and `fe80::5678`
+to `ff02::2`. Check two flows and creations, one 62-byte packet per flow,
+one final STOP, scores `0,2` and `1,2` when enabled and no Locality DSR
+when disabled. Compare UDP controls and verify request/reply direction
+in both arrival orders. [V021](verification.md#v021) covers both platforms.
+
+## ARGUS-520-008
+
+**P1 · Fixed — awaiting verification · IPv6 layer-three matrix lost both addresses**
+
+The matrix path set a descriptor header but left both address fields zero,
+merging unrelated IPv6 pairs. `4919370` copies the endpoints and preserves
+direction. [V020](verification.md#v020) records the reproduction and RC
+integration. The affected records contained numeric locality `2,2`.
+
+**Acceptance** Run `sh security-review/regression-tests/test_locality.sh`.
+Verify distinct address pairs, grouping across ports, directional counts,
+ordered unidirectional pairs and locality relative to the configured /64.
