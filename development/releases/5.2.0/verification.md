@@ -732,6 +732,101 @@ Evidence is the job conclusions and the checked-in workflow/runner, not a new
 local run. This closes the Ubuntu CI gap, not 006 or release sign-off. No macOS
 or corpus result is credited here; those jobs were queued at the Ubuntu check.
 
+## V018
+
+**2026-12-22 UTC · Codex · Independent Linux evidence review · 005 and 006**
+
+Reviewed `46e31019d9d459d88990ccbfa57631748accc648`. Compared with V017's
+`7ddc9540`, only four files in `development/` changed. Compared with V014's
+`5d24060`, the only other changes are the XDR header check in `configure.ac`
+and `configure` and two test scripts. The sensor sources and headers match.
+
+- **005** Checked the GitHub Actions jobs and logs. The [V015 failure](https://github.com/openargus/argus/actions/runs/50926098710/job/157206510919)
+  confirms 33/35. The [V017 run](https://github.com/openargus/argus/actions/runs/50930543472)
+  ended cancelled after all four Ubuntu jobs passed. The three macOS jobs
+  were cancelled. On [`46e3101`](https://github.com/openargus/argus/actions/runs/50931236812)
+  all four Ubuntu logs show the expected checkout SHA. [Threaded regression](https://github.com/openargus/argus/actions/runs/50931236812/job/157223860374)
+  passed 35/35 including the indented resource file, file-limit drain and
+  20/20 stress iterations. The [SASL/libwrap build](https://github.com/openargus/argus/actions/runs/50931236812/job/157223860292)
+  and both non-threaded jobs ([nanoseconds](https://github.com/openargus/argus/actions/runs/50931236812/job/157223860304),
+  [microseconds](https://github.com/openargus/argus/actions/runs/50931236812/job/157223860453))
+  passed. The hosted Ubuntu builds reported no `rpc/xdr.h`. V016 covers
+  both XDR settings locally. At 00:07 UTC the three macOS jobs on this
+  newer run were queued. Credit Ubuntu only at that point.
+- **006** Regenerated the V006 input hash and checked all 60 rows of the
+  [V014 CSV](v014-linux-replay.csv) for revision order and complete rounds.
+  Excluding round 0 leaves 11 observations per revision per series.
+  Recomputed RC minus `2507d13` differences between medians below.
+
+| Series | Wall ms | Wall change | Peak RSS MiB | Close to exit ms | RC slower in paired wall times |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | +22.584 | +7.97% | +0.098 | +4.914 | 7/11 |
+| CPUs 2–3 | +9.040 | +3.05% | −0.020 | +3.537 | 5/11 |
+
+These results support the [recorded timing decision](findings.md#argus-520-006).
+V014 measures `5d24060`. No new Linux replay was run. The 40,000 decoded
+flows and final management totals are V014 observations. The CSV contains
+timing and memory samples only.
+
+## V019
+
+**2026-12-22 UTC · Codex · ICMPv6 router solicitation identity · [007](findings.md#argus-520-007)**
+
+Followed up the Linux observation in the [engineering log](../../engineering-log.md).
+Clean `git archive 46e3101` exports on macOS arm64, Apple clang 21,
+`CC=clang CFLAGS="-O2 -g" ./configure` and `make -j4`. Repeated with
+`--without-threads --without-nanoseconds`. Both enabled allocation tracking
+and XDR. The threaded `test_locality.sh` with the V005 reader variables and
+`test_resource_file_parser.sh` passed. The following offline case differs
+from the existing UDP locality coverage.
+
+Generate two Ethernet captures in a fresh directory with Python 3.
+
+```python
+from ipaddress import IPv6Address
+import struct
+
+for name, proto, bodies in [
+    ("rs2", 58, ("85006b0300000000", "850026bf00000000")),
+    ("udp2", 17, ("2ee0232800089e1c", "2ee02328000859d8")),
+]:
+    with open(name + ".pcap", "xb") as out:
+        out.write(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+        for i, src in enumerate(("fe80::1234", "fe80::5678")):
+            frame = bytes.fromhex("3333000000020200000000") + bytes([i + 1, 0x86, 0xdd])
+            frame += struct.pack("!IHBB", 6 << 28, 8, proto, 255)
+            frame += IPv6Address(src).packed + IPv6Address("ff02::2").packed
+            frame += bytes.fromhex(bodies[i])
+            out.write(struct.pack("<4I", 1000, 100 * i, len(frame), len(frame)) + frame)
+```
+
+Set `sensor` to the absolute binary path and run in that directory.
+
+```sh
+for name in rs2 udp2; do
+    for enabled in no yes; do
+        printf 'ARGUS_GENERATE_LOCALITY=%s\nARGUS_INTERFACE_ADDRESS=%s.pcap,fe80::1234/64\n' \
+            "$enabled" "$name" > "$name.conf"
+        "$sensor" -X -F "$name.conf" -H 16 -e 99 -P 0 -S 60 -M 0 \
+            -r "$name.pcap" -w "$name.$enabled.argus"
+    done
+done
+```
+
+Both builds reported two packets, 124 bytes and one final STOP in each
+stream. UDP produced two flows with the expected addresses and, when
+enabled, scores `0,2` and `1,2`. ICMPv6 produced one flow and one creation
+in the MAR totals with either setting. Both 16-byte addresses were zero
+in the 11-word Flow DSR. The Metric DSR counted two source packets and
+124 bytes. With locality enabled the scores were `2,2`. With it disabled
+the Locality DSR was absent. The first solicitation alone also lost both
+addresses. Direct v5 inspection and `ra` 5.0.4 agreed on the merged flow.
+
+A clean threaded `2507d13` build with the same flags and no `-F` emitted
+the same merged Flow and Metric DSRs. The identity failure predates the
+locality feature. No new Linux run, full local suite or live traffic in
+this focused check.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

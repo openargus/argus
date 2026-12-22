@@ -172,3 +172,15 @@ timing differences for 5.2.0, closing [006](releases/5.2.0/findings.md#argus-520
 without a dedicated-host repeat. Together with [V017](releases/5.2.0/verification.md#v017),
 this completes Linux CI and replay qualification for `7ddc9540`. No new benchmark
 was run; physical-interface, live-soak and final artifact checks are not waived.
+
+## 2026-12-22 UTC — Codex — Independent assessment of `46e3101`
+
+[V018](releases/5.2.0/verification.md#v018) confirms four successful
+Ubuntu jobs on the pulled commit and reproduces the V014 timing and RSS
+calculations from the CSV. Linux CI and matched replay are complete.
+
+[V019](releases/5.2.0/verification.md#v019) confirms the ICMPv6 follow-up
+from the Linux log on macOS. Distinct router solicitations merged even
+with locality disabled and on the pre-locality baseline. Resolve
+[007](releases/5.2.0/findings.md#argus-520-007) before release and rerun
+the affected checks on both platforms. No sensor changes or live testing.

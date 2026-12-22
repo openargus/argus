@@ -114,8 +114,9 @@ hosted SASL/libwrap and both non-threaded precision jobs on `7fcc05f`, but
 the Ubuntu regression job passed only 33/35. [V016](verification.md#v016)
 records local investigation and corrections. [V017](verification.md#v017)
 verifies all four hosted Ubuntu jobs on `7ddc9540`, including the complete
-regression suite. The Linux portion of 005 is verified; track candidate
-macOS coverage separately before closing the cross-platform finding.
+regression suite. [V018](verification.md#v018) confirms the same four jobs
+on `46e3101` directly from the logs. The Linux portion of 005 is verified.
+Track candidate macOS coverage separately before closing this finding.
 
 ## ARGUS-520-006
 
@@ -144,3 +145,27 @@ timing ranges overlapped. Peak RSS was within 0.1 MiB of baseline in both series
 Linux replay timing differences for 5.2.0. No dedicated-host repeat is required
 to close 006. This accepts the observed tradeoff; it does not establish timing
 parity or set a tolerance for future releases.
+
+## ARGUS-520-007
+
+**P1 · Confirmed · ICMPv6 router solicitations lose flow identity**
+
+[V019](verification.md#v019) reproduced the Linux follow-up on `46e3101`
+in both macOS builds. Two different senders produced one flow with both
+endpoints set to `::`, including with locality disabled. Total packets and
+bytes were correct, but the flow count and attribution were wrong. The
+pre-locality baseline `2507d13` also merged the two senders.
+
+In [ArgusModeler.c](../../../argus/ArgusModeler.c), the classic IPv6 path
+returns from the ICMPv6 case before copying addresses into the descriptor.
+[ArgusCreateICMPv6Flow()](../../../argus/ArgusIcmp.c) sets type and code
+without populating the endpoints. [ArgusCreateFlowKey()](../../../argus/ArgusUtil.c)
+then uses that descriptor. The incorrect addresses reach the wire before
+any client processing.
+
+**Acceptance** Replay V019 with both locality settings. Require two
+distinct flows to `ff02::2`, one 62-byte packet per sender, correct source
+addresses and two creations through a single final STOP. Expect locality
+`0,2` and `1,2` when enabled and no Locality DSR when disabled. Keep the
+UDP control passing and check bidirectional request and reply attribution
+when changing the shared ICMPv6 path.
