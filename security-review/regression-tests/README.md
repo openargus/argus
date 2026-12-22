@@ -77,7 +77,9 @@ them.
   inputs and raw ERF data, a single final STOP (including a full output pipe), a file
   size limit during a write, and `-f` when a packet spans two appends. A raw IPv6
   (`DLT_IPV6`) exchange checks the UDP tuple, directional packet and byte counts,
-  endpoint locality and management totals for three packets without Ethernet headers. TCP and SSH
+  endpoint locality and management totals for three packets without Ethernet headers.
+  Ethernet ICMPv6 cases check two router solicitation senders with locality on and
+  off, echo identifiers and directional counts in both arrival orders. TCP and SSH
   tracking must preserve Behavior DSR counts. CI runs it under ASan/UBSan and without threads.
 
 - **sFlow datagram bounds**: `test_sflow_datagram_bounds.sh` sends malformed datagrams through

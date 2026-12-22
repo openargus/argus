@@ -464,6 +464,9 @@ ArgusHtoN (struct ArgusRecord *argus)
                                           flow->ipv6_flow.sport = htons(flow->ipv6_flow.sport);
                                           flow->ipv6_flow.dport = htons(flow->ipv6_flow.dport);
                                           break;
+                                       case IPPROTO_ICMPV6:
+                                          flow->icmpv6_flow.id = htons(flow->icmpv6_flow.id);
+                                          break;
                                        case IPPROTO_ESP:
                                           flow->esp6_flow.spi = htonl(flow->esp6_flow.spi);
                                           break;

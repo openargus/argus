@@ -171,6 +171,70 @@ with tempfile.TemporaryDirectory() as tmp:
     check_management(data, (3, 154, 1), 229)
     print('PASS: raw IPv6 preserves UDP direction, locality and management totals through STOP')
 
+    # ARGUS-520-007: Ethernet router solicitations from two different hosts.
+    local = IPv6Address('fe80::1234').packed
+    peer = IPv6Address('fe80::5678').packed
+    routers = IPv6Address('ff02::2').packed
+
+    def ipv6_exchange(packets, proto=58, locality='yes', direction='Bidirectional'):
+        frames = bytearray(header)
+        for i, (src, dst, body) in enumerate(packets):
+            mac = bytes.fromhex('3333000000020200000000') + bytes([i + 1]) if dst == routers else ethernet[:12]
+            frame = mac + b'\x86\xdd' + struct.pack('!IHBB', 6 << 28, len(body), proto, 255) + src + dst + body
+            frames.extend(struct.pack('<4I', 1000, i * 100, len(frame), len(frame)) + frame)
+        capture.write_bytes(frames)
+        conf.write_text(f'ARGUS_GENERATE_LOCALITY={locality}\nARGUS_FLOW_TYPE={direction}\n'
+                        f'ARGUS_INTERFACE_ADDRESS={capture},fe80::1234/64\n')
+        data = subprocess.check_output(command + ['-H', '16', '-e', '99', '-S', '60', '-M', '0'], timeout=5)
+        rows = list(flows(data))
+        check_management(data, (len(packets), sum(54 + len(p[2]) for p in packets), len(rows)), 1)
+        for fields in rows:
+            flow = fields[2]
+            assert (flow[1] & 0x3f, flow[2] & 0x1f, flow[3], flow[36]) == (1, 2, 11, proto)
+            src, dst = flow[4:20], flow[20:36]
+            # Addresses in the key are canonical; counters and locality follow
+            # the direction of the first packet, including a reply seen first.
+            if flow[1] & 0x40:
+                src, dst = dst, src
+            if locality == 'yes':
+                scores = {local: 0, peer: 1, routers: 2}
+                assert fields[0x6a] == struct.pack('!4B2x2B4x', 0x6a, 0, 3, 3, scores[src], scores[dst])
+            else:
+                assert 0x6a not in fields
+            yield src, dst, flow[40:44], fields[0x10]
+
+    one_packet = bytes.fromhex('100106020001003e')
+    for proto, first, second in [(17, '2ee0232800089e1c', '2ee02328000859d8'),
+                                 (58, '85006b0300000000', '850026bf00000000')]:
+        for enabled in ('no', 'yes'):
+            packets = [(local, routers, bytes.fromhex(first)), (peer, routers, bytes.fromhex(second))]
+            rows = list(ipv6_exchange(packets, proto, enabled))
+            assert len(rows) == 2 and {r[:2] for r in rows} == {(local, routers), (peer, routers)}, rows
+            assert all(r[3] == one_packet for r in rows)
+            if proto == 58:
+                assert all(r[2] == bytes([133, 0, 0, 0]) for r in rows)
+    print('PASS: ICMPv6 router solicitations and UDP controls preserve both senders with locality on and off')
+
+    def echo(src, dst, kind, ident, seq):
+        return (src, dst, struct.pack('!BBHHH', kind, 0, 0, ident, seq))
+
+    request = echo(peer, local, 128, 0x1234, 1)
+    reply = echo(local, peer, 129, 0x1234, 1)
+    another = echo(peer, local, 128, 0x1234, 2)
+    separate = echo(peer, local, 128, 0x5678, 1)
+    echo_key = bytes.fromhex('80001234')
+    assert sorted(ipv6_exchange([request, reply, another, separate])) == [
+        (peer, local, echo_key, bytes([0x10, 1, 1, 2, 2, 124, 1, 62])),
+        (peer, local, bytes.fromhex('80005678'), one_packet)]
+    assert list(ipv6_exchange([reply, request, another])) == [
+        (local, peer, echo_key, bytes([0x10, 1, 1, 2, 1, 62, 2, 124]))]
+    opposite = echo(local, peer, 128, 0x1234, 1)
+    assert sorted(ipv6_exchange([request, opposite])) == [
+        (local, peer, echo_key, one_packet), (peer, local, echo_key, one_packet)]
+    assert sorted(ipv6_exchange([request, reply], direction='Unidirectional')) == [
+        (local, peer, bytes.fromhex('81001234'), one_packet), (peer, local, echo_key, one_packet)]
+    print('PASS: ICMPv6 echoes retain identifiers, first-observed direction and unidirectional types')
+
     # A single dispatch delivers two packets and encounters a partial third.
     # Wait for both reports before finishing the third and appending a fourth.
     conf.write_text('ARGUS_GENERATE_HASH_METRICS=yes\nARGUS_PCAP_DISPATCH_NUM=16\n')

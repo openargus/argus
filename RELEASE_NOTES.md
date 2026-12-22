@@ -51,6 +51,10 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 - IPv6 `LAYER_3_MATRIX` records now carry the captured address pair. Previously,
   unrelated IPv6 pairs could be merged under `::,::`, losing their identity and
   preventing correct locality scores. Existing records cannot recover the lost addresses.
+- Classic ICMPv6 flows now retain both IPv6 addresses and distinguish echo
+  identifiers in the existing 11-word Flow DSR. Bidirectional echo replies
+  count against the matching request. Expect separate flows for senders
+  previously combined under `::,::`, even with locality disabled.
 - Ordinary protocol timeouts accept the full 65,534 seconds. TCP fallow retains its separate 65,533-second limit. Interface scan intervals again recognize hexadecimal and leading-zero octal values.
 - When an output reaches the process file-size limit, Argus reports the write error, drains healthy outputs and returns failure. A partial write can leave the limited file with an incomplete final record.
 
