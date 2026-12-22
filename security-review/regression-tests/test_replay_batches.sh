@@ -85,31 +85,34 @@ def check_management(data, expected, linktype):
 with tempfile.TemporaryDirectory() as tmp:
     conf = Path(tmp) / 'argus.conf'
     capture = Path(tmp) / 'input.pcap'
-    command = [sensor, '-X', '-F', str(conf), '-P', '0', '-r', str(capture), '-w', '-']
 
     # ARGUS-520-009: GCC -O2 used to emit the original Transport length
     # before the interface and sequence words were added to the record.
     capture.write_bytes(header + packet(1))
     conf.write_text('ARGUS_GENERATE_CREATION_TIME=yes\n')
+    # Replay by basename so the four-byte interface ID is always "icap"
+    # (from input.pcap), independent of the temporary directory.
+    executable = os.path.abspath(sensor) if os.path.dirname(sensor) else sensor
+    args = [executable, '-X', '-F', conf.name, '-P', '0', '-r', capture.name, '-w', '-', '-H', '16']
     for monitor, subtype, qual, srcid in [
             ('99', 3, 0x30, struct.pack('!I', 99)),
             ('99/ctl0', 0x13, 0x30, struct.pack('!I', 99)),
             ('2001:db8::10', 3, 0x12, IPv6Address('2001:db8::10').packed)]:
-        data = subprocess.check_output(command + ['-H', '16', '-e', monitor], timeout=5)
+        data = subprocess.check_output(args + ['-e', monitor], cwd=tmp, timeout=5)
         record, = (r for k, _, r in records(data) if k == 0x15)
         words = 3 + len(srcid) // 4
         assert record[4:8] == bytes([1, subtype, qual, words]), (monitor, record[4:8].hex())
         assert record[4 + 4 * words] == 2, 'Flow must immediately follow Transport'
         fields, = flows(data)
-        transport = fields[1]
-        assert transport[4:-8] == srcid and transport[-4:] == struct.pack('!I', 1)
+        assert fields[1][4:] == srcid + b'icap' + struct.pack('!I', 1), (monitor, fields[1].hex())
         assert fields[2] == bytes.fromhex('02010105c0000201c633640211002ee123280000')
         fraction = {0x18: 1, 0x19: 1000}[fields[3][2]]
         assert fields[3][4:] == fields[0x52][4:] == struct.pack('!II', 1000, fraction)
         assert fields[0x10][4:] == struct.pack('!HH', 1, 42)
         check_management(data, (1, 42, 1), 1)
-    print('PASS: Transport length, monitor ID, sequence and following v5 fields')
+    print('PASS: Transport length, monitor ID, interface, sequence and following v5 fields')
 
+    command = [sensor, '-X', '-F', str(conf), '-P', '0', '-r', str(capture), '-w', '-']
     conf.write_text('ARGUS_GENERATE_HASH_METRICS=yes\n')
     count = 2 * 4096 + 17
     capture.write_bytes(header + b''.join(packet(i) for i in range(count)))
@@ -202,7 +205,7 @@ with tempfile.TemporaryDirectory() as tmp:
     routers = IPv6Address('ff02::2').packed
     mac = {local: ethernet[6:12], peer: ethernet[:6], routers: bytes.fromhex('333300000002')}
 
-    def replay6(proto, packets, locality='yes', options='', cooked=False):
+    def replay6(proto, packets, locality='yes', options='', cooked=False, snaplen=None):
         linktype = 113 if cooked else 1
         frame_size = 64 if cooked else 62
         with capture.open('wb') as out:
@@ -214,7 +217,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     frame = mac[dst] + mac[src] + b'\x86\xdd'
                 frame += struct.pack('!IHBB', 6 << 28, 8, proto, 255) + src + dst + bytes.fromhex(body)
                 assert len(frame) == frame_size
-                out.write(struct.pack('<4I', 1000, i * 100, len(frame), len(frame)) + frame)
+                captured = frame[:snaplen]
+                out.write(struct.pack('<4I', 1000, i * 100, len(captured), frame_size) + captured)
         conf.write_text(f'ARGUS_GENERATE_LOCALITY={locality}\n'
                         f'ARGUS_INTERFACE_ADDRESS={capture},fe80::1234/64\n' + options)
         data = subprocess.check_output(command + ['-H', '16', '-S', '60', '-M', '0', '-e', '99'], timeout=5)
@@ -290,6 +294,9 @@ with tempfile.TemporaryDirectory() as tmp:
         (peer, local, (128, 0, 0x5678)): cooked_single}
     assert replay6(58, [reply, request, again], cooked=True) == {
         (local, peer, echo): (1, 48, 2, 96)}
+    # One missing echo byte prevents classification. MARs still count the wire length.
+    assert replay6(58, [request], cooked=True, snaplen=63) == {}
+    assert replay6(58, [request], cooked=True, snaplen=64) == {(peer, local, echo): cooked_single}
     print('PASS: Linux cooked IPv6 UDP, solicitations and echoes preserve payload and capture totals')
 
     # NetFlow v9 fields 178/179 give type/code. Field 11 (L4_DST_PORT)
