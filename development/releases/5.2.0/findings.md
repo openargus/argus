@@ -112,12 +112,14 @@ The updated workflow includes pushes and pull requests targeting
 `1316f3a`, not the updated candidate. [V015](verification.md#v015) covers
 hosted SASL/libwrap and both non-threaded precision jobs on `7fcc05f`, but
 the Ubuntu regression job passed only 33/35. [V016](verification.md#v016)
-records local investigation and corrections. Verify the revised candidate
-on the hosted runner before sign-off.
+records local investigation and corrections. [V017](verification.md#v017)
+verifies all four hosted Ubuntu jobs on `7ddc9540`, including the complete
+regression suite. The Linux portion of 005 is verified; track candidate
+macOS coverage separately before closing the cross-platform finding.
 
 ## ARGUS-520-006
 
-**In progress · Memory fix verified; replay timing awaits disposition**
+**Closed — no change required · Memory fix verified; Linux replay timing accepted**
 
 On macOS arm64, [V006](verification.md#v006) measured 238.2 ms and
 183.2 MiB for `1316f3a` versus 212.5 ms and 157.0 MiB for `2507d13`.
@@ -136,5 +138,9 @@ decision on the measured tradeoff before sign-off.
 **Linux result:** [V014](verification.md#v014) verified identical decoded UDP
 rows and the pre-locality memory footprint on `5d24060`. Median replay time was
 8.0% above baseline, 3.1% in a two-build repeat with fixed affinity; the
-timing ranges overlapped. Both platforms now have matched measurements. Keep
-006 open for maintainer disposition or a dedicated-host timing repeat.
+timing ranges overlapped. Peak RSS was within 0.1 MiB of baseline in both series.
+
+**Maintainer decision, 2026-12-22:** The maintainer accepted the measured
+Linux replay timing differences for 5.2.0. No dedicated-host repeat is required
+to close 006. This accepts the observed tradeoff; it does not establish timing
+parity or set a tolerance for future releases.

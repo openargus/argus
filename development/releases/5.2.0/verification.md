@@ -709,6 +709,29 @@ status is public; the job-log download required repository privileges.
   The local default build tested the non-SASL/non-libwrap paths; enabled
   optional-library coverage on the unpatched RC is in V015.
 
+## V017
+
+**2026-12-22 · Codex · Hosted Ubuntu verification of `7ddc9540` (005)**
+
+[CI run 50930543472, attempt 1](https://github.com/openargus/argus/actions/runs/50930543472)
+tested `7ddc95406e992af86131e896ad1d131ad128969f` on the RC branch, including
+the corrections from V016. All four Ubuntu jobs reported success:
+
+- [Threaded regressions](https://github.com/openargus/argus/actions/runs/50930543472/job/157221535902):
+  `touch .memory && ./configure`, `make -j4`, then `run_all.sh`. At this
+  revision the runner requires all 34 deterministic scripts plus the ASan/UBSan
+  stress script with no CI skip override (35/35). This includes the previously
+  failing resource-file and stress cases and the file-limit drain check.
+- [Optional-library build](https://github.com/openargus/argus/actions/runs/50930543472/job/157221535851):
+  SASL and libwrap enabled, with both admission checks.
+- Non-threaded [microsecond](https://github.com/openargus/argus/actions/runs/50930543472/job/157221535437)
+  and [nanosecond](https://github.com/openargus/argus/actions/runs/50930543472/job/157221535857)
+  jobs: exporter registry, replay batches, configuration, flow-cache limit and locality.
+
+Evidence is the job conclusions and the checked-in workflow/runner, not a new
+local run. This closes the Ubuntu CI gap, not 006 or release sign-off. No macOS
+or corpus result is credited here; those jobs were queued at the Ubuntu check.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

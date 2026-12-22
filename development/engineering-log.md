@@ -157,3 +157,18 @@ each build. No record format change.
 Verify the committed correction on hosted Ubuntu before release sign-off.
 Linux replay measurement is complete, not timing parity; 006 still needs
 a maintainer decision or dedicated-host repeat. No performance rerun.
+
+## 2026-12-22 — Codex — Hosted Ubuntu verification
+
+[V017](releases/5.2.0/verification.md#v017) verifies the pushed `7ddc9540`:
+the full Ubuntu suite, optional-library build and both precision jobs passed.
+The Ubuntu CI gap in 005 is closed. No timing rerun or exception was approved;
+obtain the maintainer's disposition or repeat on a dedicated host for 006.
+
+## 2026-12-22 — Maintainer decision — Linux replay timing
+
+The maintainer accepted the [V014](releases/5.2.0/verification.md#v014)
+timing differences for 5.2.0, closing [006](releases/5.2.0/findings.md#argus-520-006)
+without a dedicated-host repeat. Together with [V017](releases/5.2.0/verification.md#v017),
+this completes Linux CI and replay qualification for `7ddc9540`. No new benchmark
+was run; physical-interface, live-soak and final artifact checks are not waived.
