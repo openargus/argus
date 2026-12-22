@@ -57,6 +57,10 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
   across sequence numbers. Bidirectional replies match their request, with
   counts and locality in first-observed direction. Flow counts and hashes
   can change for formerly merged senders or echo identifiers.
+- Optimized GCC builds now write the complete v5 Transport DSR length,
+  including the interface and sequence number when present. A short length
+  in older output could prevent decoding the remaining fields. Replay the
+  original capture to regenerate affected records.
 - Ordinary protocol timeouts accept the full 65,534 seconds. TCP fallow retains its separate 65,533-second limit. Interface scan intervals again recognize hexadecimal and leading-zero octal values.
 - When an output reaches the process file-size limit, Argus reports the write error, drains healthy outputs and returns failure. A partial write can leave the limited file with an incomplete final record.
 

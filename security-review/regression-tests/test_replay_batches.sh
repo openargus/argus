@@ -85,8 +85,32 @@ def check_management(data, expected, linktype):
 with tempfile.TemporaryDirectory() as tmp:
     conf = Path(tmp) / 'argus.conf'
     capture = Path(tmp) / 'input.pcap'
-    conf.write_text('ARGUS_GENERATE_HASH_METRICS=yes\n')
     command = [sensor, '-X', '-F', str(conf), '-P', '0', '-r', str(capture), '-w', '-']
+
+    # ARGUS-520-009: GCC -O2 used to emit the original Transport length
+    # before the interface and sequence words were added to the record.
+    capture.write_bytes(header + packet(1))
+    conf.write_text('ARGUS_GENERATE_CREATION_TIME=yes\n')
+    for monitor, subtype, qual, srcid in [
+            ('99', 3, 0x30, struct.pack('!I', 99)),
+            ('99/ctl0', 0x13, 0x30, struct.pack('!I', 99)),
+            ('2001:db8::10', 3, 0x12, IPv6Address('2001:db8::10').packed)]:
+        data = subprocess.check_output(command + ['-H', '16', '-e', monitor], timeout=5)
+        record, = (r for k, _, r in records(data) if k == 0x15)
+        words = 3 + len(srcid) // 4
+        assert record[4:8] == bytes([1, subtype, qual, words]), (monitor, record[4:8].hex())
+        assert record[4 + 4 * words] == 2, 'Flow must immediately follow Transport'
+        fields, = flows(data)
+        transport = fields[1]
+        assert transport[4:-8] == srcid and transport[-4:] == struct.pack('!I', 1)
+        assert fields[2] == bytes.fromhex('02010105c0000201c633640211002ee123280000')
+        fraction = {0x18: 1, 0x19: 1000}[fields[3][2]]
+        assert fields[3][4:] == fields[0x52][4:] == struct.pack('!II', 1000, fraction)
+        assert fields[0x10][4:] == struct.pack('!HH', 1, 42)
+        check_management(data, (1, 42, 1), 1)
+    print('PASS: Transport length, monitor ID, sequence and following v5 fields')
+
+    conf.write_text('ARGUS_GENERATE_HASH_METRICS=yes\n')
     count = 2 * 4096 + 17
     capture.write_bytes(header + b''.join(packet(i) for i in range(count)))
     for interval, buckets, options in [('60', 16777216, []), ('0.5', 8192, ['-H', '8192'])]:

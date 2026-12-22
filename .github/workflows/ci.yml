@@ -83,7 +83,8 @@ jobs:
           if [ "${{ matrix.precision }}" = microseconds ]; then
             ./configure --without-threads --without-nanoseconds
           else
-            ./configure --without-threads
+            # Exercise optimized Transport DSR serialization (ARGUS-520-009).
+            CC=gcc CFLAGS="-O2 -g" ./configure --without-threads
           fi
 
       - name: Build and test exporter registry, replay and configuration

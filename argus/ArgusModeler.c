@@ -4219,9 +4219,9 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
 
 
                      case ARGUS_TRANSPORT_INDEX: {
-                        struct ArgusTransportStruct *trans = (struct ArgusTransportStruct *)rec->dsrs[i];
-                        unsigned int *sptr = (unsigned int *)&trans->srcid;
-                        int z, tlen = 0;
+                        const struct ArgusTransportStruct *trans = (const struct ArgusTransportStruct *)dsr;
+                        struct ArgusDSRHeader header = trans->hdr;
+                        int tlen = 0;
 
                         switch (trans->hdr.argus_dsrvl8.qual & ~ARGUS_TYPE_INTERFACE) {
                            /* ARGUS_TYPE_STRING kept at 4 bytes intentionally,
@@ -4241,11 +4241,12 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
                         len = 1 + (tlen / 4) + ((trans->hdr.argus_dsrvl8.qual & ARGUS_TYPE_INTERFACE) ? 1 : 0)
                                              + ((trans->hdr.subtype           & ARGUS_SEQ) ? 1 : 0);
 
-                        trans->hdr.argus_dsrvl8.len = len;
-                        *dsrptr++ = *(unsigned int *)&trans->hdr;
-
-                        for (z = 0; z < (tlen / 4); z++)
-                           *dsrptr++ = *sptr++;
+                        /* The queued header can predate the interface and sequence.
+                         * Copy the final wire header without aliasing it as an int. */
+                        header.argus_dsrvl8.len = len;
+                        memcpy(dsrptr++, &header, sizeof(header));
+                        memcpy(dsrptr, &trans->srcid.a_un, tlen);
+                        dsrptr += tlen / 4;
 
                         if (trans->hdr.argus_dsrvl8.qual & ARGUS_TYPE_INTERFACE) {
                            bcopy(&trans->srcid.inf, dsrptr++, sizeof(trans->srcid.inf));

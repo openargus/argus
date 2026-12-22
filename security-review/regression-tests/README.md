@@ -73,7 +73,10 @@ them.
 
 - **Replay completeness**: `test_replay_batches.sh` compares the v5 flow bytes from a pipe
   and a regular file for 8,209 pending flows, including fractional reporting intervals
-  and default and explicit hash indices. It checks flow and management totals for eight
+  and default and explicit hash indices. It verifies Transport lengths for integer
+  and IPv6 monitor IDs and decodes the following flow, timestamps and counters.
+  The Ubuntu non-threaded nanosecond job runs this with GCC `-O2`.
+  It checks flow and management totals for eight
   inputs and raw ERF data, a single final STOP (including a full output pipe), a file
   size limit during a write, and `-f` when a packet spans two appends. A raw IPv6
   (`DLT_IPV6`) exchange checks the UDP tuple, directional packet and byte counts,
