@@ -164,6 +164,15 @@ struct ArgusIPv6Flow {                // argus_out.h:469
 };
 ```
 
+For captured classic ICMPv6 flows, the last word of the 11-word Flow DSR
+contains type, code and a 16-bit echo identifier in network byte order.
+An echo request with ID `0x1234` ends in `80 00 12 34`. The sequence number
+does not participate in lookup. Non-echo packets have zero in the ID field.
+In bidirectional mode, echo replies use request type 128 and request-order
+endpoints for lookup. If a reply arrived first, `ARGUS_REVERSE` marks the
+reported direction for the addresses; counters and locality already follow
+that direction. Unidirectional replies retain type 129 and packet order.
+
 **Security note:** the `IPv6Flow`/`ICMPv6Flow`/`IGMPv6Flow`/`ESPv6Flow` structs pack a 20-bit flow label and
 an 8-bit protocol field into a 32-bit bitfield whose layout is conditional on `_LITTLE_ENDIAN`. Any code that
 serializes/deserializes these fields across architectures, or that a fuzzer/reviewer inspects, needs to

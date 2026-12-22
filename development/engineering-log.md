@@ -201,3 +201,39 @@ and macOS jobs on `29db759`, closing [005](releases/5.2.0/findings.md#argus-520-
 No new performance measurement. **Next:** qualify physical interface
 changes and sustained live capture before final artifact approval.
 The full client cycle remains separate.
+
+## 2026-12-22 UTC — OpenCode — RC integration and ICMPv6 verification on the fix branch
+
+The RC advanced to `412415a` with the IPv6 matrix and explicit key
+corrections ([V024](releases/5.2.0/verification.md#v024)). The RC uses
+007 for ICMPv6; 008 tracks the IPv6 matrix issue. On both macOS and
+Parallels Ubuntu arm64, `412415a` merged the two router solicitations.
+Fix `08e4ef8` on `fix/icmpv6-flow-identity` passed 35/35 threaded and
+34/34 alternate scripts on each platform, including the new wire checks
+([V025](releases/5.2.0/verification.md#v025)). The
+[client handoff](releases/5.2.0/client-handoff.md#ipv6-metric-counters)
+records a separate `ra` 5.2.0 counter discrepancy.
+
+[V026](releases/5.2.0/verification.md#v026) confirms all seven hosted CI
+jobs passed on `412415a`. The macOS build passed on the third attempt
+after two runner allocation failures, closing 005 for this revision.
+[V027](releases/5.2.0/verification.md#v027) accounts for 900,000 live
+loopback packets and 60,000 bridge packets on the fix through final STOP.
+Keep the release on hold pending independent review, integration, repeat
+CI, physical interface changes, extended operation on a dedicated sensor
+and final artifact approval. No spare adapter was available.
+
+## 2026-12-22 — OpenCode and Codex — Reconcile the two ICMPv6 corrections
+
+Combined `fbe402c` and `d04cb91` for [007](releases/5.2.0/findings.md#argus-520-007).
+Preserved the RC evidence IDs and moved the branch records to V024–V027.
+The maintainer selected distinct echo IDs. [V028](releases/5.2.0/verification.md#v028)
+compares the implementations. [V029](releases/5.2.0/verification.md#v029)
+found an unintended change to NetFlow v9 destination-port bytes.
+[V030](releases/5.2.0/verification.md#v030) limits the conversion to
+captured echoes and records the local suites, sanitizers and staged RC.
+Codex [approved the revision](releases/5.2.0/verification.md#v031).
+The [client handoff](releases/5.2.0/client-handoff.md#icmpv6-echo-id-display)
+includes a reproducible reader comparison. Next: verify hosted CI on
+the merge, then physical interface changes and sustained live operation.
+No new performance measurement or final artifact approval.

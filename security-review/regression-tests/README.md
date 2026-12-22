@@ -78,9 +78,11 @@ them.
   size limit during a write, and `-f` when a packet spans two appends. A raw IPv6
   (`DLT_IPV6`) exchange checks the UDP tuple, directional packet and byte counts,
   endpoint locality and management totals for three packets without Ethernet headers.
-  Ethernet replays compare two ICMPv6 router solicitations with a UDP control with
-  locality on and off, and check echo accounting in both arrival orders and
-  unidirectional mode. TCP and SSH
+  Ethernet replays compare two ICMPv6 router solicitations with a UDP control
+  with locality on and off. Echo cases check interleaved identifiers, sequence
+  changes, both arrival orders, opposite initiators and unidirectional mode.
+  NetFlow v9 imports retain the destination-port bytes that share the echo ID
+  field in the Flow DSR. TCP and SSH
   tracking must preserve Behavior DSR counts. CI runs it under ASan/UBSan and without threads.
 
 - **sFlow datagram bounds**: `test_sflow_datagram_bounds.sh` sends malformed datagrams through

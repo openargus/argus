@@ -37,9 +37,9 @@ def records(data):
         yield kind, cause, data[offset:end]
         offset = end
 
-def flows(data):
+def flows(data, record_type=0x15):
     for kind, _, record in records(data):
-        if kind == 0x15:
+        if kind == record_type:
             fields = {}
             pos = 4
             while pos < len(record):
@@ -193,15 +193,18 @@ with tempfile.TemporaryDirectory() as tmp:
             flow = fields[2]
             assert (flow[1] & 0x3f, flow[2], flow[3], flow[36]) == (1, 2, 11, proto)
             pair = flow[4:20], flow[20:36]
-            detail = struct.unpack_from('!HH' if proto == 17 else '!BB', flow, 40)
+            # The last word is either two ports or ICMPv6 type, code and ID.
+            detail = struct.unpack_from('!HH' if proto == 17 else '!BBH', flow, 40)
             if flow[1] & 0x40:
                 pair = pair[::-1]
                 if proto == 17:
                     detail = detail[::-1]
-            assert pair not in rows, pair
+            key = (*pair, detail)
+            assert key not in rows, key
             if locality == 'yes':
                 scores = {local: 0, peer: 1, routers: 2}
-                assert fields[0x6a][2] == 3 and fields[0x6a][6:8] == bytes(scores[a] for a in pair)
+                assert fields[0x6a] == struct.pack('!4B2x2B4x', 0x6a, 0, 3, 3,
+                                                   scores[pair[0]], scores[pair[1]])
             else:
                 assert 0x6a not in fields
             metric = fields[0x10]
@@ -210,29 +213,67 @@ with tempfile.TemporaryDirectory() as tmp:
             else:
                 assert metric[2] == 1  # both directions, byte counters
                 counts = struct.unpack('!4B', metric[4:])
-            rows[pair] = detail, counts
+            rows[key] = counts
         check_management(data, (len(packets), 62 * len(packets), len(rows)), 1)
         return rows
 
     single = (1, 62, 0, 0)
     for proto, detail, first, second in [(17, (12000, 9000), '2ee0232800089e1c', '2ee02328000859d8'),
-                                         (58, (133, 0), '85006b0300000000', '850026bf00000000')]:
+                                         (58, (133, 0, 0), '85006b0300000000', '850026bf00000000')]:
         for enabled in ('no', 'yes'):
             rows = replay6(proto, [(local, routers, first), (peer, routers, second)], enabled)
-            assert rows == {(src, routers): (detail, single) for src in (local, peer)}, (proto, enabled, rows)
+            assert rows == {(src, routers, detail): single for src in (local, peer)}, (proto, enabled, rows)
 
-    # Echo identifier 1234, requests 1 and 2, one reply. The first observed
-    # packet determines report direction, even when it is the reply.
-    request = (peer, local, '8000153c04d20001')
-    reply = (local, peer, '8100143c04d20001')
-    again = (peer, local, '8000153b04d20002')
-    assert replay6(58, [request, reply, again]) == {
-        (peer, local): ((128, 0), (2, 124, 1, 62))}
+    # Interleave two IDs on the same endpoints. The second request for
+    # 0x1234 changes sequence number but stays in the original flow.
+    request = (peer, local, '800007da12340001')
+    reply = (local, peer, '810006da12340001')
+    again = (peer, local, '800007d912340002')
+    other = (peer, local, '8000c39556780001')
+    other_reply = (local, peer, '8100c29556780001')
+    echo = (128, 0, 0x1234)
+    for enabled in ('no', 'yes'):
+        rows = replay6(58, [request, other, reply, again], enabled)
+        assert rows == {(peer, local, echo): (2, 124, 1, 62),
+                        (peer, local, (128, 0, 0x5678)): single}, rows
+    # First observation determines report direction independently for each ID.
+    assert replay6(58, [request, other_reply, reply, other, again]) == {
+        (peer, local, echo): (2, 124, 1, 62),
+        (local, peer, (128, 0, 0x5678)): (1, 62, 1, 62)}
     assert replay6(58, [reply, request, again]) == {
-        (local, peer): ((128, 0), (1, 62, 2, 124))}
+        (local, peer, echo): (1, 62, 2, 124)}
+    opposite = (local, peer, request[2])
+    assert replay6(58, [request, opposite]) == {
+        (peer, local, echo): single, (local, peer, echo): single}
     assert replay6(58, [request, reply], options='ARGUS_FLOW_TYPE=Unidirectional\n') == {
-        (peer, local): ((128, 0), single), (local, peer): ((129, 0), single)}
-    print('PASS: ICMPv6 solicitation identity, UDP control, echo direction, locality and final STOP')
+        (peer, local, echo): single, (local, peer, (129, 0, 0x1234)): single}
+    print('PASS: ICMPv6 solicitation identity, UDP control, echo IDs and direction, locality and final STOP')
+
+    # NetFlow v9 fields 178/179 give type/code. Field 11 (L4_DST_PORT)
+    # overlaps the captured echo ID slot, but has no echo ID semantics.
+    template = [(1, 4), (2, 4), (4, 1), (27, 16), (28, 16),
+                (7, 2), (11, 2), (178, 1), (179, 1), (5, 1)]
+    definitions = b''.join(struct.pack('!HH', *entry) for entry in template)
+    exports = [(133, routers), (128, local)]
+    rows = b''.join(struct.pack('!IIB16s16sHHBBB', 62, 1, 58, peer, dst, 0, typ << 8, typ, 0, 0)
+                    for typ, dst in exports)
+    v9 = struct.pack('!HHIIII', 9, 1 + len(exports), 1000, 1700000000, 1, 100)
+    v9 += struct.pack('!4H', 0, 8 + len(definitions), 256, len(template)) + definitions
+    v9 += struct.pack('!HH', 256, 4 + len(rows)) + rows
+    udp = struct.pack('!4H', 2055, 2055, 8 + len(v9), 0) + v9
+    frame = ethernet + ip[:2] + struct.pack('!H', len(ip) + len(udp)) + ip[4:] + udp
+    capture.write_bytes(header + struct.pack('<4I', 1700000000, 0, len(frame), len(frame)) + frame)
+    conf.write_text('')
+    args = command + ['-H', '16', '-M', '0', '-e', '99']
+    args[args.index('-r') + 1] = 'cisco:' + str(capture)
+    data = subprocess.check_output(args, timeout=5)
+    imported = [fields[2] for fields in flows(data, 0x35)]
+    # Preserve the RC's native-order destination port on imported records.
+    expected = [bytes.fromhex('0201020b') + peer + dst + struct.pack('!IBB', 58 << 24, typ, 0)
+                + struct.pack('=H', typ << 8) for typ, dst in exports]
+    assert imported == expected, [flow.hex() for flow in imported]
+    check_management(data, (1, len(frame), 1), 1)
+    print('PASS: NetFlow v9 ICMPv6 imports preserve destination-port bytes for solicitation and echo')
 
     # A single dispatch delivers two packets and encounters a partial third.
     # Wait for both reports before finishing the third and appending a fourth.

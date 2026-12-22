@@ -53,9 +53,10 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
   preventing correct locality scores. Existing records cannot recover the lost addresses.
 - Classic ICMPv6 flows now retain both IPv6 addresses in the existing 11-word
   v5 Flow DSR. Router solicitations from different senders produce separate
-  flows. Bidirectional echo requests and replies share a flow with counts
-  and locality in first-observed direction. Flow counts and hashes can change
-  for traffic previously grouped under `::,::`.
+  flows. Echo exchanges between the same hosts now group by identifier
+  across sequence numbers. Bidirectional replies match their request, with
+  counts and locality in first-observed direction. Flow counts and hashes
+  can change for formerly merged senders or echo identifiers.
 - Ordinary protocol timeouts accept the full 65,534 seconds. TCP fallow retains its separate 65,533-second limit. Interface scan intervals again recognize hexadecimal and leading-zero octal values.
 - When an output reaches the process file-size limit, Argus reports the write error, drains healthy outputs and returns failure. A partial write can leave the limited file with an incomplete final record.
 

@@ -978,6 +978,323 @@ This completes candidate CI coverage for 005. The [006 timing decision](findings
 stands on earlier measurements. No new matched benchmark, live interface
 turnover, sustained live soak, final release build or client cycle.
 
+## V024
+
+**Record reconciliation:** V024–V027 preserve V020–V023 respectively from
+the `fix/icmpv6-flow-identity` branch at `d04cb91`. V020–V023 above keep
+their published RC IDs. The following four entries describe their original
+revisions. See [V028](#v028) through [V031](#v031) for reconciliation.
+
+**2026-12-22 UTC · OpenCode · RC integration · [001](findings.md#argus-520-001) and [008](findings.md#argus-520-008)**
+
+The RC advanced from `46e3101` through `4919370` (IPv6 matrix, originally
+`7dab7a5`) to `412415a` (explicit flow keys, originally `23158b8`). On macOS
+arm64 a clean default build of `412415a` passed `test_replay_batches.sh`,
+`test_sensor_configuration.sh`, `test_locality.sh` and `test_resource_file_parser.sh`
+under `security-review/regression-tests/`. The remote RC ref matched
+`412415a153ac28fa606112db8e7cf50edcc4653b` after push.
+
+Earlier branch evidence (`8cc1cc8`, `3dca21d`, `ee39271`) used numbers also
+allocated on the RC. Keep the RC's 007 for ICMPv6 and V013–V014 for Linux.
+The following summarizes the original tests on the pre-integration commits:
+
+- On macOS and Ubuntu 24.04.1 arm64 (Parallels), the
+  [locality fixture](../../../security-review/regression-tests/fixtures/locality.py)
+  reproduced the IPv6 matrix failure on `a7acf86`. Four cooked packets
+  became one `::,::` pair with counts `4,0` and scores `2,2`. On `7dab7a5`,
+  `2001:db8:1::99` → assigned `2001:db8:1::10/64` had counts `2,1` and
+  scores `1,0`. The pair with `2001:db8:2::99` had counts `1,0` and scores
+  `0,2`. Unidirectional replay produced three ordered pairs. Classic UDP
+  retained both addresses throughout. The locality script passed in default
+  and `--without-threads --without-nanoseconds` builds on both platforms.
+  The separate report of blank scores on RHEL still needs an original record,
+  reader version and effective flow key.
+- On `23158b8`, `test_sensor_configuration.sh` accepted 30/128 subsets and
+  rejected 98 plus 15 malformed or conflicting cases before writing records.
+  On Ubuntu, for every accepted key, FARs matched `7dab7a5` byte for byte
+  with `-X -F <config> -H 16 -M 0 -P 0 -r security-review/regression-tests/fixtures/lsp-ping-timestamp.pcap -w -`.
+  Both streams ended in STOP. This comparison covers one capture. Both MPLS
+  spellings still use the first entry. macOS passed 35/35 scripts and 735
+  saved inputs; Ubuntu passed 34/34 with stress skipped and four focused
+  scripts in the alternate build.
+
+## V025
+
+**2026-12-22 UTC · OpenCode · [007](findings.md#argus-520-007) · `412415a` versus `08e4ef8`**
+
+Replayed the two Ethernet router solicitations from the Codex reproduction
+with `fe80::1234/64` assigned to the capture. On macOS 27.3 arm64 and
+Parallels Ubuntu 24.04.1 arm64, the new
+[batch replay](../../../security-review/regression-tests/test_replay_batches.sh)
+against `412415a` first passed the UDP control, then failed on one ICMPv6
+flow with both addresses zero, two packets and 124 bytes. With locality
+enabled the old sensor emitted `2,2`.
+
+On `08e4ef8`, the same script checked the 11-word Flow DSR directly.
+`fe80::1234` and `fe80::5678` produced separate flows to `ff02::2`, each
+with type 133, code 0 and one 62-byte packet. Locality was `0,2` and `1,2`
+when enabled, absent when disabled. UDP gave the same pairs and scores.
+Each stream reported two creations, two packets, 124 bytes, zero drops and
+one final STOP. Echo ID `0x1234` grouped two requests and one reply across
+sequence numbers. Reply-first capture reversed the reported counts and
+scores. The opposite request, ID `0x5678` and unidirectional replies stayed
+separate. [Reader differences](client-handoff.md#ipv6-metric-counters)
+need client review.
+
+A separate macOS Ethernet replay used `2001:db8:{1,2,3}::1` with distinct
+MACs. Two echo pairs from host 1 to hosts 2 and 3 shared ID 19; host 2
+sent host 1 destination-unreachable codes 1 and 4. Hosts 1 and 2 also
+exchanged unicast neighbor solicitation and advertisement. All three
+macOS builds below emitted five flows and one STOP for the eight packets,
+using classic keys alone, with `LAYER_2` and with `VLAN` on untagged input.
+
+Clean `git archive 08e4ef8` exports, `./configure`, `make -j4` (`-j3` and
+`-j2` on the guest) and `sh security-review/regression-tests/run_all.sh`:
+
+| Platform | Threaded, nanoseconds | `--without-threads --without-nanoseconds`, `SKIP_STRESS_TEST=1` |
+| --- | --- | --- |
+| macOS arm64, Apple clang, `.memory` in threaded build | 35/35, 20/20 stress | 34/34 |
+| Ubuntu arm64, GCC 13.2, libpcap 1.10.4 | 35/35, 20/20 stress | 34/34 |
+
+Both builds on each host enabled allocation tracking and XDR. `RA_BIN` and
+`RALABEL_BIN` selected 5.0.4 on macOS and 5.2.0 on Ubuntu. The first Ubuntu
+run passed 34/35: the stress script requires Clang, absent on the guest.
+GCC passed a separate 20-iteration sanitizer run. Extracting Ubuntu's
+`clang-18`, `libclang-common-18-dev` and `libclang-rt-18-dev` in scratch
+storage and adding that compiler to `PATH` gave the unmodified 35/35 above.
+On macOS all 19 [workflow](../../../.github/workflows/ci.yml) Clang
+ASan/UBSan regression scripts passed; the plain harness replayed all 735
+saved inputs. On Ubuntu, Clang 18 also passed the sanitized batch script
+and 735 inputs. With XDR enabled the plain harness initially lacked
+`rpc/types.h`; the scratch build used `CPATH=/usr/include/tirpc` and
+added `-ltirpc` at link time. These were local checks on the fix branch.
+
+## V026
+
+**2026-12-22 UTC · OpenCode · [005](findings.md#argus-520-005) · Hosted RC `412415a`**
+
+[Workflow 50933266946](https://github.com/openargus/argus/actions/runs/50933266946)
+ran on the push of `412415a153ac28fa606112db8e7cf50edcc4653b`. This revision
+includes the IPv6 matrix and configuration changes. It predates `08e4ef8`.
+All seven jobs passed on the same SHA after retrying the macOS build.
+
+- The [macOS threaded suite](https://github.com/openargus/argus/actions/runs/50933266946/job/157230740219)
+  passed 35/35 including all 20 sanitizer stress iterations. The log confirms
+  IPv6 matrix direction and locality, and classic and matrix term ordering.
+  The [macOS sanitizer job](https://github.com/openargus/argus/actions/runs/50933266946/job/157230740201)
+  passed its regression scripts and replayed 735/735 saved inputs.
+- GitHub cancelled the [first macOS build](https://github.com/openargus/argus/actions/runs/50933266946/job/157230739901)
+  and [second attempt](https://github.com/openargus/argus/actions/runs/50933266946/job/157239597564)
+  after 15 minutes each. Neither acquired a runner or ran a step. GitHub
+  reported hosted arm64 capacity constraints. Retried only that job.
+  The [third attempt](https://github.com/openargus/argus/actions/runs/50933266946/job/157248286250)
+  passed in 42 seconds. Its log confirms the checkout SHA and both listener
+  checks. A clean local macOS arm64 export also passed `./configure`,
+  `make -j4`, `test_sasl_authentication.sh` and `test_tcp_wrappers.sh`.
+  The default build rejected a required SASL configuration and operated
+  TCP and Unix listeners without libwrap.
+- [Ubuntu threaded](https://github.com/openargus/argus/actions/runs/50933266946/job/157230739972)
+  passed 35/35 and 20/20 stress iterations. The
+  [optional-library build](https://github.com/openargus/argus/actions/runs/50933266946/job/157230740563)
+  passed enabled SASL and libwrap admission checks. Both non-threaded jobs
+  ([nanoseconds](https://github.com/openargus/argus/actions/runs/50933266946/job/157230740101),
+  [microseconds](https://github.com/openargus/argus/actions/runs/50933266946/job/157230739522))
+  passed the selected scripts, including IPv6 matrix replay.
+
+## V027
+
+**2026-12-22 UTC · OpenCode · Live capture · macOS arm64 · `08e4ef8`**
+
+Default threaded build, `-X -F <config> -H 1024 -P 0 -e 99` and a fresh
+`-w` file per run. Capture filters restricted packets to the
+test endpoints and protocols. Enabled `ARGUS_GENERATE_LOCALITY=yes` for
+the data checks. After traffic stopped, allowed the capture buffer to
+drain, sent SIGTERM and inspected the v5 records through STOP. Management
+totals below include the final interval.
+
+- **Live ICMPv6:** `-i lo0 -S 2 -M 3`, filter `ip6 and icmp6 and src host
+  ::1 and dst host ::1 and (ip6[40] = 128 or ip6[40] = 129)`. Ran
+  `ping6 -n -c 7 ::1` then `ping6 -n -c 9 ::1`. Each process produced a
+  separate identifier, stable across reports. The first flow totaled
+  7 requests and 7 replies, the second 9 and 9, all with locality `0,0`.
+  Management totals: 32 packets, 1,920 bytes, two creations, zero drops,
+  one final STOP carrying the last packet.
+- **Parallels bridge:** `-i bridge100 -S 5 -M 10` on the Mac. Two connected
+  UDP sockets bound to private host and guest addresses and ephemeral ports
+  exchanged 100 requests and replies per second for 300 seconds. Filter:
+  `ip and udp and host <mac> and host <guest> and port <source> and port <destination>`.
+  Requests carried a 32-byte sequence number and replies appended 32 zero
+  bytes. The guest checked all 30,000 numbers. Each of 60 FARs retained the
+  host and guest endpoints and locality `0,1`. Totals: 30,000 packets /
+  2,220,000 bytes forward and 30,000 / 3,180,000 reverse. The 30 status MARs
+  and single final STOP totaled 60,000 packets, 5,400,000 bytes, one creation
+  and zero drops. Only the Mac captured; Ubuntu supplied the other endpoint.
+  Both `ra` 5.0.4 and 5.2.0 matched the raw directional totals and locality
+  for this exchange and the live ICMPv6 run.
+- **Sustained IPv6 UDP:** `-i ind:all -S 5 -M 10`, fallback scan interval
+  1 second. Connect two UDP sockets on `::1` with ephemeral ports A and B.
+  Use `ip6 and udp and src host ::1 and dst host ::1 and port A and port B`.
+  Every 20 ms send ten 32-byte datagrams, each followed by a 64-byte reply,
+  checking both receives. Over 900 seconds all 180 FARs retained `lo0`,
+  the two ports, locality `0,0` and the same creation timestamp. Sequence
+  numbers ran from 1 to 180 with ordered, non-overlapping report windows.
+  The raw metrics counted 450,000 packets in each direction, 36,000,000
+  forward bytes and 50,400,000 reverse bytes. The 89 status MARs and STOP
+  totaled 900,000 packets, 90,000,000 captured bytes (including four bytes
+  of `DLT_NULL` framing per packet), one creation and zero drops. STOP
+  carried the final 6,800 packets. Sampled RSS peaked at 25,792 KiB and
+  ended at 3,712 KiB (`ps -o rss=` every five seconds). `ra` 5.0.4 matched
+  the raw data. `ra` 5.2.0 displayed byte-swapped 32-bit counters, also
+  reproduced [offline](client-handoff.md#ipv6-metric-counters).
+
+These bounded runs exercised live capture, periodic reporting and shutdown.
+An extended workload on a dedicated physical sensor remains outstanding.
+
+**Physical interfaces remain open.** A separate `.debug` build ran
+`-D 3 -i ind:all -S 5 -M 5` for ten minutes with BPF restricted to one
+loopback IPv6 UDP socket. It opened and closed the active Wi-Fi interface
+and inactive Ethernet adapters, reported all 2,922 controlled packets,
+432,456 bytes, zero drops and one STOP. A parallel `ArgusOpenInterfaceMonitor()`
+observer saw no changes. The sensor logged only its initial inventory refresh.
+`test_interface_status.sh` passed with synthetic notifications. No spare
+adapter was available; the active connection stayed up. The account also
+lacked permission to create a temporary virtual interface.
+
+Repeat on a dedicated sensor with an independent management path. Record
+the test adapter's index and name across removal and reattachment. Cycle
+the link and renumber IPv4 and IPv6 while keeping a control flow active.
+Check capture resumption, transport interface IDs, locality on subsequent
+reports, accounting from retired sources, drops and a single final STOP.
+
+## V028
+
+**2026-12-22 · OpenCode · [007](findings.md#argus-520-007) · ICMPv6 reconciliation**
+
+`fbe402c` carries the sensor from `29db759`; `d04cb91` carries `08e4ef8`.
+On macOS arm64, built clean exports of `fbe402c` and `08e4ef8` with
+`CC=clang CFLAGS="-O2 -g" ./configure` and `make -j4`. Used `ARGUS_BIN`
+to run the [batch replay](../../../security-review/regression-tests/test_replay_batches.sh)
+against each binary. Both passed the RC cases. Only `08e4ef8` passed
+the branch's identifier check.
+
+In the combined test, `fe80::5678` sends requests with IDs `0x1234` and
+`0x5678` to `fe80::1234`. The latter host replies to `0x1234`, then the
+first sends sequence 2 for `0x1234`. `fbe402c` emitted one flow with ID
+zero, 3/1 packets and 186/62 bytes. `08e4ef8` separated the flows:
+`0x1234` had 2/1 packets and 124/62 bytes, `0x5678` had 1/0 and 62/0.
+The first merge candidate used the `08e4ef8` handler and serializer. The
+combined test checks these results with locality on and off, independent
+reply-first direction for the second ID, opposite initiators, unidirectional
+types and the original UDP and solicitation controls through STOP.
+
+Local candidate: `git archive` of the resolved `fbe402c` + `d04cb91`
+tree before the evidence updates. Sensor sources, headers and build files
+match `08e4ef8`; the combined batch test has Git blob `a2ce1c2`.
+Repeated the [V020](#v020) macOS builds and commands:
+35/35 threaded scripts including 20/20 stress iterations, 34/34 alternate
+scripts, sanitized batch and locality tests and all 735 saved inputs
+(`sh security-review/fuzz/build.sh plain`, then the CI corpus loop).
+Allocation tracking and XDR were enabled in all three builds.
+
+On each build, separate v5 checks with hash metrics enabled distinguished
+IDs 0 and 65535 and retained the two mixed IDs with `CLASSIC_5_TUPLE+LAYER_2`.
+For `-S 1` and `ARGUS_ICMP_TIMEOUT=30`, interleaved two IDs every two
+seconds: request A, reply B, reply A, request B, request A, request B.
+Each ID kept one hash and first-observed orientation over three reports.
+Totals were six packets, 372 bytes, two creations, no drops and a single
+final STOP. The [four-packet reader fixture](client-handoff.md#icmpv6-echo-id-display)
+gave byte-identical FARs on `08e4ef8` and the threaded candidate. `ra`
+5.0.4 matched both IDs and the raw counters. The local `ra` 5.2.0 binary
+left IDs blank and misread the source-only short counters. Client work
+remains separate. No new live capture or performance comparison.
+
+Repeating the 72 non-echo replays in [V022](#v022) preserved their
+type/code, direction, locality and totals, with ID zero in every case.
+The V022 packaging procedure also passed with the combined batch test
+against the installed binary. Test RC archive SHA-256:
+`ce0917503af566eaca5e739ea657817ec14f9907b1c9f03baf16d62f7eb46c59`.
+
+## V029
+
+**2026-12-22 · Codex · Independent pre-merge review · [007](findings.md#argus-520-007)**
+
+Requested changes to the V028 candidate. In a separate clone, both
+macOS arm64 builds passed the combined batch test and 22 independent
+replays across the two builds. An Ethernet stream mixed UDP, solicitations,
+ICMPv6 echoes with different payload lengths and two initiators:
+
+| ID | First observed | Packets | Bytes | Locality |
+| --- | --- | --- | --- | --- |
+| `0x12ab` | Request | 2/1 | 140/66 | `1,0` |
+| `0xab12` | Reply | 1/2 | 70/148 | `0,1` |
+| `0x12ab` | Opposite initiator | 1/1 | 82/82 | `0,1` |
+
+The 11-word Flow DSRs carried network-order IDs. Totals: 12 packets,
+848 bytes, seven bidirectional flows (ten unidirectional), zero drops
+and one terminal STOP. Separate replays kept IDs 0 and 65535 distinct
+and retained one identity across four reports.
+
+**Import regression:** [NetFlow v9](../../../argus/ArgusNetflow.c) can
+store field 11 (`L4_DST_PORT`) in the same bytes as the captured echo ID.
+Replaying `cisco:` exports with ICMPv6 type/code fields 178/179 and
+destination port `type << 8` exposed an extra byte swap in `ArgusHtoN()`.
+On little-endian macOS the last Flow DSR word changed from `85 00 00 85`
+to `85 00 85 00` for a router solicitation and from `80 00 00 80` to
+`80 00 80 00` for an echo request. Neither export supplied an identifier.
+The published RC `fbe402c` is the reference for imports.
+
+## V030
+
+**2026-12-22 · OpenCode · [007](findings.md#argus-520-007) · Preserve NetFlow imports**
+
+Kept the `08e4ef8` modeler and limited identifier conversion in
+[ArgusHtoN()](../../../common/argus_util.c) to classic ICMPv6 echo requests
+and replies in normal flow records (`0x15` in v5). The [batch regression](../../../security-review/regression-tests/test_replay_batches.sh)
+now also checks both imported Flow DSRs (`0x35` records) and counts their
+one enclosing UDP datagram through STOP. In an isolated run of the import
+case, `fbe402c` passed and `08e4ef8` reproduced both V029
+differences. The updated serializer and regression have Git blobs
+`a59fdd8` and `0c55435` respectively.
+
+On macOS arm64, repeated the [V020](#v020) builds on clean exports of
+the revised merge candidate. All had allocation tracking and XDR. The
+linker emitted the same `__DATA,__common` alignment warning as before.
+
+- Threaded nanoseconds: 35/35 scripts, including 20/20 stress iterations.
+  Non-threaded microseconds: 34/34, stress skipped. The 22 independent
+  V029 replay cases passed again on these two builds.
+- ASan/UBSan: `test_replay_batches.sh`, `test_locality.sh` and
+  `test_netflow_datagram_bounds.sh` passed with the CI flags. The plain
+  harness passed all 735 saved inputs. The V028 boundary IDs, hash and
+  interval checks and all 72 V022 non-echo cases passed across the three
+  builds.
+- Repeated the V022 packaging check. The staged binary passed the updated
+  batch regression. Both V029 NetFlow records matched `fbe402c` byte for
+  byte with locality off and on. Captured flows for the mixed, interval
+  and boundary inputs matched `08e4ef8` byte for byte. The [client
+  example](client-handoff.md#icmpv6-echo-id-display) still showed the
+  5.2.0 reader discrepancies. Test RC archive SHA-256:
+  `5da50e6accc1a6cccf2d2bc7b1452da47b1d007d4d658738adefbda92a8499be`.
+
+No big-endian run, live interface changes, extended soak, performance
+comparison, final release build or client qualification in this check.
+
+## V031
+
+**2026-12-22 · Codex · Independent review of [V030](#v030) · Approved for merge**
+
+Reviewed the revised serializer and test against `fbe402c` in a separate
+clone. Built the resolved sources on macOS arm64 with threads and
+nanoseconds. The updated batch regression, 11 independent replay cases
+and 24 non-echo cases passed. Both complete 76-byte NetFlow records
+matched the V029 RC controls, including last words `85 00 00 85` and
+`80 00 00 80`. The captured mixed stream retained seven bidirectional
+flows, 12 packets, 848 bytes, zero drops and one terminal STOP. Reply-first
+ID `0xab12` had 1/2 packets, 70/148 bytes and locality `0,1`. The 11-word
+layout, identifier byte order and grouping across sequences were correct.
+This approval covers the offline sensor change. See V030 for the other
+local builds and packaging.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

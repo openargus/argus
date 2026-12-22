@@ -24,7 +24,7 @@ key. `ArgusCreateFlow()` constructs a base descriptor and `ArgusCreateFlowKey()`
 appends modifiers only to a populated descriptor. All three modifier-only cases emitted
 zero FARs for four packets each.
 
-**Acceptance** Replay distinct tuples sharing a modifier. Compare `VLAN`,
+**Original acceptance** Replay distinct tuples sharing a modifier. Compare `VLAN`,
 `LAYER_2` and `LOCAL_MPLS` individually with their explicit classic-base
 equivalents. Verify distinct flows, reverse-direction counts and explicit
 matrix behavior.
@@ -34,10 +34,16 @@ matrix behavior.
 Those revisions supplied a classic base after checking the entire key.
 Both matrix bases retained their grouping, including with VLAN listed first.
 
-**Superseded configuration behavior:** Since `412415a`, a configured key
-requires one [explicit base](../../../docs/configuration.md#flow-model).
+**Revised maintainer decision · `412415a`** · [V024](verification.md#v024).
+A configured key requires one [explicit base](../../../docs/configuration.md#flow-model).
+Migrate `VLAN` to `CLASSIC_5_TUPLE+VLAN`. Omitting the directive keeps
+the classic default.
+
+**Current acceptance** Check supported combinations in either term order,
+default and `-X` behavior, reverse counts, matrix grouping and VLAN separation.
 The [configuration test](../../../security-review/regression-tests/test_sensor_configuration.sh)
-checks rejection before capture. [V020](verification.md#v020) also covers
+checks rejection of invalid settings with a diagnostic before writing records.
+[V020](verification.md#v020) also covers
 the explicit classic and matrix combinations in batch replay.
 
 ## ARGUS-520-002
@@ -127,6 +133,7 @@ portion of 005.
 **Verified on `29db759`** · [V023](verification.md#v023) confirms all
 seven hosted jobs, including both full suites and the macOS sanitizer
 and corpus job, on the same sensor revision.
+For the earlier `412415a` result and runner retries see [V026](verification.md#v026).
 
 ## ARGUS-520-006
 
@@ -186,3 +193,29 @@ The handler copies the address pair and reverses it for lookup when it
 maps a reply to its request type. The [replay regression](../../../security-review/regression-tests/test_replay_batches.sh)
 checks both senders, UDP controls, echo arrival order, unidirectional
 types and management totals. The v5 layout is unchanged.
+
+**Echo identity decision, 2026-12-22:** The maintainer chose to distinguish
+simultaneous echo identifiers as in `08e4ef8`. `29db759` preserved direction
+but combined different IDs between the same endpoints. Require matching
+replies by ID, one flow across sequence changes, separate opposite
+initiators and a network-order ID in the existing last word. See
+[branch tests](verification.md#v025) and [reconciliation](verification.md#v028).
+The [independent review](verification.md#v029) found a byte-order change
+in imported ICMPv6 records. [V030](verification.md#v030) limits the
+conversion to captured echoes and checks NetFlow v9 against the RC.
+[V031](verification.md#v031) independently verified both paths.
+
+## ARGUS-520-008
+
+**P1 · Verified · IPv6 layer-three matrix lost both addresses**
+
+The matrix path set a descriptor header but left both address fields zero,
+merging unrelated IPv6 pairs. `4919370` copies the endpoints and preserves
+direction. [V024](verification.md#v024) records the reproduction and RC
+integration. The affected records contained numeric locality `2,2`.
+
+**Acceptance** Run `sh security-review/regression-tests/test_locality.sh`.
+Verify distinct address pairs, grouping across ports, directional counts,
+ordered unidirectional pairs and locality relative to the configured /64.
+The integrated fixture passed in [V020](verification.md#v020) and
+[V023](verification.md#v023).

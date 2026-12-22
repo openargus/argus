@@ -464,6 +464,13 @@ ArgusHtoN (struct ArgusRecord *argus)
                                           flow->ipv6_flow.sport = htons(flow->ipv6_flow.sport);
                                           flow->ipv6_flow.dport = htons(flow->ipv6_flow.dport);
                                           break;
+                                       case IPPROTO_ICMPV6:
+                                          /* NetFlow v9 can store L4_DST_PORT in the same bytes. */
+                                          if ((hdr->type & 0xF0) == ARGUS_FAR &&
+                                              (flow->icmpv6_flow.type == ICMP6_ECHO_REQUEST ||
+                                               flow->icmpv6_flow.type == ICMP6_ECHO_REPLY))
+                                             flow->icmpv6_flow.id = htons(flow->icmpv6_flow.id);
+                                          break;
                                        case IPPROTO_ESP:
                                           flow->esp6_flow.spi = htonl(flow->esp6_flow.spi);
                                           break;
