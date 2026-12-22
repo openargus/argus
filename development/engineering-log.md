@@ -237,3 +237,49 @@ The [client handoff](releases/5.2.0/client-handoff.md#icmpv6-echo-id-display)
 includes a reproducible reader comparison. Next: verify hosted CI on
 the merge, then physical interface changes and sustained live operation.
 No new performance measurement or final artifact approval.
+
+## 2026-12-22 — OpenCode — ICMPv6 merge checks
+
+[V033](releases/5.2.0/verification.md#v033) confirms all four hosted Ubuntu
+jobs on `5df0f21`, plus raw IPv6 and sampled Ethernet echo identity on
+macOS. Hosted macOS jobs were queued. The same short IPv6 packets produced
+no flows on Linux cooked input, including UDP controls on both parents.
+Track [010](releases/5.2.0/findings.md#argus-520-010) separately from the
+identifier change. No capture-source changes in this check.
+
+## 2026-12-22 — Codex — Linux P3a virtual interfaces
+
+[V032](releases/5.2.0/verification.md#v032) exercised 100 veth cycles,
+three carrier interruptions and IPv4/IPv6 renumbering on `fbe402c`.
+The control exchange continued and RSS stabilized. The first run filtered
+out STOP. An independent saved capture confirmed incorrect Transport
+lengths with GCC 13.2 `-O2` on both `fbe402c` and `5df0f21`. Resolve
+[009](releases/5.2.0/findings.md#argus-520-009) and verify the corrected
+live procedure through STOP. No sensor changes, physical adapter tests,
+extended soak or full suite in this session.
+
+## 2026-12-22 — Codex — Corrected P3a and Transport replay
+
+[V034](releases/5.2.0/verification.md#v034) passed all 100 veth cycles
+on the default Ubuntu build of `5df0f21`. All 6,514 packets and 599,460
+bytes matched through one final STOP. [V035](releases/5.2.0/verification.md#v035)
+passed the saved-capture and batch checks on `b9eaa13` with both default
+and optimized GCC. [V036](releases/5.2.0/verification.md#v036) repeated
+P3a live on the optimized fix, verifying [009](releases/5.2.0/findings.md#argus-520-009).
+All 328 FARs agreed with `ra`, and the 5,944 packets matched through STOP.
+This predates `5ad409e`. Physical adapter checks, the extended soak and
+final artifact approval remain open.
+
+## 2026-12-22 — OpenCode — Transport serialization and cooked IPv6
+
+`b9eaa13` fixes the [009](releases/5.2.0/findings.md#argus-520-009)
+Transport length with optimized GCC. `5ad409e` fixes
+[010](releases/5.2.0/findings.md#argus-520-010) while preserving the
+different flow and capture byte counts. [V037](releases/5.2.0/verification.md#v037)
+records both platforms and threading modes, PRP, sanitizers, saved inputs
+and a short output comparison. [V036](releases/5.2.0/verification.md#v036)
+covers the optimized live test on `b9eaa13`. [V038](releases/5.2.0/verification.md#v038)
+records independent review and the added assertions in `3679eb6`.
+Follow up on the optional IPv6 UDP packet dump filter separately. Recheck
+hosted CI, physical interface changes and sustained live capture before
+final artifact approval.

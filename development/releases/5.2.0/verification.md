@@ -1295,6 +1295,347 @@ layout, identifier byte order and grouping across sequences were correct.
 This approval covers the offline sensor change. See V030 for the other
 local builds and packaging.
 
+## V032
+
+**2026-12-22 · Codex · P3a first run and [009](findings.md#argus-520-009)**
+
+Ubuntu 24.04.1 arm64 VM, Linux 6.8.0-45-generic, GCC 13.2.0, libpcap
+1.10.4. Clean `git archive fbe402c` export, `touch .memory`,
+`CC=gcc CFLAGS="-O2 -g" ./configure`, `make -j4`, threads and nanoseconds.
+The native inventory and synthetic notification test passed.
+
+In an isolated network namespace, one `ind:all` process captured a steady
+UDP exchange on `ctl0` during 100 creations and deletions of `dyn0`
+(indices 3–102). All 2,164 UDP exchanges completed in 80.95 seconds.
+The process exited 0 after SIGTERM. I put the packet expression immediately
+after the `-w` filename, so Argus treated it as an output filter. This
+excluded STOP and left unrelated traffic in the management counters.
+Discard this run for management accounting. In all 289 FARs the Transport
+header was `01 03 30 02`. Its four words contained the header, monitor 99,
+interface and sequence number. A v5 walk by declared lengths stopped
+inside the interface ID. Stream SHA-256
+`ea13401a65c7bdfd2b540fe5f0379235b76185449ef9199674b40544be265141`.
+
+The test assigned IPv4 and IPv6 prefixes, changed them to single-host
+assignments with on-link routes, restored them and cycled peer carrier
+three times. As a diagnostic only, reading the Flow DSR at byte 20 of
+each FAR and interpreting the unconverted fields in little-endian order
+matched all 207 tuples and 4,328 packets / 402,720 bytes. The control
+accounted for 1,504 exchanges. The reports during renumbering showed
+`0,1`, `0,2` and `0,1` for each family. This does not validate v5 decoding.
+
+The sensor had five threads and eight descriptors while `dyn0` was active.
+All 100 retirements reached the initial four threads and seven descriptors.
+An immediate second sample saw eight descriptors once, at cycle 94.
+Post-removal RSS stabilized at 20,368 KiB from cycle 4 to 100, peak
+22,416 KiB. This bounded observation does not establish long-term stability.
+
+Reproduced independently of live traffic and filtering. In separate clean
+exports of `fbe402c` and `5df0f21`, compare the above build against
+`touch .memory && ./configure && make -j4` (effective `gcc -O`). Use a fresh
+output path in each build.
+
+```sh
+bin/argus -X -e 99 -r security-review/regression-tests/fixtures/babel.pcap -H 1024 -w check.argus
+od -Ax -tx1 -j128 -N24 check.argus
+sh security-review/regression-tests/test_interface_status.sh
+sh security-review/regression-tests/test_replay_batches.sh
+```
+
+At file offset 132 both default builds wrote `01 03 30 04`. Both
+`-O2` builds wrote `01 03 30 02`. The Flow DSR began at offset 148 in
+all four streams. With `-e 99/ctl0` on `fbe402c`, the optimized build
+declared three words. Adding `-fno-strict-aliasing` to `-O2 -g` restored
+four words in both cases. Review the header write in
+[ArgusGenerateRecord()](../../../argus/ArgusModeler.c) where the code
+updates the length and then reads the header through an `unsigned int *`.
+The compiler comparison suggests an aliasing issue. No sensor fix tested.
+
+On `5df0f21` both builds passed the interface test. The default batch
+regression passed including echo IDs and NetFlow v9. The optimized batch
+failed the DSR bounds assertion in the raw IPv6 UDP case before the echo
+tests. In a copy of the optimized build, `make -C argus -W ArgusModeler.c
+EXTRA_CFLAGS=-fno-strict-aliasing` recompiled only the modeler. The
+Transport length returned to four and the complete batch test passed.
+No full regression suite or live run on the new commit in this check.
+
+**P3a repeat procedure.** On a dedicated Linux test guest with Python
+3.12+, iproute2 and util-linux, use a clean threaded build. The
+[live fixture](../../../security-review/regression-tests/fixtures/p3a-linux.py)
+checks for a new network namespace containing only loopback. It creates a
+second namespace for the UDP peer. The [decoder](../../../security-review/regression-tests/fixtures/p3a-check.py)
+requires no privileges. Run from the root of the build with the two
+fixtures available. Use a fresh working directory for each run.
+
+```sh
+fixtures="$PWD/security-review/regression-tests/fixtures"
+sensor="$PWD/bin/argus"
+work=$(mktemp -d) || exit 1
+(cd "$work" && sudo unshare --net /usr/bin/python3 -I "$fixtures/p3a-linux.py" "$sensor") &&
+    python3 "$fixtures/p3a-check.py" "$work"/run-*
+```
+
+The corrected command places `-P 0` between the output filename and the
+capture expression `udp and port 32100`. It uses `-X -i ind:all -H 1024
+-e 99 -S 1 -M 2` with locality, creation time, a one-second fallback scan
+and a 60-second IP timeout. Compare 32-byte requests and 64-byte replies
+per port with both directional counters. Require one creation per tuple,
+zero drops and one final STOP. Sample threads, descriptors and RSS at each
+addition and after retirement. Every tenth cycle allows 2.1 seconds for
+live reports. For short bursts deleted after 350 ms, flag `2,2` separately
+from `0,1` because [locality](../../../docs/configuration.md#endpoint-locality)
+uses the inventory when the report is generated.
+
+## V033
+
+**2026-12-22 · OpenCode · `5df0f21` · [007](findings.md#argus-520-007) and [010](findings.md#argus-520-010)**
+
+The [push run](https://github.com/openargus/argus/actions/runs/50987777528)
+checked out `5df0f21af3bbb40cb0264faea1cdeaff44abe313`. All four Ubuntu
+26.04 jobs passed. The [threaded suite](https://github.com/openargus/argus/actions/runs/50987777528/job/157410785711)
+passed 35/35 scripts and 20/20 stress iterations. It and both non-threaded
+jobs ([nanoseconds](https://github.com/openargus/argus/actions/runs/50987777528/job/157410785319),
+[microseconds](https://github.com/openargus/argus/actions/runs/50987777528/job/157410785942))
+logged the new echo and NetFlow import passes. The [optional build](https://github.com/openargus/argus/actions/runs/50987777528/job/157410785676)
+passed SASL and libwrap checks. The three hosted macOS jobs were queued
+at this check. These results do not cover the [GCC build in V032](#v032).
+
+The merge matches the V031 review tree outside `development/`. A fresh
+macOS arm64 export with `CC=clang CFLAGS="-O2 -g" ./configure --without-threads`
+passed the five non-threaded workflow scripts with nanoseconds. The local
+debug build passed batch replay. Across the non-threaded nanosecond build
+and the three V030 builds, wrapping each [echo fixture](client-handoff.md#icmpv6-echo-id-display)
+frame in a separate sFlow v5 raw Ethernet sample (agent `203.0.113.1`,
+sub-agent 7, sampling rate 1) retained the two IDs, counts and scores.
+
+**Linux cooked capture follow-up.** On macOS, replayed the four Ethernet
+frames from the same example with `-X -H 16 -M 0 -S 60 -P 0 -e 99 -r FILE -w -`.
+For raw IPv6 set pcap link type 229 and remove 14 Ethernet bytes per
+frame. For Linux cooked capture set link type 113 and replace the Ethernet
+header with `struct.pack('!HHH8sH', 0, 1, 6, frame[6:12], 0x86dd)`.
+Update both pcap packet lengths; keep the times and IPv6 bytes unchanged.
+Cooked input SHA-256: `2a3c5ecb1bb0b17020b439ae3810b8c2baf9afd4da7b82971eb90dde11c9d734`.
+
+| Input | Packets / captured bytes | FARs `fbe402c` | FARs `08e4ef8` | FARs `5df0f21` |
+| --- | --- | --- | --- | --- |
+| Ethernet | 4 / 248 | 1 | 2 | 2 |
+| Raw IPv6 | 4 / 192 | 1 | 2 | 2 |
+| Linux cooked | 4 / 256 | 0 | 0 | 0 |
+
+Every stream had zero capture drops and one final STOP. The two router
+solicitations and two UDP controls from batch replay also produced zero
+flows on cooked input (two packets / 128 bytes per pair), versus two each
+on Ethernet and raw IPv6. All four merged builds agreed. Adding 16 zero
+payload bytes per echo and updating the IPv6 length and checksum restored
+flows on both parents and the two optimized V030 builds.
+
+## V034
+
+**2026-12-22 · Codex · P3a passed on `5df0f21` with the default Ubuntu build**
+
+Used the [V032 repeat procedure](#v032) on the same Ubuntu arm64 VM,
+with a fresh `git archive 5df0f21` export, `touch .memory`, `./configure`
+and `make -j4`. GCC 13.2 used `-O` with threads, nanoseconds and allocation
+tracking. Confirmed the running executable and capture filter. The test
+ran for 138.75 seconds in isolated sensor and peer network namespaces.
+One earlier attempt stopped after 30 completed cycles. Its output missed
+two control exchanges and was excluded. The cause of that interruption
+was not established.
+
+- **Lifecycle.** `dyn0` appeared and retired 100 times with interface
+  indices 3 through 102. Each instance captured IPv4 and IPv6 UDP.
+  The first instance kept its index and capture socket during three
+  peer carrier interruptions. Each family retained one creation time
+  across four reports spanning the carrier tests.
+- **Locality.** Changing `198.51.100.10/24` and `2001:db8:1::10/64` to
+  `.11/32` and `::11/128` and back yielded `0,1`, `0,2`, `0,1` in each
+  family. All 20 longer cycle reports scored `0,1`. The 180 short
+  reports scored `2,2`, consistent with the absence of assignments when
+  queued at retirement. All retained the `dyn0` ID.
+- **Continuity.** `ctl0` completed 2,597 exchanges. Its 134 FARs had one
+  creation time, sequence numbers 1–134 and non-overlapping windows.
+  The largest gap between windows was 56.1 ms or less at a nominal
+  50 ms send interval.
+- **Resources.** All 100 active samples had five threads and eight
+  descriptors. All post-removal samples returned to four and seven.
+  Post-removal RSS was 20,252 KiB from cycle 4 onward, peaking at
+  22,300 KiB while active. The longest observed wait for retirement
+  after the delete command returned was 514 ms.
+- **Accounting.** The independent wire check matched all 207 UDP tuples
+  and 346 FARs, with 3,257 packets each way, 247,618 bytes forward and
+  351,842 reverse. The 67 status MARs plus one terminal STOP counted
+  6,514 packets, 599,460 bytes, 207 creations and zero drops. No further
+  deltas remained for STOP. SIGTERM returned status 0.
+
+The [checker](../../../security-review/regression-tests/fixtures/p3a-check.py)
+passed in Ubuntu and on the Mac. `ra` 5.0.4 on macOS agreed row by row
+on IDs, addresses, ports, directional metrics and scores with
+`-F /dev/null -n -r output.argus -c , -s srcid,inf,saddr,daddr,sport,dport,spkts,dpkts,sbytes,dbytes,sloc,dloc`.
+Stream SHA-256
+`9d4a0a32cbe0dd660af307df2c2b7109e40a74f2d0f3b54a0cbe44603c4fc8bc`.
+This run predates [009](findings.md#argus-520-009)'s fix. It covers
+virtual Ethernet, leaving physical adapter changes and sustained operation open.
+
+## V035
+
+**2026-12-22 · Codex · Independent Ubuntu replay of `b9eaa13` · [009](findings.md#argus-520-009)**
+
+Repeated the [V032](#v032) saved-capture checks in clean `git archive b9eaa13`
+exports on the same Ubuntu VM with the default and `CC=gcc CFLAGS="-O2 -g"`
+builds. Both passed `test_interface_status.sh` and `test_replay_batches.sh`,
+including the new regression for the monitor ID, sequence, Flow, Time,
+Context and Metric fields. Both wrote `01 03 30 04` with `-e 99` and
+`01 13 30 04` with `-e 99/ctl0`. The next Flow DSR began at offset 148
+in all four streams. No aliasing flag override. [V034](#v034) used the
+parent revision. [V036](#v036) covers the live optimized run.
+
+## V036
+
+**2026-12-22 · Codex · P3a passed on optimized `b9eaa13` · [009](findings.md#argus-520-009) verified**
+
+Repeated the [V032 procedure](#v032) with the [V035](#v035) Ubuntu
+arm64 binary built with GCC 13.2 `-O2 -g`. The running executable matched
+the optimized build path. Binary SHA-256
+`7de8492f8620d531b6dd4adcb62e6626e9fab6e9047f900df4585034469a7e21`.
+The run lasted 120.94 seconds. The guest checker and an independent
+macOS comparison with `ra` 5.0.4 using the [V034 fields](#v034) agreed.
+
+- All 328 FARs contained the four-word Transport header `01 03 30 04`,
+  monitor 99, the expected interface ID and the following Flow DSR at
+  byte 20. All 207 tuples matched the traffic log. Each had one creation
+  timestamp across its reports. The 116 control reports had consecutive
+  sequence numbers 1–116 and no overlapping windows. The largest gap
+  between control windows was 55.53 ms. All 2,312 control exchanges completed.
+- All 100 instances of `dyn0` (indices 3–102) captured both IP families.
+  Renumbering yielded `0,1`, `0,2` and `0,1` for each family. Both flows
+  continued across three peer carrier cycles. All 20 longer cycle reports
+  scored `0,1`. Of 180 short reports, 16 scored `0,1` and 164 scored
+  `2,2`, consistent with reporting before or after address removal.
+- All active samples had five threads and eight descriptors. All retired
+  samples returned to four and seven. RSS after removal stabilized at
+  20,228 KiB from cycle 3. Active peak was 22,276 KiB. The longest wait
+  for retirement after the delete command returned was 516 ms.
+- Metrics totaled 2,972 packets each way, 226,528 bytes forward and
+  321,632 reverse. The 58 status MARs and one final STOP matched 5,944
+  packets, 548,160 bytes, 207 creations and zero drops. No deltas remained
+  for STOP. SIGTERM returned status 0. The test processes and links exited.
+
+Stream SHA-256
+`9c3f2431c4d04cd4deac4af227b33405730d15456eaca279d78c4d7893a1c05d`.
+This qualifies virtual Ethernet on the tested revision. It excludes the
+subsequent Linux cooked capture change `5ad409e`, physical adapters,
+an extended soak and the full regression suite.
+
+## V037
+
+**2026-12-22 · OpenCode · `b9eaa13` and `5ad409e` · [009](findings.md#argus-520-009) and [010](findings.md#argus-520-010)**
+
+Built clean exports on macOS arm64 and the Ubuntu arm64 guest from
+[V032](#v032). The combined test tree `9fd34ce` is `5ad409e^{tree}`.
+Ran the [batch test](../../../security-review/regression-tests/test_replay_batches.sh)
+against the respective parents with `ARGUS_BIN` set to the old executable
+before repeating it on the fixes.
+
+**Transport.** With GCC 13.2 `-O2 -g`, the first new assertion failed on
+`5df0f21` (`01 03 30 02`). In the V032 `babel.pcap` replay, `99`,
+`99/ctl0` and `2001:db8::10` declared 2, 3 and 5 words. `b9eaa13` emitted
+4, 4 and 7, with the next Flow DSR at file offsets 148, 148 and 160.
+For each ID all 14 FARs matched byte for byte across optimized `b9eaa13`
+and the default, optimized threaded and optimized non-threaded nanosecond
+builds of `5ad409e`. The single-packet batch case also checks network-order
+endpoints, sequence, Time, Context, Metric and STOP. See [V035](#v035) and
+[V036](#v036) for the independent replay and live results.
+
+**Linux cooked IPv6.** The cooked UDP pair yielded no flows on `b9eaa13`
+on both platforms. On `5ad409e` the same pair and the two router
+solicitations each yielded two distinct flows. Replayed the exact [V033
+captures](#v033) in both macOS threading modes and under ASan/UBSan:
+
+| Echo input | ID `0x1234` packets / bytes, forward and reverse | ID `0x5678` packets / bytes, forward and reverse | MAR packets / bytes |
+| --- | --- | --- | --- |
+| Linux cooked | 2 / 96, 1 / 48 | 1 / 48, 0 / 0 | 4 / 256 |
+| Ethernet | 2 / 124, 1 / 62 | 1 / 62, 0 / 0 | 4 / 248 |
+| Raw IPv6 | 2 / 96, 1 / 48 | 1 / 48, 0 / 0 | 4 / 192 |
+
+Each stream recorded two creations, zero drops and one final STOP. The
+batch test also checks reply-first direction and locality. With just the
+first cooked echo, capturing 63 of 64 bytes produced no echo flow and
+capturing all 64 produced ID `0x1234`. The same capture lengths gave the
+same flow results with a reported wire length of 80; MAR bytes followed
+the wire length. The PRP MAC v2 and supervision regressions passed.
+
+**Builds and checks.** Used `make -j4` on macOS and `make -j3` on Ubuntu
+after `CC=clang CFLAGS="-O2 -g" ./configure` or the corresponding GCC
+command. Threaded builds used `touch .memory` before configuration. Ran
+`sh security-review/regression-tests/run_all.sh`:
+
+| Platform | Threaded, nanoseconds | `--without-threads --without-nanoseconds` |
+| --- | --- | --- |
+| macOS | 35/35 including 20/20 multi-source SLL stress iterations | 34/34 |
+| Ubuntu | 34/34 | 34/34 |
+
+Used `SKIP_STRESS_TEST=1` except for threaded macOS. On Ubuntu the default
+threaded build also passed interface status, batch and PRP MAC v2. The
+optimized `--without-threads` nanosecond build passed the five CI scripts
+and PRP MAC v2. The macOS [CI sanitizer build](../../../.github/workflows/ci.yml)
+passed batch, locality, PRP MAC v2, PRP supervision, configuration, sFlow
+registry and event output, plus all 735 saved corpus inputs. Alignment
+instrumentation was disabled and the targeted scripts disabled leak detection.
+
+For a short output timing check, generated 40,000 Ethernet frames with the
+batch test's `packet(i)` and fractional timestamp `10*i` microseconds for
+`i=0..39999`. Used `-X -e 99 -H 65536 -S 60 -P 0 -r FILE -w -` and
+alternated the V030 optimized threaded macOS binary and `5ad409e`. After
+one warm-up each, median wall times over seven runs were 75.7 and 75.8 ms.
+First and last runs had identical FAR bytes and 40,000 packets, 1,680,000
+bytes, 40,000 creations and zero drops through STOP. Sustained live
+performance and physical adapter turnover remain open.
+
+Repeated the [V009](#v009) `make dist`, unpack, default macOS build,
+`make install` and `make install-doc` into a fresh staging directory.
+Both C files and the release notes matched `5ad409e`; the notes and both
+manuals were installed. The staged sensor passed the batch replay.
+Test RC archive SHA-256:
+`6e743dc276f97b1e7e4de4c0f28ade0535d9d05714b0f6773fe7eeb56d5ed7f0`.
+
+For a packet dump check, used `-X -F dump.conf -H 16 -e 99 -r input.pcap -w -`
+with `ARGUS_PACKET_CAPTURE_FILE=saved.pcap`. The sanitizer build preserved
+both original cooked IPv6 UDP frames and a cooked IPv4 UDP packet. Adding
+`ARGUS_PACKET_CAPTURE_ON_PROTO=udp` preserved the IPv4 frame, but the
+IPv6 pair produced no dump file on either `5df0f21` or `5ad409e`. This
+optional dump filter needs separate follow-up. The flow and MAR checks
+above use unfiltered output.
+
+The [previous hosted run](https://github.com/openargus/argus/actions/runs/50987777528)
+on `5df0f21` finished with six passes and a cancelled macOS corpus job.
+Recheck [005](findings.md#argus-520-005) on the published candidate.
+
+## V038
+
+**2026-12-22 · Independent Codex review of `5df0f21..5ad409e` · Both fixes passed**
+
+Clean macOS arm64 exports with Apple Clang 21 `-O2`, threads and
+nanoseconds. Batch replay, PRP MAC v2 and supervision passed. All five
+monitor ID types produced byte-identical FARs against the Clang baseline.
+A separate serializer check covered 24 combinations twice, varying
+interface, sequence and binary sub-agent IDs. It confirmed Transport
+lengths, network order and the following DSR boundaries.
+
+Four short cooked IPv6 cases changed from zero to six flows across 11
+packets: 528 flow bytes, 704 capture bytes, zero drops and one STOP per
+replay. The parser saw 64 bytes at capture, 62 after replacing the cooked
+header and 48 at IPv6. PRP IPv4 accounting matched the parent. The IPv6
+LAN A/B pair reported 500 µs skew, 108 flow bytes and 140 capture bytes.
+See [V035](#v035)–[V037](#v037) for GCC and live coverage.
+
+**OpenCode follow-up `3679eb6`.** The review identified four unchecked
+interface bytes. The test now replays `input.pcap` by basename and requires
+`icap` for both `99` and `99/ctl0`, preserving the observed file-derived
+ID. It also compares 63- and 64-byte snapshots of the same cooked echo.
+The revised batch test passed on the macOS debug build and all four V037
+macOS binaries, including the staged sensor. The Ubuntu guest was suspended
+before these additional assertions; the sensor code is unchanged.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

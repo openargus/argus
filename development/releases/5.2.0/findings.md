@@ -219,3 +219,47 @@ Verify distinct address pairs, grouping across ports, directional counts,
 ordered unidirectional pairs and locality relative to the configured /64.
 The integrated fixture passed in [V020](verification.md#v020) and
 [V023](verification.md#v023).
+
+## ARGUS-520-009
+
+**P1 · Verified · Incorrect v5 Transport DSR length with optimized GCC**
+
+[V032](verification.md#v032) reproduced this on Ubuntu arm64 with GCC
+13.2 at `-O2` on both `fbe402c` and `5df0f21`. For monitor 99 with an
+interface ID and sequence number, the sensor writes four words but
+declares two. Readers lose the next DSR boundary. The error affects
+both live interfaces and saved captures and predates the echo ID merge.
+
+**Acceptance** On the same Ubuntu target, build with the default flags
+and with `CC=gcc CFLAGS="-O2 -g"`. Check the Transport length and the
+next Flow DSR, numeric endpoints, counters and timestamps in network
+order. Cover implicit and explicit interface IDs, repeat the batch
+regression and verify live P3a output through STOP. Preserve the v5 layout.
+
+**Fixed in `b9eaa13`** · [V035](verification.md#v035) verifies the saved
+capture and batch regression in both builds. [V034](verification.md#v034)
+passed live on the parent with default flags. [V036](verification.md#v036)
+verified the optimized fix live through STOP, including all 328 FARs
+decoded independently and with `ra` 5.0.4.
+
+## ARGUS-520-010
+
+**P1 · Verified · Short IPv6 packets on Linux cooked input produce no flows**
+
+[V033](verification.md#v033) reproduced this on both ICMPv6 parents and
+the merge. Four complete 64-byte `DLT_LINUX_SLL` frames were counted
+through STOP, with zero drops and zero flow creations. UDP controls also
+failed. [ArgusSllPacket()](../../../argus/ArgusSource.c) supplied a synthetic
+Ethernet header but set the model lengths to the SLL payload length.
+The Ethernet handler deducted another header.
+
+**Acceptance** Replay V033 with both threading modes. Require two echo IDs,
+the correct directional counts, two solicitation senders and two UDP flows.
+Keep the 48-byte IP packet metric, 64 captured bytes per packet through
+STOP and [PRP SLL accounting](../../../security-review/regression-tests/test_prp_mac_v2.sh).
+
+**Fixed in `5ad409e`** · Both parsing lengths include the synthetic header.
+Flow accounting still uses the SLL payload length. [V037](verification.md#v037)
+verified the original capture, both threading modes, directional counters,
+management totals through STOP and PRP accounting. [V038](verification.md#v038)
+independently confirmed both corrections.
