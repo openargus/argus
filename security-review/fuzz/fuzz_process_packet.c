@@ -45,7 +45,7 @@ extern int ArgusProcessPacket(struct ArgusSourceStruct *, char *, int, struct ti
  * doesn't functionally need them (mostly shutdown-flag checks, PID-file/thread-attr plumbing,
  * and control-plane-monitoring mode). Minimal, faithful stand-ins, matching the real
  * definitions' types exactly (confirmed via grep against argus/argus.c). */
-int ArgusShutDownFlag = 0;
+atomic_int ArgusShutDownFlag = 0;
 char *ArgusPidFile = NULL;
 char *ArgusPidPath = NULL;
 #if defined(ARGUS_THREADS)
@@ -132,6 +132,11 @@ argus_harness_init(void)
     * to already exist -- see ArgusModeler.c:189-288, specifically the
     * "model->ArgusOutputList = ArgusOutputTask->ArgusInputList;" dependency. */
    ArgusInitModeler(model);
+
+   /* Keep the MAC DSR enabled so PRP-1 seeds exercise not only trailer
+    * recognition but also MAC-v2 flow-local accounting and its larger
+    * serialized-state allocation path. */
+   setArgusmflag(model, 1);
 
    /* The real capture path (ArgusOpenInterface / ArgusOpenDevice, ArgusSource.c) populates
     * src->ArgusInterface[i].ArgusDevice with a live device's srcid/transport info before any

@@ -53,6 +53,11 @@
 #define ARGUS_MINSNAPLEN	96
 #define ARGUS_MINIPHDRLEN	20
 #define ARGUS_HASHTABLESIZE	0x1000000
+#define ARGUS_DEFAULT_FLOW_LIMIT 1000000U
+#ifndef ARGUS_CISCO_TEMPLATE_SOURCE_MAX
+#define ARGUS_CISCO_TEMPLATE_SOURCE_MAX 256
+#endif
+#define ARGUS_DEFAULT_CISCO_SENDER_LIMIT ((ARGUS_CISCO_TEMPLATE_SOURCE_MAX >= 8) ? ARGUS_CISCO_TEMPLATE_SOURCE_MAX / 8 : 1)
 
 #define ARGUS_REQUEST		0x01
 #define ARGUS_REPLY		0x02
@@ -90,7 +95,9 @@
 #define ARGUS_DEBUG		0xFF
 
 #define ARGUS_RECORD_WRITTEN	0x00000001
-#define ARGUSTIMEOUTQS		65534
+#define ARGUS_MAX_TIMEOUT	65534
+#define ARGUS_MAX_TCP_FALLOW	65533
+#define ARGUSTIMEOUTQS		(ARGUS_MAX_TIMEOUT + 1)
 
 #define ARGUS_CLNS    129
 #define ARGUS_ESIS    130
@@ -127,6 +134,7 @@
 #include <syslog.h>
 #include <sys/types.h>
 #include <sys/time.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <netinet/in.h>
 #include <net/ppp.h>
@@ -169,6 +177,7 @@
 #include <netinet/ip_icmp.h>
 #include <netinet/igmp.h>
 #include <netinet/rtp.h>
+#include <stdatomic.h>
 
 #include <argus_def.h>
 #include <argus_out.h>
@@ -180,20 +189,31 @@ struct AHHeader {
 };
 
 struct ArgusHashStruct {
-   unsigned int len, hash;
-   unsigned int ind;
-   unsigned int pad;
+   unsigned int len, bucket;
+   uint64_t table_hash;           /* Private to the sensor, never exported. */
    unsigned int key[24];
 };
+
+struct ArgusSipState {
+   uint64_t v0, v1, v2, v3;
+};
+
+static inline struct ArgusSipState
+ArgusSipInit(uint64_t k0, uint64_t k1)
+{
+   struct ArgusSipState s = {
+      UINT64_C(0x736f6d6570736575) ^ k0, UINT64_C(0x646f72616e646f6d) ^ k1,
+      UINT64_C(0x6c7967656e657261) ^ k0, UINT64_C(0x7465646279746573) ^ k1
+   };
+   return s;
+}
  
 struct ArgusHashTableHeader {
    struct ArgusHashTableHeader *nxt, *prv;
    struct ArgusHashTable *htbl;
    void *object;
-   char pad[32];
-
+   /* Links, hash and a four-word key fit in the first 64 bytes on LP64. */
    struct ArgusHashStruct hstruct;
-   char pad1[16];
 };
 
 
@@ -222,6 +242,37 @@ struct ArgusKeyStrokeConf {
 struct ArgusControlProtocols {
    char tcpport[0x10000];
    char udpport[0x10000];
+};
+
+struct ArgusPrpRctPacketState {
+   /* Per-packet RCT classification.  This remains distinct from the
+    * supervision sequence carried in the EtherType 0x88fb payload. */
+   unsigned char status;
+   unsigned char lan_id;
+   unsigned short sequence;
+   unsigned int offset;
+   unsigned int frame_length;
+   unsigned char version;
+};
+
+struct ArgusPrpSupervisionPacketState {
+   unsigned char status;
+   unsigned char path;
+   unsigned char node_mode;
+   unsigned char pad;
+   unsigned short version;
+   unsigned short sequence;
+   unsigned int flags;
+   unsigned char reporter[6];
+   unsigned char node_a[6];
+   unsigned char node_b[6];
+   unsigned char redbox[6];
+   unsigned char vdan[6];
+};
+
+struct ArgusPrpPacketState {
+   struct ArgusPrpRctPacketState rct;
+   struct ArgusPrpSupervisionPacketState supervision;
 };
 
 
@@ -264,6 +315,7 @@ struct ArgusModelerStruct {
    struct argus_llc *ArgusThisLLC;
    struct argus_gre *ArgusThisGre;
    struct argus_geneve *ArgusThisGeneve;
+   struct ArgusPrpPacketState ArgusThisPrp;
 
    void *ArgusThisMacHdr;
    void *ArgusThisIpHdr; 
@@ -285,11 +337,11 @@ struct ArgusModelerStruct {
    int ArgusGeneratePacketSizeHisto;
 
    int ArgusThisLength;
+   int ArgusThisIPv4FragmentLength; /* validated wire coverage, before transport parsing */
    int ArgusThisBytes;
  
    struct timeval ArgusGlobalTime;
    struct timeval ArgusStartTime;
-   struct timeval ArgusNowTime;
    struct timeval ArgusUpdateInterval;
    struct timeval ArgusUpdateTimer;
 
@@ -303,7 +355,7 @@ struct ArgusModelerStruct {
    long long ArgusTotalNonIPPkts;
    long long ArgusLastNonIPPkts;
  
-   long long ArgusTotalNewFlows;
+   atomic_llong ArgusTotalNewFlows;
    long long ArgusLastNewFlows;
    long long ArgusTotalClosedFlows;
    long long ArgusLastClosedFlows;
@@ -324,8 +376,8 @@ struct ArgusModelerStruct {
    long long ArgusTotalUpdates;
    long long ArgusLastUpdates;
 
-   struct timeval ArgusLastPacketTimer;
-   struct timeval ArgusAdjustedTimer;
+   struct timeval ArgusReplayOrigin;
+   int64_t ArgusReplayStartNs;
  
    int ArgusMajorVersion;
    int ArgusMinorVersion;
@@ -338,7 +390,8 @@ struct ArgusModelerStruct {
    int ArgusOSFingerPrinting;
    int ArgusUserDataLen;
    int ArgusAflag, ArgusTCPflag, Argusmflag;
-   int ArgusHashflag;
+   int ArgusPrp0Heuristic;
+   int ArgusHashflag, ArgusCreationTime;
    int ArgusSelfSynchronize, vflag;
 
    int ArgusIPTimeout;
@@ -364,9 +417,43 @@ struct ArgusModelerStruct {
 
    struct ArgusQueueStruct *ArgusTimeOutQueues;
    struct ArgusQueueStruct *ArgusTimeOutQueue[ARGUSTIMEOUTQS];
-   struct ArgusQueueStruct *ArgusFallowQueue;
+   _Atomic(struct ArgusQueueStruct *) ArgusFallowQueue;
+   struct ArgusSipState ArgusFlowHashInit;  /* Inherited by each source model. */
+   uint32_t ArgusAesRoundKeys[11][4];
+   int ArgusUseAesHash;
+   unsigned int ArgusCiscoSenderLimit;
+   uint64_t ArgusCiscoSenderDenials, ArgusCiscoPoolDenials;
 };
 
+void ArgusInitFlowHash(struct ArgusModelerStruct *, const uint64_t secret[4]);
+
+/* Coverage is in IPv4 payload bytes, independent of the capture snaplen. */
+static inline int
+ArgusIPv4FragmentLength(const struct ip *ip, int wire)
+{
+   int header = ip->ip_hl * 4;
+   int total = ntohs(ip->ip_len);
+   int length = total - header;
+   int offset = (ntohs(ip->ip_off) & 0x1fff) * 8;
+   if (header < ARGUS_MINIPHDRLEN || length <= 0 || total > wire ||
+       offset + length > UINT16_MAX - ARGUS_MINIPHDRLEN)
+      return 0;
+   return length;
+}
+
+/* The length counters are relative to the current protocol header. */
+static inline int
+ArgusAvailableBytes(const struct ArgusModelerStruct *model, const unsigned char *header)
+{
+   int length = model->ArgusThisLength;
+   if (model->ArgusSnapLength < length)
+      length = model->ArgusSnapLength;
+   if (length <= 0 || !header || !model->ArgusThisSnapEnd || header >= model->ArgusThisSnapEnd)
+      return 0;
+   if (model->ArgusThisSnapEnd - header < length)
+      length = model->ArgusThisSnapEnd - header;
+   return length;
+}
 
 #include <ArgusUtil.h>
 #include <ArgusSource.h>
@@ -403,8 +490,15 @@ struct ArgusKeyStrokeData {
 
 struct ArgusKeyStrokeState {
    int status, n_pkts, n_strokes, prev_pno;
-   struct ArgusKeyStrokeData data;
+   struct ArgusKeyStrokeData *data; /* optional storage owned by the flow */
    struct ArgusTime prev_c_ts, prev_s_ts;
+};
+
+struct ArgusPrpPending {
+   long long time_us;
+   unsigned short sequence;
+   unsigned char lan_id;   /* zero means empty; all sequence values are valid */
+   unsigned char version;
 };
 
 struct ArgusFlowStruct {
@@ -413,9 +507,9 @@ struct ArgusFlowStruct {
    unsigned int state, status, dsrindex;
    unsigned int ArgusEncaps;
 
-   struct ArgusHashTableHeader *htblhdr;
    struct ArgusDSRHeader *dsrs[ARGUSMAXDSRTYPE];
    struct ArgusQueueStruct frag;
+   struct ArgusFragmentCapture *frag_capture; /* private to the sensor; never serialized */
 
 
    unsigned short trans, timeout;
@@ -425,9 +519,18 @@ struct ArgusFlowStruct {
 
 
    struct ArgusTimeStat stime, dtime;
+   struct ArgusPrpPending prp_pending[2]; /* survives report-window reset */
    struct ArgusKeyStrokeState skey;
    struct ArgusCanonRecord canon;
 };
+
+void setArgusFlowLimit(unsigned int);
+void ArgusAppendUserData(struct ArgusFlowStruct *, int, const unsigned char *, int, unsigned char);
+void ArgusCaptureFirstIPv4Fragment(struct ArgusModelerStruct *, struct ArgusFlowStruct *, struct ArgusFlowStruct *, const struct ip *, int);
+void ArgusFreeFragmentCapture(struct ArgusFlowStruct *);
+struct ArgusFlowCacheStats ArgusGetFlowCacheStats(void);
+struct ArgusFlowStruct *ArgusAllocFlow(int);
+void ArgusQueueOutput(struct ArgusListStruct *, struct ArgusRecordStruct *);
 
 #define MAX_PORT_ALG_TYPES	4
 struct ArgusTransportRoutines {
@@ -445,7 +548,7 @@ unsigned char ArgusAlignBuffer[ARGUS_MAXALIGNBUF], *ArgusAlignBuf = ArgusAlignBu
 #endif
 
 struct ArgusModelerStruct *ArgusModel = NULL;
-struct ArgusModelerStruct *ArgusSflowModelTemplate = NULL;
+struct ArgusModelerStruct *ArgusModelTemplate = NULL;
 
 struct argus_llc ArgusThisLLCBuffer;
 
@@ -532,6 +635,8 @@ int getArgusTCPflag(struct ArgusModelerStruct *);
 void setArgusTCPflag(struct ArgusModelerStruct *, int);
 int getArgusHashflag(struct ArgusModelerStruct *);
 void setArgusHashflag(struct ArgusModelerStruct *, int);
+int getArgusCreationTime(struct ArgusModelerStruct *);
+void setArgusCreationTime(struct ArgusModelerStruct *, int);
 int getArgusmflag(struct ArgusModelerStruct *);
 void setArgusmflag(struct ArgusModelerStruct *, int);
 int getArgusUserDataLen(struct ArgusModelerStruct *);
@@ -559,6 +664,7 @@ void setArgusdflag(struct ArgusModelerStruct *, int);
 
 void setArgusLink(struct ArgusModelerStruct *, unsigned int);
 void ArgusModelerCleanUp (struct ArgusModelerStruct *);
+void ArgusFlushStatusQueue(struct ArgusModelerStruct *);
 
 void *ArgusCreateFlow (struct ArgusModelerStruct *, void *, int);
 struct ArgusSystemFlow *ArgusCreateArpFlow (struct ArgusModelerStruct *, struct ether_header *);
@@ -679,7 +785,7 @@ RaPortAlgorithmTable[MAX_PORT_ALG_TYPES] = {
 #else /* #if defined(ArgusModeler) */
 
 extern struct ArgusModelerStruct *ArgusModel;
-extern struct ArgusModelerStruct *ArgusSflowModelTemplate;
+extern struct ArgusModelerStruct *ArgusModelTemplate;
 extern struct argus_llc ArgusThisLLCBuffer;
 extern struct ArgusTransportRoutines RaPortAlgorithmTable[];
 
@@ -761,6 +867,8 @@ extern int getArgusTCPflag(struct ArgusModelerStruct *);
 extern void setArgusTCPflag(struct ArgusModelerStruct *, int);
 extern int getArgusHashflag(struct ArgusModelerStruct *);
 extern void setArgusHashflag(struct ArgusModelerStruct *, int);
+extern int getArgusCreationTime(struct ArgusModelerStruct *);
+extern void setArgusCreationTime(struct ArgusModelerStruct *, int);
 extern int getArgusmflag(struct ArgusModelerStruct *);
 extern void setArgusmflag(struct ArgusModelerStruct *, int);
 extern int getArgusUserDataLen(struct ArgusModelerStruct *);
@@ -798,6 +906,7 @@ extern void setArgusFarReportInterval(struct ArgusModelerStruct *, char *);
 
 extern void setArgusLink(struct ArgusModelerStruct *, unsigned int);
 extern void ArgusModelerCleanUp (struct ArgusModelerStruct *);
+extern void ArgusFlushStatusQueue(struct ArgusModelerStruct *);
 
 extern struct ArgusSystemFlow *ArgusCreateFlow (struct ArgusModelerStruct *, void *, int);
 extern struct ArgusSystemFlow *ArgusCreateArpFlow (struct ArgusModelerStruct *, struct ether_header *);

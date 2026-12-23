@@ -32,6 +32,13 @@ else
 fi
 
 CFLAGS="-O1 -g -fno-omit-frame-pointer -DHAVE_CONFIG_H -I. -Iargus -Iinclude -Icommon -I/opt/homebrew/include"
+# ArgusOutput.c uses the same libwrap headers and library as the daemon.
+WRAPLIBS=
+if grep -q '^#define HAVE_TCP_WRAPPER' include/argus_config.h; then
+   wrap_includes=$(echo '@WRAPINCLS@ @CPPFLAGS@' | ./config.status --file=-:-)
+   WRAPLIBS=$(echo '@LDFLAGS@ @WRAPLIBS@' | ./config.status --file=-:-)
+   CFLAGS="$wrap_includes $CFLAGS"
+fi
 # AddressSanitizer is essential here -- most of the interesting bug classes from the static
 # analysis phase (F-6 UB shift, F-1/F-2 OOB array access, F-3 heap overflow) are exactly what
 # ASan is built to catch, and afl-clang-fast's default instrumentation alone won't flag them
@@ -76,6 +83,8 @@ argus/ArgusVxLan.c
 argus/ArgusGre.c
 argus/ArgusL2TP.c
 argus/ArgusIfnam.c
+argus/ArgusInterfaceStatus.c
+argus/ArgusLocality.c
 argus/ArgusGeneve.c
 common/argus_util.c
 common/argus_code.c
@@ -110,7 +119,7 @@ $CC $CFLAGS -c "$FUZZ_DIR/fuzz_process_packet.c" -o "$BUILD_DIR/fuzz_process_pac
 echo "Linking..."
 $CC $CFLAGS \
    "$BUILD_DIR/fuzz_process_packet.o" $OBJS \
-   -L/opt/homebrew/lib -lpcap -lz -lm \
+   $WRAPLIBS -L/opt/homebrew/lib -lpcap -lz -lm \
    -o "$FUZZ_DIR/fuzz_process_packet"
 
 echo "Built: $FUZZ_DIR/fuzz_process_packet"

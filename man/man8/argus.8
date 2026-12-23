@@ -3,7 +3,7 @@
 .\" Copyright (c) 2000-2024 QoSient, LLC
 .\" All rights reserved.
 .\"
-.TH ARGUS 8 "3 September 2026" "argus 5.0.4"
+.TH ARGUS 8 "December 4, 2026" "argus 5.2.0"
 .SH NAME
 argus \- audit record generation and utilization system
 .SH SYNOPSIS
@@ -125,9 +125,10 @@ input is a pipe, but not if it is a FIFO.
 
 .TP 5 5
 .B \-F
-Use \fIconffile\fP as a source of configuration information.
-Options set in this file override any other specification, and so 
-this is the last word on option values.
+Use \fIconffile\fP as a source of configuration information.  Specifying
+\fB-F\fP (or \fB-X\fP) suppresses the automatic loading of \fI/etc/argus.conf\fP.
+Options are processed in command-line order, so flags appearing after \fB-F\fP
+override values set in \fIconffile\fP.
 .TP 5 5
 .B \-g
 <group>
@@ -138,15 +139,18 @@ Print an explanation of all the arguments.
 .TP 5 5
 .B \-H
 <size>
-Specify the size of the internal flow classification hash table.
-Larger values improve lookup performance for sensors that must
-track a large number of concurrent flows, at the cost of additional
-memory.  The default is 4096.
+Specify the number of flow classification buckets per source model
+as a positive decimal integer.  The compiled default is 16777216
+(128 MiB of address space per table on 64-bit systems).
+Smaller tables save memory but can slow lookups at high concurrent
+flow counts.  The size also affects the optional exported hash index.
 .TP 5 5
 .BI \-i
 <interface>
-Specify the physical network \fB<interface>\fP to be audited.
-The default is the first network interface that is up and running.
+Specify the network \fB<interface>\fP to be audited. The default prefers
+an interface that is up and running, choosing a non-loopback interface over
+loopback when both have the same state. Use \fBind:all\fP for independent
+capture on all interfaces, including loopback and unnumbered interfaces.
 
 The syntax for specifying the interface is the same format used
 in the argus.conf.5 file. The optional source id specification can
@@ -161,6 +165,7 @@ quotes.
   -i en0 en1                          ( equivalent '-i bond:en0,en1' )
   -i dup:[bond:en0,en1],en2/3         ( in this case 3 is the srcid )
   -i en0/"en0" -i en1/"en1"           ( equivalent '-i ind:en0/srcid,en1/srcid' )
+  -i sflow://[host:]port              ( listen for live UDP sFlow v5 datagrams )
 .fi
 .TP 5 5
 .BI \-J\ 
@@ -173,15 +178,15 @@ These correspond to the eight syslog levels LOG_EMERG through LOG_DEBUG.
 The default level is LOG_WARNING.
 .TP 5 5
 .B \-l
-List the available network interfaces that argus can open for packet
-capture, and exit.  Useful for identifying the correct \fB<interface>\fP
+List the host network interfaces and exit. Listing an interface does not
+open it or test capture permissions. Useful for identifying the correct \fB<interface>\fP
 value to use with the \fB-i\fP option.
 .TP 5 5
 .B \-M
 <secs>
 Specify the interval in <secs> of argus status records.  These records
 are used to report the internal status of argus itself.  The default is
-300 seconds.
+60 seconds.
 .TP 5 5
 .B \-m
 Provide MAC addresses information in \fBargus\fP records.
@@ -221,12 +226,13 @@ format file, then the \fB-t\fP option must also be used.  The file "-"
 specifies stdin as the source of packets.
 
 The \fBtype\fP provides the opportunity to specify what type of packet source to
-expect and process.  Supported types are '' (default) and 'cisco', where argus will
-process the payload of packets as netflow records, when found.
+expect and process.  Supported types are '' (default), 'cisco' (process packet
+payloads as NetFlow records), and 'sflow' (process packet payloads as sFlow v5
+datagrams).
 
-Argus will read from only one input packet file at a time, and will open the files
-in lexigraphic order.  Care should be taken to ensure that the timestamps
-in the packets are ordered, or unexpected behavior may result.
+Threaded builds can process multiple files concurrently.  Record order
+across inputs depends on scheduling.  At end of input Argus reports all
+pending flows, even when more than 4096 reports remain.
 If the
 .B \-r
 option is specified,
@@ -246,6 +252,7 @@ Specify the packet snaplen.
 .B \-S
 <secs>
 Specify the status reporting interval in <secs> for all traffic flows.
+The default is 5 seconds.  Fractional seconds are supported.
 .TP 5 5
 .B \-t
 Indicate that the expected packet capture input file is a
@@ -253,7 +260,9 @@ Indicate that the expected packet capture input file is a
 (tsh) packet capture file.
 .TP 5 5
 .B \-T timescale
-Specify a playback timescale for realtime processing of input packets.
+Replay a capture at a multiple of its original speed. Use 1 for real time,
+2 for twice the original speed, or 0.5 for half speed. Replay preserves
+capture timestamps. By default, input files are processed without pacing.
 .TP 5 5
 .B \-u
 <user>
@@ -268,6 +277,9 @@ Append transaction status records to \fIoutput-file\fP or write records to the U
 based stream.  Supported stream URLs are 'argus-udp://host[:port]', where the default
 port is 561. An \fIoutput-file\fP of '-' directs \fBargus\fP to write the resulting 
 \fIargus-file\fP output to \fIstdout\fP.
+If a file reaches the process file-size limit, Argus reports the write
+error and continues draining the other outputs. Check the exit status
+after replay. The limited file may end with a partial record.
 .TP 5 5
 .B \-X
 Clear existing argus configuration.  This removes any initialization done prior
@@ -372,8 +384,8 @@ Import flow data from pcap file containing Cisco flow data packets. Write output
 stdout, to a \fIra.1\fP instance.
 .RS
 .nf
-\fBargus -r \fIcisco:pcap-file\fP -w - | ra 
-.f
+\fBargus -r \fIcisco:pcap-file\fP -w - | ra\fP
+.fi
 .RE
 .SH AUTHORS
 .nf

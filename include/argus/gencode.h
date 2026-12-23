@@ -417,6 +417,7 @@ int Arguspcap_parse(void);
 void Arguslex_init(char *);
 void Argussappend(struct slist *, struct slist *);
 
+/* On "OK", the caller owns bf_insns (free). On error the output is untouched. */
 char *ArgusFilterCompile(struct nff_program *, char *, int);
 
 /* XXX */

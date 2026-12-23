@@ -73,28 +73,29 @@ ArgusParseGeneve (struct ArgusModelerStruct *model, void *ptr)
    struct argus_geneve *gen = model->ArgusThisGeneve;
    struct genevehdr *genhdr = ptr;
    struct ip *ip = (struct ip *) model->ArgusThisUpHdr;
-   int len, optlen;
+   unsigned char *start = model->ArgusThisUpHdr;
+   int prefix = (unsigned char *)ptr - start;
+   int captured = ArgusAvailableBytes(model, start), wire = model->ArgusThisLength;
+   int len;
 
-   if (ip->ip_v == 4) {
-      ArgusCreateIPv4Flow (model, (struct ip *)model->ArgusThisUpHdr);
-      bcopy(model->ArgusThisFlow, model->ArgusThisGeneve->tflow, sizeof(*model->ArgusThisFlow));
-   } else {
-      ArgusCreateIPv6Flow (model, (struct ip6_hdr *)model->ArgusThisUpHdr);
-      bcopy(model->ArgusThisFlow, model->ArgusThisGeneve->tflow, sizeof(*model->ArgusThisFlow));
-   }
+   if (prefix < 0 || captured - prefix < (int)sizeof(*genhdr))
+      return 0;
+   len = prefix + sizeof(*genhdr) + ((genhdr->ver_opt & HDR_OPTS_LEN_MASK) << 2);
+   if (len > captured || genhdr->ver_opt >> VER_SHIFT)
+      return 0;
 
-   if (STRUCTCAPTURED(model, *genhdr)) {
-      optlen = (genhdr->ver_opt & OPT_LEN_MASK) << 2;
+   if (ip->ip_v == 4 ? ArgusCreateIPv4Flow(model, ip) != NULL :
+                        ArgusCreateIPv6Flow(model, (struct ip6_hdr *)ip) != NULL) {
+      bcopy(model->ArgusThisFlow, gen->tflow, sizeof(*model->ArgusThisFlow));
       gen->ver_opt = genhdr->ver_opt;
       gen->flags = genhdr->flags;
       gen->ptype = retn = ntohs(genhdr->ptype);
       gen->vni = ntohl(genhdr->vni) >> 8;
 
-      len = ((unsigned char *) (genhdr + 1) + optlen) - model->ArgusThisUpHdr;
       model->ArgusThisEncaps |= ARGUS_ENCAPS_GENEVE;
-      model->ArgusThisUpHdr  = (unsigned char *)(genhdr + 1) + optlen;
-      model->ArgusThisLength -= len;
-      model->ArgusSnapLength -= len;
+      model->ArgusThisUpHdr = start + len;
+      model->ArgusThisLength = wire - len;
+      model->ArgusSnapLength = captured - len;
 
       if (ArgusDumpTask->ppc && (ArgusDumpTask->ppc[ARGUS_GENEVE_PROTO] == 1))
          model->ArgusMatchProtocol++;

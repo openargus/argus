@@ -14,9 +14,9 @@ first — nearly every protocol parser in `argus/Argus*.c` ultimately populates 
 programs, but the two do not populate the same subset of it.** This is a deliberate architectural split,
 not an inconsistency:
 
-- **The sensor** (`argus` daemon, this repo) can only produce DSRs that are derivable from packet content
-  or packet dynamics as observed at capture time — addresses, ports, protocol fields, TCP state, timing,
-  jitter, MPLS/VLAN/tunnel headers, etc. It has no access to external context (routing tables, DNS,
+- **The sensor** (`argus` daemon, this repo) produces DSRs from packet content,
+  packet dynamics and its capture source. Optional endpoint locality uses that source's interface
+  addresses and prefixes. The sensor does not query external context (routing tables, DNS,
   geolocation databases, other flow records) at the moment it emits a record.
 - **The clients** (`argus-clients` repo — `radium`, `racluster`, `ralabel`, `radns`, `rahisto`, etc.)
   operate on already-emitted flow records, often streams of them, and can therefore add DSRs that require
@@ -63,7 +63,7 @@ endianness/bitfield portability issues across platforms — see the comment dire
 | `ARGUS_NETFLOW` | `0x30` | Record originated from imported Cisco NetFlow |
 | `ARGUS_EVENT` | `0x40` | Event/message record |
 | `ARGUS_FLOW` | `0x50` | Flow/metric record for non-Argus-native flow data |
-| `ARGUS_DATASUP` | `0x60` | Supplemental data record |
+| `ARGUS_DATASUP` | `0x60` | Supplemental data for `ARGUS_FLOW` records |
 | `ARGUS_ARCHIVAL` | `0x70` | Archival data record |
 
 **Record version** (`include/argus_def.h:174-181`): current default is `ARGUS_VERSION_5` (5.x wire format).
@@ -164,6 +164,15 @@ struct ArgusIPv6Flow {                // argus_out.h:469
 };
 ```
 
+For captured classic ICMPv6 flows, the last word of the 11-word Flow DSR
+contains type, code and a 16-bit echo identifier in network byte order.
+An echo request with ID `0x1234` ends in `80 00 12 34`. The sequence number
+does not participate in lookup. Non-echo packets have zero in the ID field.
+In bidirectional mode, echo replies use request type 128 and request-order
+endpoints for lookup. If a reply arrived first, `ARGUS_REVERSE` marks the
+reported direction for the addresses; counters and locality already follow
+that direction. Unidirectional replies retain type 129 and packet order.
+
 **Security note:** the `IPv6Flow`/`ICMPv6Flow`/`IGMPv6Flow`/`ESPv6Flow` structs pack a 20-bit flow label and
 an 8-bit protocol field into a 32-bit bitfield whose layout is conditional on `_LITTLE_ENDIAN`. Any code that
 serializes/deserializes these fields across architectures, or that a fuzzer/reviewer inspects, needs to
@@ -181,7 +190,7 @@ The in-memory, fully-parsed representation of one flow is `struct ArgusRecordStr
 (`include/argus_out.h:1061`), which contains a fixed-size array of DSR pointers:
 
 ```c
-#define ARGUSMAXDSRTYPE   25          // argus_def.h:322
+#define ARGUSMAXDSRTYPE   27
 
 struct ArgusRecordStruct {
    struct ArgusQueueHeader qhdr;
@@ -270,7 +279,7 @@ document for why the split exists.
 | 2 | `ARGUS_TIME_DSR` | `0x03` | `ArgusTimeObject` | **Sensor** | Start/end timestamps, src & dst |
 | 3 | `ARGUS_METER_DSR` (metric) | `0x10` | `ArgusMetricStruct` | **Sensor** | Packet/byte/appbyte counters, src & dst — direct packet-dynamics measurement |
 | 4 | `ARGUS_AGR_DSR` | `0x60` | `ArgusAgrStruct` | **Client** (`racluster`, `racount`) | Aggregation count + activity/idle stats across *multiple* records — inherently a multi-record client capability, not a per-packet sensor one |
-| 5 | `ARGUS_NETWORK_DSR` | `0x30` | `ArgusNetworkStruct` (union: TCP/ICMP/UDT/RTP/IGMP/DHCP/ESP/ARP/AH/LCP/ISIS) | **Sensor** | Protocol-specific state (e.g. TCP handshake/seq/ack), all derived from packet content |
+| 5 | `ARGUS_NETWORK_DSR` | `0x30` | `ArgusNetworkStruct` (union: TCP/ICMP/UDT/RTP/IGMP/DHCP/ESP/ARP/PRP/AH/LCP/ISIS) | **Sensor** | Protocol-specific state (e.g. TCP handshake/seq/ack or bounded PRP supervision observations), all derived from packet content |
 | 5 *(shares slot)* | `ARGUS_FRAG_DSR` | — | `ArgusFragObject` | **Sensor** | IP fragmentation reassembly state — mutually exclusive with `ARGUS_NETWORK_DSR` per record (a record is either about fragmentation or normal protocol state, never both), so the shared index is safe |
 | 6 | `ARGUS_VLAN_DSR` | `0x40` | `ArgusVlanStruct` | **Sensor** | Source/dest VLAN IDs, read directly from the 802.1Q header |
 | 7 | `ARGUS_MPLS_DSR` | `0x44` | `ArgusMplsStruct` | **Sensor** | Source/dest MPLS labels, read directly from the MPLS shim header |
@@ -279,7 +288,7 @@ document for why the split exists.
 | 10 | `ARGUS_PSIZE_DSR` | `0x12` | `ArgusPacketSizeStruct` | **Sensor** | Packet-size distribution histogram — computed from observed packet lengths |
 | 11 | `ARGUS_DATA_DSR` (src) | `0x50` | `ArgusDataStruct` | **Sensor** | Captured source user/application data (raw payload bytes, if capture is enabled) |
 | 12 | `ARGUS_DATA_DSR` (dst) | `0x50` | `ArgusDataStruct` | **Sensor** | Captured destination user/application data |
-| 13 | `ARGUS_MAC_DSR` | `0x42` | `ArgusMacStruct` | **Sensor** | Layer-2 MAC header info |
+| 13 | `ARGUS_MAC_DSR` | `0x42` | `ArgusMacStruct` | **Sensor** | Layer-2 MAC header info; MAC-v2 also carries compact PRP-1 RCT LAN observations |
 | 14 | `ARGUS_ICMP_DSR` | `0x34` | `ArgusIcmpStruct` | **Sensor** (`ArgusIcmp.c`) | ICMP type/code/etc. |
 | 15 | `ARGUS_ENCAPS_DSR` | `0x20` | `ArgusEncapsStruct` | **Sensor** | Encapsulation byte counts/buffers (tunneling overhead accounting) |
 | 16 | *(time-adjust, `ARGUS_TIME_ADJ_INDEX`)* | — | — | **Sensor** | Clock-drift adjustment bookkeeping (see MAR `drift` field, §6) |
@@ -289,10 +298,37 @@ document for why the split exists.
 | 18 *(shares slot)* | `ARGUS_COCODE_DSR` | `0x64` | `ArgusCountryCodeStruct` | **Client** (`ralabel` / `argus_label_geoip.c`) | Geo-IP country code lookup — external database, not derivable from packet content |
 | 19 | `ARGUS_LABEL_DSR` | `0x66` | `ArgusLabelStruct` | **Client** (`common/argus_label.c`) | Free-form service/classification label attached during client-side labeling/enrichment |
 | 20 | `ARGUS_ASN_DSR` | `0x32` | `ArgusAsnStruct` | **Client** (`argus_label.c`, `argus_label_geoip.c`) — **with one sensor exception**, see note below | Source/dest/intermediate Autonomous System numbers |
-| 21 | `ARGUS_FLOW_HASH_DSR` | `0x07` | `ArgusFlowHashStruct` | **Sensor** | Precomputed flow hash + index, used for hash-table lookup during flow aggregation |
+| 21 | `ARGUS_FLOW_HASH_DSR` | `0x07` | `ArgusFlowHashStruct` | **Sensor** | Legacy flow hash and index; stable for the same key and configured table size. The sensor uses a separate keyed hash for lookups. |
 | 22 | `ARGUS_VXLAN_DSR` | `0x43` | `ArgusVxLanStruct` | **Sensor** | VXLAN VNI + inner flow, read directly from the VXLAN header |
 | 23 | `ARGUS_GRE_DSR` | `0x41` | `ArgusGreStruct` | **Sensor** | GRE flags/proto + inner flow |
 | 24 | `ARGUS_GENEVE_DSR` | `0x45` | `ArgusGeneveStruct` | **Sensor** | Geneve VNI/options + inner flow |
+| 25 | `ARGUS_CONTEXT_DSR` | `0x52` | `ArgusContextStruct` | **Sensor** | Persistent flow creation timestamp (`ctime`, sticky across status-window resets; see §4.3) |
+| 26 | `ARGUS_LOCAL_DSR` | `0x6A` | `ArgusNetspatialStruct` | **Sensor or client labeler** | Optional endpoint locality in report direction. Clients decode the type into their own slot 23. |
+
+The sensor's locality DSR is 12 bytes: `6a 00 03 03`, a zero 16-bit `status`,
+one byte each for `sloc` and `dloc`, and zero 16-bit `sorg` and `dorg`. Both
+qualifier bits are present even for a zero score. Scores apply to the reported
+endpoints after resolving a reversed flow key, like directional counters.
+For example `6a 00 03 03 00 00 00 01 00 00 00 00` means interface source,
+on-subnet destination. See [endpoint locality](configuration.md#endpoint-locality).
+
+**sFlow source IDs (Transport DSR, index 0):** The address is the IPv4 or IPv6 agent address
+from the sFlow datagram. With the `ARGUS_SFLOW_SUBAGENT` subtype bit (`0x04`) and the
+`ARGUS_TYPE_INTERFACE` qualifier set, the four `inf` bytes immediately following the address
+are the unsigned 32-bit sFlow `agentSubId` in network byte order. For example, `00 00 13 88`
+means sub-agent 5000. Zero is a valid ID; Argus also uses zero for sFlow v2/v4, which omit
+this field. Decode all four bytes as a number, even when they look printable. Without the
+subtype bit, interface names retain their existing text interpretation. Older sFlow records
+used the literal `sfl0` and do not identify the original sub-agent. Clients that assume `inf`
+is always text may show an empty or incorrect interface for new sFlow records.
+
+For IPv4 fragment flows and their parents, IP Attribute qualifier `0x40` records an overlap
+observed in the reporting interval. `0x80` records a fragment with no usable byte range and
+adds one trailing network-order word after the ordinary IP attributes: a sampled IPv4 ID
+(high 16 bits) and flags/offset field (low 16 bits). Such packets count toward traffic totals
+but cannot fill a gap or complete a datagram. Capture truncation alone is not an invalid range.
+With user-data capture enabled, the parent receives the contiguous captured application prefix
+in the appropriate direction, up to its capture limit. Missing bytes are never zero-filled.
 
 **Note on `ARGUS_ASN_DSR` (index 20):** the sensor's `ArgusNetflow.c` (NetFlow v9/IPFIX *import* path) also
 writes this DSR. This is not a counterexample to the sensor/client rule above — it's consistent with it: a
@@ -309,6 +345,152 @@ genuine runtime ambiguity in the current codebase.
 Additional type codes exist for less common protocols and were not individually verified here — confirm
 current usage in source before relying on them: `ARGUS_IB_DSR (0x35)`,
 `ARGUS_ISIS_DSR (0x36)`, `ARGUS_RSVP_DSR (0x37)`, `ARGUS_ESP_DSR (0x38)`, `ARGUS_LCP_DSR (0x39)`.
+
+---
+
+## 4.1 MAC DSR v0 and v2 PRP extension
+
+The original MAC DSR is preserved exactly for non-PRP observations:
+
+| MAC subtype | DSR length | Meaning |
+|---|---:|---|
+| `0x00` (`ARGUS_MAC_DSR_BASE`) | 5 words / 20 bytes | Legacy DSR header plus `ArgusMacFlow`; this is byte-for-byte the pre-extension format. |
+| `0x02` (`ARGUS_MAC_DSR_V2`) | 17 words / 68 bytes | The same 20-byte legacy prefix followed by two compact PRP direction objects. |
+
+MAC-v2 is a v5 `ARGUS_MAC_DSR` (`type=0x42`), not a legacy Argus-v2 DSR and not a new DSR-chain slot. Its
+serialized layout, measured from the first byte of the MAC DSR, is:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | Normal DSR header (`type=0x42`, `subtype=0x02`, qualifier, `len=17`) |
+| 4 | 16 | Existing `ArgusMacFlow` prefix |
+| 20 | 24 | `src_prp` (`ArgusMacPrpDirection`) |
+| 44 | 24 | `dst_prp` (`ArgusMacPrpDirection`) |
+
+Each direction object contains a 32-bit `flags`, a 32-bit unsigned LAN A packet total, and a 32-bit unsigned
+LAN B packet total, a 32-bit unsigned `matched_pairs` count and a signed 64-bit `skew_sum_us`.
+All multi-byte fields in the PRP extension are in network byte order on the wire; the
+retained legacy MAC prefix preserves its pre-existing wire behavior. Client aggregation promotes the two
+packet totals and match count to 64-bit `long long` counters before combining records. Generated or modified client records
+use the 23-word canonical MAC-v2 form; an unmodified raw record pass-through retains the sensor's 17-word
+wire form.
+
+The MAC DSR qualifier retains its existing multipath bits (`0x01` source, `0x02` destination). MAC-v2 adds
+`0x04` when a source-direction PRP observation was emitted and `0x08` for a destination-direction observation.
+The direction flags are:
+
+| Flag | Meaning |
+|---:|---|
+| `0x00000001` | At least one valid LAN A RCT was observed in this report window. |
+| `0x00000002` | At least one valid LAN B RCT was observed in this report window. |
+| `0x00000004` | At least one recognized but malformed RCT was observed in this direction. |
+
+The sensor recognizes PRP-1's six-byte RCT only on a fully captured Ethernet frame: a 16-bit sequence, a
+LAN-ID/LSDU-size word (LAN A=`0xA`, LAN B=`0xB`), and suffix `0x88fb`. The LSDU size must match the frame after
+excluding the Ethernet header, any VLAN headers, and an optional four-byte FCS. Argus tests both the
+normal-tail and RCT-before-FCS placements. For Linux cooked (SLL) captures, Argus uses its synthetic Ethernet
+header only to locate the trailer; the original SLL payload remains the physical metric length. A truncated
+candidate, or a frame for which both placements are valid, is **unknown** and does not increment
+any PRP total. A recognized suffix with an invalid LAN ID or LSDU size sets the malformed-RCT flag only in the
+packet's canonical flow direction. The sensor emits MAC-v2 only if at least one LAN A or B
+packet was counted in either direction in this report window. A malformed candidate alone
+therefore emits the legacy MAC DSR; in a window with a valid RCT, the directional malformed
+flags remain available.
+
+PRP-0 uses a four-byte sequence and LAN/size trailer without the PRP-1 suffix.
+By default Argus checks a known payload boundary (IPv4, non-jumbo IPv6, IEEE 802.3 length,
+or a recognized version-zero supervision announcement). Zero padding on minimum-size frames
+may precede or follow the trailer. On opaque EtherTypes `ARGUS_PRP0_HEURISTIC=yes` allows
+tail-only recognition; it is off by default because payload bytes can match by coincidence.
+Both versions use the same counters and wire layout.
+
+Each flow direction has one pending (version, sequence, LAN, capture timestamp) slot. A valid opposite-LAN
+copy of the same version and sequence within one second completes a match and clears the slot. A same-LAN repeat
+keeps the first timestamp. A changed sequence, expired slot, or backwards timestamp replaces the slot.
+Pending state survives status reports; the completing packet's report gets the match and signed
+skew (LAN B minus LAN A, microseconds). `skew_sum_us / matched_pairs` is mean signed skew when matches
+are nonzero; opposite signs can cancel. Across complete windows, `2 * matched_pairs / (lan_a + lan_b)`
+is observed match coverage when the denominator is nonzero. Interleaving can overwrite a pending copy,
+so low coverage does not establish packet loss. Capture timestamps must be comparable across LANs.
+The PRP flags, counts, and skew sum are report-window values. A FAR status reset clears them and returns the MAC DSR
+to the five-word v0 output form until another valid RCT is counted. Metric DSR packet and byte totals are not
+deduplicated or trailer-adjusted: they continue to describe observed physical packets and bytes.
+
+PRP trailers are parsed for every processed Ethernet packet regardless of configuration. Their data is emitted
+only when `ARGUS_GENERATE_MAC_DATA=yes` (or `argus -m`) enables the MAC DSR; without that option, no MAC-v2
+data is added to the output stream.
+
+---
+
+## 4.2 PRP supervision Network DSR
+
+An Ethernet frame whose **post-VLAN** EtherType is `0x88fb` is a PRP supervision observation. Argus emits it
+as an ordinary FAR with the existing `ARGUS_NETWORK_DSR` (`type=0x30`), subtype
+`ARGUS_NETWORK_SUBTYPE_PRP` (`0x46`), and a fixed 11-word/44-byte layout. It does **not** create a new
+top-level record type or a persistent topology database.
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | DSR header (`type=0x30`, `subtype=0x46`, `len=11`) |
+| 4 | 4 | Supervision flags |
+| 8 | 2 | Supervision version |
+| 10 | 2 | Supervision sequence, when the `HAS_SEQUENCE` flag is set |
+| 12 | 1 | Path |
+| 13 | 1 | Node mode (`20` duplicate-discard or `21` duplicate-accept), when observed |
+| 14 | 6 | Reporter Ethernet source MAC |
+| 20 | 6 | Claimed node MAC A |
+| 26 | 6 | Claimed node MAC B |
+| 32 | 6 | Claimed RedBox MAC |
+| 38 | 6 | Claimed VDAN MAC |
+
+The 32-bit flags, version, and sequence are network byte order on the wire. `PRESENT`, `VALID`,
+`MALFORMED`, `TRUNCATED`, `HAS_SEQUENCE`, the five role-presence flags, `EOT`, `PADDING`, and
+`CLAIM_CONFLICT` are defined as `ARGUS_PRP_SUPERVISION_*` in `include/argus_def.h`. The Ethernet source is
+the **reporter**, while node A, node B, RedBox, and VDAN are distinct, unauthenticated claims. Consumers must
+not merge equal MAC byte strings into a single asserted identity. Within a report window Argus retains the
+first observed value for each role and sets `CLAIM_CONFLICT` if a later observation for that role differs.
+
+PRP-1 supervision has a two-byte path/version header followed by a two-byte supervision sequence. PRP-0 has
+the same path/version header but no sequence. Argus validates known TLVs: node types `20`/`21` have a 6- or
+12-byte value, RedBox type `30` and VDAN type `31` have a 6-byte value, and EOT is exactly type `0`/length
+`0`. Unknown TLVs are skipped only after their declared length is verified. EOT and Ethernet padding are
+tolerated. A PRP-0 two-address node may be followed by a RedBox or VDAN announcement; a PRP-0 RedBox/VDAN
+ends the TLV data and leaves the remainder as padding.
+
+The parser never guesses that trailing bytes are an RCT boundary. It stops before a trailer only when the
+regular PRP RCT parser has independently validated its LAN ID, LSDU size, and optional FCS placement; the
+supervision sequence is therefore independent of an RCT sequence. Short captures set `TRUNCATED`; malformed
+known TLVs set `MALFORMED`; neither condition represents a fully valid supervision body. With control-plane
+capture enabled (`ARGUS_CAPTURE_FULL_CONTROL_DATA` / `argus -C`), the supervision body is also retained
+through the existing User Data DSR path.
+
+The Network DSR is independent of the optional MAC-v2 gate. It is a bounded report-window summary and is
+dropped on the next status-window reset, so a later unrelated Ethernet observation cannot inherit stale PRP
+supervision claims. Clients retain the same role separation when clustering records: they preserve the first
+claim, set `CLAIM_CONFLICT` for incompatible later claims, and retain the latest supervision-header sequence.
+
+---
+
+## 4.3 Context DSR (`ARGUS_CONTEXT_DSR`, flow creation time)
+
+Long-lived flows emit multiple status records over their lifetime; each report resets `ARGUS_TIME_DSR`
+(slot 2) to the start and end packet timestamps of the current reporting window. `ARGUS_CONTEXT_DSR`
+(`type=0x52`, slot `ARGUS_CONTEXT_INDEX = 25`, `struct ArgusContextStruct`) records the timestamp of the
+first packet that created the flow model and preserves it across status-window resets (`ArgusZeroRecord()`
+retains `ARGUS_CONTEXT_INDEX` alongside `ARGUS_FLOW_INDEX` and `ARGUS_TRANSPORT_INDEX`).
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | DSR header (`type=0x52`, `subtype=0x01` `ARGUS_TIME_ABSOLUTE_TIMESTAMP`, `qual=0x00`, `len=3`) |
+| 4 | 4 | `ctime.tv_sec` (32-bit seconds, network byte order on wire) |
+| 8 | 4 | `ctime.tv_usec` (32-bit fraction in the same units as the Time DSR: nanoseconds by default, microseconds with `--without-nanoseconds`, network byte order) |
+
+All samples in an sFlow datagram share one observation time. For `sflow:<pcap>` this is the
+capture timestamp of the enclosing UDP packet, even during `-T` replay. For a live `sflow://`
+listener it is the sensor's receive time for that datagram.
+
+Generation is enabled by default (`ARGUS_GENERATE_CREATION_TIME=yes`) and can be disabled with
+`ARGUS_GENERATE_CREATION_TIME=no` in `argus.conf` (there is no command-line flag equivalent).
 
 ---
 
@@ -342,10 +524,17 @@ The cookie values used to identify a MAR/stream as belonging to a given version 
 Not every record is a flow. Two other top-level bodies matter for CONOPS/ops-health purposes:
 
 **`ArgusMarStruct`** (`argus_out.h:855`) — periodic sensor status/heartbeat record. Notable fields:
-`pktsRcvd`/`bytesRcvd` (totals), `records`/`flows`/`dropped` (processing health), `queue`/`output`/`clients`
+`pktsRcvd`/`bytesRcvd`, `records`/`flows`/`dropped` (interval counts), `queue`/`output`/`clients`
 (internal queue depth and connected client count), `fallow` (fallow-TCP-queue count — see recent commit
 history on `ARGUS_TCP_FALLOW_TIMEOUT`), `interfaceType`/`interfaceStatus`. **This is the record type an
 operator/CONOPS document should point to for "is my sensor healthy and keeping up" monitoring.**
+
+For a complete unfiltered replay, sum interval counts across status MARs and the final
+STOP MAR. A source that finishes between reports contributes its remaining counts to
+the next report. Queue depths and client counts are snapshots.
+
+The status and STOP MARs are each 128 bytes including the header. The sensor
+does not emit an `ARGUS_DATASUP` record for flow-cache statistics.
 
 **`ArgusEventStruct`** (`argus_out.h:847`) — carries transport + time + a `ArgusDataStruct` payload for
 out-of-band system events/messages (not traffic flows).

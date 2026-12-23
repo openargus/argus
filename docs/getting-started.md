@@ -9,9 +9,10 @@ are out of scope for this document.
 
 ## 1. What the sensor does (and doesn't do)
 
-Argus's job: capture packets, classify them into flows, track flow state and metrics, and periodically
-emit binary flow records. That's it. Analysis, visualization, CSV/JSON export, alerting, and correlation
-are all client-side capabilities in the separate `argus-clients` distribution, not part of this sensor.
+Argus is a passive network audit sensor. It observes packets, tracks flow state and metrics,
+and produces records for network operations, performance analysis and security monitoring.
+It does not forward, block or alter observed traffic. Analysis, visualization, CSV/JSON export,
+alerting and correlation are client-side capabilities in the separate `argus-clients` distribution.
 See [`docs/architecture.md`](architecture.md) and [`docs/data-model.md`](data-model.md) for the full
 sensor/client boundary.
 

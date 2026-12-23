@@ -30,9 +30,6 @@
 /* Using Argus threads */
 #undef ARGUS_THREADS
 
-/* Using System TcpWrappers Library */
-#undef ARGUS_WRAPPERS
-
 /* Define to 1 if the `closedir' function returns void instead of int. */
 #undef CLOSEDIR_VOID
 
@@ -69,10 +66,6 @@
 /* Define to 1 if you have the declaration of `ether_hostton', and to 0 if you
    don't. */
 #undef HAVE_DECL_ETHER_HOSTTON
-
-/* Define to 1 if you have the declaration of `fromhost ', and to 0 if you
-   don't. */
-#undef HAVE_DECL_FROMHOST_
 
 /* Define to 1 if you have the declaration of `tzname', and to 0 if you don't.
    */
@@ -241,9 +234,6 @@
 
 /* Define to 1 if you have the `pcap_dump_ftell' function. */
 #undef HAVE_PCAP_DUMP_FTELL
-
-/* pcap list datalinks */
-#undef HAVE_PCAP_FINDALLDEVS_NOCHECKS
 
 /* Define to 1 if you have the `pcap_fopen_offline' function. */
 #undef HAVE_PCAP_FOPEN_OFFLINE
@@ -452,10 +442,7 @@
 /* Define to 1 if you have <sys/wait.h> that is POSIX.1 compatible. */
 #undef HAVE_SYS_WAIT_H
 
-/* Define to 1 if you have the <tcpd.h> header file. */
-#undef HAVE_TCPD_H
-
-/* Using Tcp wrappers */
+/* Use libwrap for TCP listener access control */
 #undef HAVE_TCP_WRAPPER
 
 /* Define to 1 if you have the <termios.h> header file. */

@@ -43,9 +43,11 @@
 #include "ArgusTimeDiff.h"
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <ctype.h>
+#include <time.h>
 
 #include <argus.h>
 #include <ArgusNetflow.h>
@@ -57,6 +59,7 @@
 #include <errno.h>
 #include <math.h>
 #include <float.h>
+#include <limits.h>
 
 #include <netdb.h>
 #include <net/ppp.h>
@@ -68,7 +71,7 @@
 #include <argus_ethertype.h>
 #include "ArgusGetTimeOfDay.h"
 
-extern int ArgusShutDownFlag;
+extern atomic_int ArgusShutDownFlag;
 extern int ArgusDeDup;
 
 extern struct ArgusHashTable *ArgusNewHashTable (size_t, int);
@@ -150,6 +153,7 @@ ArgusCloneModeler(struct ArgusModelerStruct *src)
    retn->hstruct            = NULL;
    retn->ArgusStatusQueue   = NULL;
    retn->ArgusCiscoTemplateQueue = NULL;
+   retn->ArgusCiscoSenderDenials = retn->ArgusCiscoPoolDenials = 0;
    retn->ArgusTimeOutQueues = NULL;
    retn->ArgusThisFlow      = NULL;
    retn->ArgusOutputList    = NULL;
@@ -164,6 +168,34 @@ ArgusCloneModeler(struct ArgusModelerStruct *src)
 }
 
 
+/* Seed the root model before chroot, privilege changes and capture threads.
+ * ArgusCloneModeler copies both keyed hash states, including for sFlow exporters. */
+static void
+ArgusSeedFlowHash(struct ArgusModelerStruct *model)
+{
+   uint64_t secret[4];
+   unsigned char *key = (unsigned char *)secret;
+   size_t remaining = sizeof(secret);
+   int fd;
+
+   do {
+      fd = open("/dev/urandom", O_RDONLY);
+   } while (fd < 0 && errno == EINTR);
+   if (fd < 0)
+      ArgusLog(LOG_ERR, "cannot open /dev/urandom for the flow hash key: %s", strerror(errno));
+   while (remaining > 0) {
+      ssize_t n = read(fd, key, remaining);
+      if (n < 0 && errno == EINTR)
+         continue;
+      if (n <= 0)
+         ArgusLog(LOG_ERR, "cannot read the flow hash key: %s", n == 0 ? "unexpected EOF" : strerror(errno));
+      key += n;
+      remaining -= n;
+   }
+   close(fd);
+   ArgusInitFlowHash(model, secret);
+}
+
 struct ArgusModelerStruct *
 ArgusNewModeler()
 {
@@ -173,8 +205,11 @@ ArgusNewModeler()
       ArgusLog (LOG_ERR, "ArgusNewModeler () ArgusCalloc error %s\n", strerror(errno));
 
    retn->ArgusHashTableSize = ARGUS_HASHTABLESIZE;
+   retn->ArgusCiscoSenderLimit = ARGUS_DEFAULT_CISCO_SENDER_LIMIT;
+   ArgusSeedFlowHash(retn);
    setArgusFlowKey (retn, ARGUS_FLOW_KEY_CLASSIC5TUPLE);
    setArgusFlowType (retn, ARGUS_BIDIRECTIONAL);
+   setArgusCreationTime (retn, 1);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (1, "ArgusNewModeler() returning %p\n", retn);
@@ -202,16 +237,13 @@ ArgusInitModeler(struct ArgusModelerStruct *model)
    model->ArgusMajorVersion = VERSION_MAJOR;
    model->ArgusMinorVersion = VERSION_MINOR;
    model->ArgusSnapLen = ARGUS_MINSNAPLEN;
+   model->ArgusReplayStartNs = 0;
 
    ArgusGetTimeOfDay(model->ArgusSrc, &model->ArgusGlobalTime);
 
-   if (model->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) {
-      model->ArgusUpdateInterval.tv_usec = 500000000;
-      model->ival = ((model->ArgusUpdateInterval.tv_sec * 1000000000LL) + model->ArgusUpdateInterval.tv_usec);
-   } else {
-      model->ArgusUpdateInterval.tv_usec = 500000;
-      model->ival = ((model->ArgusUpdateInterval.tv_sec * 1000000LL) + model->ArgusUpdateInterval.tv_usec);
-   }
+   model->ArgusUpdateInterval.tv_usec = ARGUS_FRACTION_TIME / 2;
+   model->ival = model->ArgusUpdateInterval.tv_sec * (long long)ARGUS_FRACTION_TIME +
+                 model->ArgusUpdateInterval.tv_usec;
    ArgusModel->ArgusGlobalTime = model->ArgusGlobalTime;
 
    if ((model->ArgusHashTable = ArgusNewHashTable(model->ArgusHashTableSize, debug)) == NULL)
@@ -295,6 +327,22 @@ ArgusInitModeler(struct ArgusModelerStruct *model)
 extern struct ArgusHashStats *ArgusHashTableStats;
 
 void
+ArgusQueueOutput(struct ArgusListStruct *list, struct ArgusRecordStruct *record)
+{
+#if defined(ARGUS_THREADS)
+   pthread_mutex_lock(&list->lock);
+#endif
+   ArgusPushBackList(list, (struct ArgusListRecord *)record, ARGUS_NOLOCK);
+#if defined(ARGUS_THREADS)
+   /* One consumer drains the whole list. Only the first record in a
+    * batch can find it asleep. */
+   if (list->count == 1)
+      pthread_cond_signal(&list->cond);
+   pthread_mutex_unlock(&list->lock);
+#endif
+}
+
+void
 ArgusCloseModeler(struct ArgusModelerStruct *model)
 {
    struct ArgusRecordStruct *argus = NULL;
@@ -319,7 +367,7 @@ ArgusCloseModeler(struct ArgusModelerStruct *model)
       }
 
       ArgusModelerCleanUp (model); 
-   
+
       if (model->ArgusHashTable) {
          struct ArgusHashTable *htbl = model->ArgusHashTable;
          if (htbl != NULL) {
@@ -333,13 +381,7 @@ ArgusCloseModeler(struct ArgusModelerStruct *model)
       if (model->ArgusOutputList) {
          if ((argus = ArgusGenerateListRecord (model, NULL, ARGUS_STOP)) != NULL) {
             model->ArgusTotalSends++;
-            ArgusPushBackList (model->ArgusOutputList, (struct ArgusListRecord *) argus, ARGUS_LOCK);
-
-#if defined(ARGUS_THREADS)
-            pthread_mutex_lock(&model->ArgusOutputList->lock);
-            pthread_cond_signal(&model->ArgusOutputList->cond);
-            pthread_mutex_unlock(&model->ArgusOutputList->lock);
-#endif
+            ArgusQueueOutput(model->ArgusOutputList, argus);
 
 #ifdef ARGUSDEBUG
             ArgusDebug (4, "ArgusCloseModeler(%p) pushing close record %p as rec %d\n", model, argus, ArgusGetListCount(model->ArgusOutputList));
@@ -404,8 +446,26 @@ ArgusCloseModeler(struct ArgusModelerStruct *model)
 
 
 
-void ArgusProcessQueueTimeout (struct ArgusModelerStruct *, struct ArgusQueueStruct *);
+static int ArgusProcessQueueTimeout(struct ArgusModelerStruct *, struct ArgusQueueStruct *, int, int);
+#define ARGUS_QUEUE_BATCH 4096
 int ArgusQMTurns = 0;
+
+/* No further packet can trigger a follow-up batch at end of input. Send
+ * pending reports in FIFO order and release each flow immediately, without
+ * parking it on an idle queue until all the reports have been generated. */
+void
+ArgusFlushStatusQueue(struct ArgusModelerStruct *model)
+{
+   struct ArgusQueueStruct *queue = model->ArgusStatusQueue;
+   if (queue) {
+      do {
+         ArgusProcessQueueTimeout(model, queue, ARGUS_QUEUE_BATCH, 1);
+#if !defined(ARGUS_THREADS)
+         ArgusOutputProcess(ArgusOutputTask);
+#endif
+      } while (queue->count);
+   }
+}
 
 void *
 ArgusQueueManager(void *param)
@@ -413,6 +473,9 @@ ArgusQueueManager(void *param)
    struct ArgusModelerStruct *model = param;
    struct ArgusQueueStruct *queue = NULL;
    void *retn = NULL;
+   /* Give reporting and expiry separate batches so neither can starve the
+    * other. A full batch schedules a follow-up through ArgusUpdateTime(). */
+   int remaining = ARGUS_QUEUE_BATCH;
 
 /*
  * so there are two things to do.  
@@ -429,19 +492,21 @@ ArgusQueueManager(void *param)
 
    ArgusQMTurns++;
 
-   if (model->ArgusStatusQueue != NULL)
-      ArgusProcessQueueTimeout (model, model->ArgusStatusQueue);
-   else
+   if (model->ArgusStatusQueue == NULL)
       return (retn);
+   if (ArgusProcessQueueTimeout(model, model->ArgusStatusQueue, ARGUS_QUEUE_BATCH, 0) == ARGUS_QUEUE_BATCH)
+      model->ArgusUpdateTimer = model->ArgusGlobalTime;
 
    if ((model->ArgusTimeOutQueues != NULL) && (model->ArgusTimeOutQueues->count > 0)) {
       int i, cnt = model->ArgusTimeOutQueues->count;
 
-      for (i = 0; i < cnt; i++) {
+      for (i = 0; i < cnt && remaining > 0; i++) {
          queue = (struct ArgusQueueStruct *)ArgusPopQueue (model->ArgusTimeOutQueues, ARGUS_LOCK);
-         ArgusProcessQueueTimeout (model, queue);
+         remaining -= ArgusProcessQueueTimeout(model, queue, remaining, 0);
          ArgusAddToQueue (model->ArgusTimeOutQueues, &queue->qhdr, ARGUS_LOCK);
       }
+      if (remaining == 0)
+         model->ArgusUpdateTimer = model->ArgusGlobalTime;
    }
 
 #ifdef ARGUSDEBUG
@@ -494,8 +559,8 @@ ArgusQueueManager(void *param)
 }
 
 
-void
-ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStruct *queue)
+static int
+ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStruct *queue, int budget, int draining)
 {
    struct ArgusFlowStruct *last = NULL;
    int done = 0, count = 0;
@@ -504,14 +569,14 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
 #if defined(ARGUS_THREADS)
    pthread_mutex_lock(&queue->lock);
 #endif
-   while ((!done)) {
+   while (!done && count < budget) {
       if (queue->start != NULL) {
          if ((last = (struct ArgusFlowStruct *) queue->start->prv) != NULL) {
             struct timeval *now;
             now = &model->ArgusGlobalTime;
 
             if (queue == model->ArgusStatusQueue) {
-               if (ArgusCheckTimeout(model, &last->qhdr.qtime, now, getArgusFarReportInterval(model))) {
+               if (draining || ArgusCheckTimeout(model, &last->qhdr.qtime, now, getArgusFarReportInterval(model))) {
                   struct ArgusFlowStruct *frag;
 
                   count++;
@@ -535,7 +600,7 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
                      ArgusSendFlowRecord (model, last, last->status);
                   }
 
-                  if (last->timeout > 0) {
+                  if (!draining && last->timeout > 0) {
                      /* F-1 fix: ArgusTimeOutQueue[] has ARGUSTIMEOUTQS elements, valid indices
                       * 0..ARGUSTIMEOUTQS-1. Clamping to ARGUSTIMEOUTQS itself is an off-by-one --
                       * that value is one past the end of the array. */
@@ -563,8 +628,12 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
                timeout.tv_sec = queue->timeout;
 
                if (ArgusCheckTimeout(model, &last->qhdr.qtime, now, &timeout)) {
+                  count++;
                   ArgusRemoveFromQueue(queue, &last->qhdr, ARGUS_NOLOCK);
-                  if (last->timeout == ARGUS_TCPTIMEOUT) {
+                  if (queue != model->ArgusFallowQueue && last->timeout == model->ArgusTCPTimeout &&
+                      (last->canon.net.hdr.subtype == ARGUS_TCP_INIT ||
+                       last->canon.net.hdr.subtype == ARGUS_TCP_STATUS ||
+                       last->canon.net.hdr.subtype == ARGUS_TCP_PERF)) {
                      if (model->ArgusTCPFallowTimeout != 0) {
                         struct ArgusTCPObject *tcpExt = (struct ArgusTCPObject *)&last->canon.net.net_union.tcp;
                         unsigned int state = tcpExt->state;
@@ -577,13 +646,15 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
                   }
 
                   if (tcpFallow) {
-                     if (model->ArgusTimeOutQueue[last->timeout] == NULL) {
-                        model->ArgusTimeOutQueue[last->timeout] = ArgusNewQueue();
-                        model->ArgusTimeOutQueue[last->timeout]->timeout = last->timeout;
-                        ArgusPushQueue(model->ArgusTimeOutQueues, &model->ArgusTimeOutQueue[last->timeout]->qhdr, ARGUS_LOCK);
-                        model->ArgusFallowQueue = model->ArgusTimeOutQueue[last->timeout];
+                     /* Equal durations must never re-lock the current
+                      * queue or mix fallow TCP with unrelated protocols. */
+                     if (!model->ArgusFallowQueue) {
+                        struct ArgusQueueStruct *fallow = ArgusNewQueue();
+                        fallow->timeout = last->timeout;
+                        ArgusPushQueue(model->ArgusTimeOutQueues, &fallow->qhdr, ARGUS_LOCK);
+                        model->ArgusFallowQueue = fallow;
                      }
-                     ArgusPushQueue(model->ArgusTimeOutQueue[last->timeout], &last->qhdr, ARGUS_LOCK);
+                     ArgusPushQueue(model->ArgusFallowQueue, &last->qhdr, ARGUS_LOCK);
                   } else 
                      ArgusDeleteObject(last);
 
@@ -605,6 +676,7 @@ ArgusProcessQueueTimeout (struct ArgusModelerStruct *model, struct ArgusQueueStr
 #ifdef ARGUSDEBUG
    ArgusDebug (8, "ArgusProcessQueueTimeout(%p, %p) timeout %d, remaining %d records\n", model, queue, count, queue->count);
 #endif 
+   return count;
 }
 
 void ArgusModelerStats(struct ArgusModelerStruct *);
@@ -758,7 +830,16 @@ int ArgusProcessPPPoEHdr (struct ArgusModelerStruct *, char *, int);
 int ArgusProcessLLCHdr (struct ArgusModelerStruct *, char *, int);
 int ArgusProcess80211Hdr (struct ArgusModelerStruct *, char *, int);
 int ArgusProcessUDToEHdr (struct ArgusModelerStruct *, char *, int);
+static void ArgusParsePrpSupervision(struct ArgusModelerStruct *, const unsigned char *);
 
+
+static inline void
+ArgusMatchIPv6NextHeader(struct ArgusModelerStruct *model, unsigned char nxt)
+{
+   /* Protocol slot zero selects IPv4; in IPv6 zero means Hop-by-Hop Options. */
+   if (ArgusDumpTask->ppc && nxt != IPPROTO_HOPOPTS && ArgusDumpTask->ppc[nxt])
+      model->ArgusMatchProtocol++;
+}
 
 int
 ArgusProcessPacketHdrs (struct ArgusModelerStruct *model, char *p, int length, int type)
@@ -798,7 +879,10 @@ ArgusProcessPacketHdrs (struct ArgusModelerStruct *model, char *p, int length, i
             model->ArgusThisUpHdr = (void *)p;
          break;
 
-      case ETHERTYPE_8021Q: {
+       case ETHERTYPE_8021Q:
+       case 0x88A8:             /* IEEE 802.1ad provider bridging */
+       case ETHERTYPE_VMAN:
+       case 0x9200: {
          model->ArgusThisNetworkFlowType = type;
 
          /* Bug found during Tier 1b verification (same root-cause class as F-9/
@@ -881,11 +965,16 @@ ArgusProcessPacketHdrs (struct ArgusModelerStruct *model, char *p, int length, i
             if (ArgusDumpTask->ppc && (ArgusDumpTask->ppc[0] == 1))
                model->ArgusMatchProtocol++;
 
-            if ((ip->ip_len == 0) || (ntohs(ip->ip_len) >= 20)) {
+            int fragment = ntohs(ip->ip_off) & (IP_MF | 0x1fff);
+            if (fragment || (ip->ip_len == 0) || (ntohs(ip->ip_len) >= 20)) {
                model->ArgusThisIpHdr = (void *)ip;
 
                if (ArgusDumpTask->ppc && (ArgusDumpTask->ppc[ip->ip_p] == 1))
                   model->ArgusMatchProtocol++;
+
+               /* Noninitial fragments have no tunnel header at offset zero. */
+               if ((fragment & 0x1fff) || (fragment && !ArgusIPv4FragmentLength(ip, length)))
+                  break;
 
                switch (ip->ip_p) {
                   case IPPROTO_TTP: { /* Preparation for Juniper TTP */
@@ -930,6 +1019,8 @@ ArgusProcessPacketHdrs (struct ArgusModelerStruct *model, char *p, int length, i
          model->ArgusThisNetworkFlowType = type;
          model->ArgusThisIpHdr = (void *)p;
 
+         ArgusMatchIPv6NextHeader(model, ipv6->ip6_nxt);
+
          switch (ipv6->ip6_nxt) {
             case IPPROTO_IPIP: {                         // IPNIP
                model->ArgusThisUpHdr  += sizeof(*ipv6);
@@ -963,14 +1054,24 @@ ArgusProcessPacketHdrs (struct ArgusModelerStruct *model, char *p, int length, i
          break;
       }
 
-      case ETHERTYPE_ARP:
-      case ETHERTYPE_REVARP: {
-         model->ArgusThisNetworkFlowType = type;
-         retn = 0;
-         break;
-      }
+       case ETHERTYPE_ARP:
+       case ETHERTYPE_REVARP: {
+           model->ArgusThisNetworkFlowType = type;
+           retn = 0;
+           break;
+       }
 
-      default:
+       case ETHERTYPE_PRP:
+          /* EtherType 0x88fb is supervision at this point: an RCT can only
+           * occur at the already-classified Ethernet tail.  Leave
+           * ArgusThisUpHdr at the supervision body so -C captures that body
+           * through the normal User Data DSR path. */
+          model->ArgusThisNetworkFlowType = type;
+          ArgusParsePrpSupervision(model, (const unsigned char *)p);
+          retn = 0;
+          break;
+
+       default:
          model->ArgusThisUpHdr = (void *)p;
          retn = 0;
          break;
@@ -1073,44 +1174,65 @@ ArgusInitTunnelPortNumbers (void)
    }
 }
 
+/* Bound the outer datagram before handing its payload to a tunnel decoder. */
+static int
+ArgusTunnelIPHeaderLength(struct ArgusModelerStruct *model, struct ip *ip, int *wire, int *captured)
+{
+   int hlen, iplen;
+   *captured = ArgusAvailableBytes(model, (unsigned char *)ip);
+   if (*captured < (int)sizeof(*ip))
+      return 0;
+   if (ip->ip_v == 4) {
+      model->ArgusThisNetworkFlowType = ETHERTYPE_IP;
+      hlen = ip->ip_hl << 2;
+      if (hlen < (int)sizeof(*ip))
+         return 0;
+      iplen = ntohs(ip->ip_len);
+      if (!iplen)
+         iplen = *wire;
+   } else {
+      struct ip6_hdr *ipv6 = (struct ip6_hdr *) ip;
+      if (ip->ip_v != 6 || *captured < (int)sizeof(*ipv6))
+         return 0;
+      model->ArgusThisNetworkFlowType = ETHERTYPE_IPV6;
+      hlen = sizeof(*ipv6);
+      iplen = hlen + ntohs(ipv6->ip6_plen);
+   }
+   if (*wire > model->ArgusThisLength)
+      *wire = model->ArgusThisLength;
+   if (*wire > iplen)
+      *wire = iplen;
+   if (*captured > *wire)
+      *captured = *wire;
+   return *captured >= hlen ? hlen : 0;
+}
+
 unsigned short
 ArgusProcessUdpHdr (struct ArgusModelerStruct *model, struct ip *ip, int length)
 {
-   int retn = 0, pass = 0, hlen = 0;
+   struct udphdr *up;
+   unsigned short (*parse)(struct ArgusModelerStruct *, void *);
+   int retn, udplen, captured, iplen = length;
+   int hlen = ArgusTunnelIPHeaderLength(model, ip, &iplen, &captured);
+   if (!hlen || captured - hlen < (int)sizeof(*up))
+      return 0;
+   up = (struct udphdr *)((unsigned char *)ip + hlen);
+   parse = ArgusTransportParseRoutines[ntohs(up->uh_dport)];
+   if (!parse)
+      parse = ArgusTransportParseRoutines[ntohs(up->uh_sport)];
+   udplen = ntohs(up->uh_ulen);
+   if (!parse || udplen < (int)sizeof(*up))
+      return 0;
 
-   if (ip->ip_v == 4) {
-      model->ArgusThisNetworkFlowType = ETHERTYPE_IP;
-      pass = STRUCTCAPTURED(model,*ip);
-      hlen = ip->ip_hl << 2;
-   } else {
-      struct ip6_hdr *ipv6 = (struct ip6_hdr *) ip;
-      model->ArgusThisNetworkFlowType = ETHERTYPE_IPV6;
-      pass = STRUCTCAPTURED(model,*ipv6);
-      hlen = sizeof(*ipv6);
-   }
-
-   if (pass) {
-      char *bp = ((char *)ip + hlen);
-      struct udphdr *up = (struct udphdr *) bp;
-
-      if (STRUCTCAPTURED(model, *up)) {
-         unsigned short dport, sport;
-
-         sport = ntohs(up->uh_sport);
-         dport = ntohs(up->uh_dport);
-
-         if ((ArgusTransportParseRoutines[sport] != NULL) || (ArgusTransportParseRoutines[dport] != NULL)) {
-            if (ArgusTransportParseRoutines[dport] != NULL) 
-               retn = ArgusTransportParseRoutines[dport](model, up + 1);
-	    else
-               retn = ArgusTransportParseRoutines[sport](model, up + 1);
-#ifdef ARGUSDEBUG
-            if (retn < 0)
-               ArgusDebug (4, "ArgusTransportParseRoutines(%p, %p, %d) error %d\n", model, ip, length, retn);
-#endif 
-         }
-      }
-   }
+   /* All inner decoders inherit the enclosing IP and UDP bounds. */
+   if (iplen > hlen + udplen)
+      iplen = hlen + udplen;
+   model->ArgusThisLength = iplen;
+   if (captured > iplen)
+      captured = iplen;
+   model->ArgusSnapLength = captured;
+   model->ArgusThisSnapEnd = (unsigned char *)ip + captured;
+   retn = parse(model, up + 1);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (8, "ArgusProcessUdpHdr(%p, %p, %d) returning 0x%x\n", model, ip, length, retn);
@@ -1122,27 +1244,523 @@ ArgusProcessUdpHdr (struct ArgusModelerStruct *model, struct ip *ip, int length)
 extern unsigned short ArgusParseGre (struct ArgusModelerStruct *, struct ip *, int);
 extern unsigned short ArgusParseGeneve (struct ArgusModelerStruct *, void *);
 
+static void
+ArgusResetPrpPacketState(struct ArgusModelerStruct *model)
+{
+   if (model != NULL)
+      memset(&model->ArgusThisPrp, 0, sizeof(model->ArgusThisPrp));
+}
+
+
+static void
+ArgusResetPrpRctPacketState(struct ArgusModelerStruct *model)
+{
+   if (model != NULL)
+      memset(&model->ArgusThisPrp.rct, 0, sizeof(model->ArgusThisPrp.rct));
+}
+
+
+static int
+ArgusPrpVlanEtherType(unsigned short type)
+{
+   return ((type == ETHERTYPE_8021Q) ||
+           (type == 0x88A8) ||       /* IEEE 802.1ad provider bridging */
+           (type == ETHERTYPE_VMAN) ||
+           (type == 0x9200));
+}
+
+
+static int
+ArgusPrpVlanLength(const unsigned char *frame, unsigned int frame_len,
+                   unsigned int *vlan_len)
+{
+   unsigned int offset = ETHER_HDRLEN;
+   unsigned short type;
+
+   if ((frame == NULL) || (frame_len < ETHER_HDRLEN) || (vlan_len == NULL))
+      return (0);
+
+   type = EXTRACT_16BITS(frame + 12);
+   while (ArgusPrpVlanEtherType(type)) {
+      if ((frame_len - offset) < 4)
+         return (0);
+      type = EXTRACT_16BITS(frame + offset + 2);
+      offset += 4;
+   }
+
+   *vlan_len = offset - ETHER_HDRLEN;
+   return (1);
+}
+
+
+/*
+ * Return 0 when this position has no PRP-1 suffix, 1 for a malformed PRP
+ * candidate, and 2 for a fully validated PRP-1 RCT.
+ */
+static int
+ArgusPrpReadRct(const unsigned char *rct, unsigned int expected_lsdu,
+                 struct ArgusPrpRctPacketState *state)
+{
+   unsigned short lan_id_and_lsdu_size, lan_id;
+
+   if ((rct == NULL) || (state == NULL) ||
+       (EXTRACT_16BITS(rct + 4) != ETHERTYPE_PRP))
+      return (0);
+
+   memset(state, 0, sizeof(*state));
+   state->status = ARGUS_PRP_RCT_INVALID;
+   lan_id_and_lsdu_size = EXTRACT_16BITS(rct + 2);
+   lan_id = (lan_id_and_lsdu_size & ARGUS_PRP_LAN_ID_MASK) >> 12;
+   state->lan_id = lan_id;
+
+   if (((lan_id == ARGUS_PRP_LAN_A_ID) || (lan_id == ARGUS_PRP_LAN_B_ID)) &&
+       ((lan_id_and_lsdu_size & ARGUS_PRP_LSDU_SIZE_MASK) == expected_lsdu)) {
+      state->status = ARGUS_PRP_RCT_VALID;
+      state->version = 1;
+      state->sequence = EXTRACT_16BITS(rct);
+      return (2);
+   }
+
+   return (1);
+}
+
+
+static int ArgusPrpBytesAreZero(const unsigned char *, unsigned int);
+
+/* Return the independently known payload extent. Never fall back to the
+ * opaque-frame heuristic for a malformed header of a recognized protocol. */
+static int
+ArgusPrp0Payload(unsigned int type, const unsigned char *p, unsigned int n,
+                 unsigned int *used, int heuristic)
+{
+   if (type == ETHERTYPE_IP) {
+      if (n < 20 || (p[0] >> 4) != 4 || (p[0] & 15) < 5)
+         return 0;
+      *used = EXTRACT_16BITS(p + 2);
+      return *used >= (p[0] & 15) * 4U && *used <= n;
+   } else if (type == ETHERTYPE_IPV6) {
+      if (n < 40 || (p[0] >> 4) != 6 || !EXTRACT_16BITS(p + 4))
+         return 0;
+      *used = 40U + EXTRACT_16BITS(p + 4);
+      return *used <= n;
+   } else if (type <= 1500) {
+      *used = type;
+      return *used <= n;
+   } else if (type == ETHERTYPE_PRP) {
+      unsigned int pos;
+      if (n < 4 || (EXTRACT_16BITS(p) & 0xfff) != 0 ||
+          (p[2] != ARGUS_PRP_SUPERVISION_NODE_ACCEPT && p[2] != ARGUS_PRP_SUPERVISION_NODE_DISCARD) ||
+          (p[3] != 6 && p[3] != 12))
+         return 0;
+      pos = 4U + p[3];
+      if (pos + 2 <= n && (p[pos] == ARGUS_PRP_SUPERVISION_TLV_REDBOX ||
+                            p[pos] == ARGUS_PRP_SUPERVISION_TLV_VDAN) && p[pos+1] == 6)
+         pos += 8;
+      *used = pos;
+      return pos <= n;
+   }
+   *used = 0;
+   return heuristic;
+}
+
+/* A suffixless four-byte trailer must lie outside the advertised payload.
+ * Only allow intervening/following padding on minimum-sized frames. A
+ * placement supported by two FCS interpretations counts just once. */
+static void
+ArgusParsePrp0(struct ArgusModelerStruct *model, const unsigned char *frame,
+               unsigned int len, unsigned int vlan)
+{
+   unsigned int start = ETHER_HDRLEN + vlan, used, fcs, found = 0;
+   const unsigned char *p = frame + start;
+   if (!ArgusPrp0Payload(EXTRACT_16BITS(p-2), p, len-start, &used, model->ArgusPrp0Heuristic))
+      return;
+   for (fcs = 0; fcs <= 4; fcs += 4) {
+      unsigned int end = len-fcs, pos;
+      if (end < start + used + 4)
+         continue;
+      for (pos = (used && end <= 60+vlan) ? start+used : end-4; pos <= end-4; pos++) {
+         unsigned int word = EXTRACT_16BITS(frame+pos+2);
+         unsigned int lan = word >> 12;
+         if ((lan != ARGUS_PRP_LAN_A_ID && lan != ARGUS_PRP_LAN_B_ID) ||
+             (word & 0xfff) != pos+4-start)
+            continue;
+         if (used && pos != start+used &&
+             (end > 60+vlan || !ArgusPrpBytesAreZero(p+used, pos-start-used)))
+            continue;
+         if (!ArgusPrpBytesAreZero(frame+pos+4, end-pos-4))
+            continue;
+         if (found && found != pos)
+            return;
+         found = pos;
+      }
+   }
+   if (found) {
+      struct ArgusPrpRctPacketState *s = &model->ArgusThisPrp.rct;
+      s->offset = found;
+      s->sequence = EXTRACT_16BITS(frame+found);
+      s->lan_id = frame[found+2] >> 4;
+      s->status = ARGUS_PRP_RCT_VALID;
+   }
+}
+
+/*
+ * PRP-1's LSDU size includes the RCT and excludes the Ethernet header, VLAN
+ * headers, and (when present) FCS.  A capture has no explicit FCS indicator,
+ * so accept a normal tail or a separately validated RCT-before-FCS tail, but
+ * reject a frame that satisfies both interpretations.
+ */
+static void
+ArgusParsePrpRct(struct ArgusModelerStruct *model, struct ether_header *ep,
+                  int length)
+{
+   const unsigned char *frame, *rct;
+   unsigned int frame_len, capture_len, vlan_len;
+   unsigned int expected_lsdu;
+   int normal = 0, with_fcs = 0;
+   struct ArgusPrpRctPacketState normal_state, fcs_state;
+
+   ArgusResetPrpRctPacketState(model);
+
+   if ((model == NULL) || (ep == NULL) || (length <= 0) ||
+       (model->ArgusThisSnapEnd == NULL))
+      return;
+
+   frame = (const unsigned char *)ep;
+   if ((unsigned char *)frame > model->ArgusThisSnapEnd)
+      return;
+
+   capture_len = (unsigned int)(model->ArgusThisSnapEnd - (unsigned char *)frame);
+   frame_len = (unsigned int)length;
+
+   /* Keep the original synthetic-or-physical Ethernet extent so the
+    * supervision parser can distinguish a truncated capture from a malformed
+    * TLV even after the regular dispatcher has advanced ArgusThisUpHdr. */
+   model->ArgusThisPrp.rct.frame_length = frame_len;
+
+   if ((frame_len > capture_len) || (frame_len < (ETHER_HDRLEN + ARGUS_PRP_RCT_LEN)))
+      return;
+
+   if (!ArgusPrpVlanLength(frame, frame_len, &vlan_len))
+      return;
+
+   /* VLAN tags are part of the Ethernet framing, not the LSDU.  Do not let
+    * a short tagged frame make the candidate RCT overlap its VLAN headers. */
+   if (frame_len < (ETHER_HDRLEN + vlan_len + ARGUS_PRP_RCT_LEN))
+      return;
+
+   memset(&normal_state, 0, sizeof(normal_state));
+   memset(&fcs_state, 0, sizeof(fcs_state));
+
+   expected_lsdu = frame_len - ETHER_HDRLEN - vlan_len;
+   rct = frame + frame_len - ARGUS_PRP_RCT_LEN;
+   normal = ArgusPrpReadRct(rct, expected_lsdu, &normal_state);
+
+   if (frame_len >= (ETHER_HDRLEN + vlan_len + ARGUS_PRP_RCT_LEN + ARGUS_PRP_FCS_LEN)) {
+      expected_lsdu = frame_len - ARGUS_PRP_FCS_LEN - ETHER_HDRLEN - vlan_len;
+      rct = frame + frame_len - ARGUS_PRP_FCS_LEN - ARGUS_PRP_RCT_LEN;
+      with_fcs = ArgusPrpReadRct(rct, expected_lsdu, &fcs_state);
+   }
+
+   if ((normal == 2) && (with_fcs == 2)) {
+      /* Do not guess whether four trailing bytes are FCS or payload. */
+      ArgusResetPrpRctPacketState(model);
+   } else if (normal == 2) {
+      model->ArgusThisPrp.rct = normal_state;
+      model->ArgusThisPrp.rct.offset = frame_len - ARGUS_PRP_RCT_LEN;
+   } else if (with_fcs == 2) {
+      model->ArgusThisPrp.rct = fcs_state;
+      model->ArgusThisPrp.rct.offset = frame_len - ARGUS_PRP_FCS_LEN - ARGUS_PRP_RCT_LEN;
+   } else {
+      ArgusParsePrp0(model, frame, frame_len, vlan_len);
+      if (model->ArgusThisPrp.rct.status != ARGUS_PRP_RCT_VALID) {
+         if (normal == 1)
+            model->ArgusThisPrp.rct = normal_state;
+         else if (with_fcs == 1)
+            model->ArgusThisPrp.rct = fcs_state;
+      }
+   }
+
+   model->ArgusThisPrp.rct.frame_length = frame_len;
+}
+
+
+static int
+ArgusPrpBytesAreZero(const unsigned char *ptr, unsigned int length)
+{
+   unsigned int i;
+
+   for (i = 0; i < length; i++)
+      if (ptr[i] != 0)
+         return (0);
+
+   return (1);
+}
+
+
+static void
+ArgusPrpSetClaim(struct ArgusPrpSupervisionPacketState *state,
+                 unsigned char *target, unsigned int flag,
+                 const unsigned char *value)
+{
+   if (!(state->flags & flag)) {
+      bcopy(value, target, 6);
+      state->flags |= flag;
+   } else if (bcmp(target, value, 6)) {
+      state->flags |= ARGUS_PRP_SUPERVISION_CLAIM_CONFLICT;
+   }
+}
+
+
+static void
+ArgusPrpSetMalformedSupervision(struct ArgusPrpSupervisionPacketState *state)
+{
+   state->flags |= ARGUS_PRP_SUPERVISION_MALFORMED;
+   state->flags &= ~ARGUS_PRP_SUPERVISION_VALID;
+   state->status = ARGUS_PRP_SUPERVISION_PARSE_INVALID;
+}
+
+
+static void
+ArgusPrpSetShortSupervision(struct ArgusPrpSupervisionPacketState *state,
+                            unsigned int visible_end,
+                            unsigned int logical_end)
+{
+   if (visible_end < logical_end)
+      state->flags |= ARGUS_PRP_SUPERVISION_TRUNCATED;
+   else
+      state->flags |= ARGUS_PRP_SUPERVISION_MALFORMED;
+   state->flags &= ~ARGUS_PRP_SUPERVISION_VALID;
+   state->status = ARGUS_PRP_SUPERVISION_PARSE_INVALID;
+}
+
+
+/*
+ * Decode an EtherType 0x88fb supervision payload.  The regular Ethernet
+ * parser has already classified a trailing RCT independently.  When that RCT
+ * was fully validated, it supplies a hard end-of-supervision boundary so its
+ * sequence and bytes can never be interpreted as TLVs.
+ */
+static void
+ArgusParsePrpSupervision(struct ArgusModelerStruct *model,
+                         const unsigned char *payload)
+{
+   struct ArgusPrpSupervisionPacketState *state;
+   const unsigned char *frame;
+   unsigned int capture_len, frame_len, visible_end, logical_end;
+   unsigned int start, end, offset;
+
+   if (model == NULL)
+      return;
+
+   state = &model->ArgusThisPrp.supervision;
+   memset(state, 0, sizeof(*state));
+   state->status = ARGUS_PRP_SUPERVISION_PARSE_INVALID;
+   state->flags = ARGUS_PRP_SUPERVISION_PRESENT;
+
+   if (model->ArgusThisEpHdr != NULL) {
+      ArgusPrpSetClaim(state, state->reporter,
+                       ARGUS_PRP_SUPERVISION_REPORTER,
+                       (const unsigned char *)model->ArgusThisEpHdr->ether_shost);
+   }
+
+   if ((model->ArgusThisEpHdr == NULL) || (payload == NULL) ||
+       (model->ArgusThisSnapEnd == NULL)) {
+      state->flags |= ARGUS_PRP_SUPERVISION_TRUNCATED;
+      return;
+   }
+
+   frame = (const unsigned char *)model->ArgusThisEpHdr;
+   if (((unsigned char *)frame > model->ArgusThisSnapEnd) ||
+       (payload < frame) || (payload > model->ArgusThisSnapEnd)) {
+      state->flags |= ARGUS_PRP_SUPERVISION_TRUNCATED;
+      return;
+   }
+
+   capture_len = (unsigned int)(model->ArgusThisSnapEnd - (unsigned char *)frame);
+   frame_len = model->ArgusThisPrp.rct.frame_length;
+   start = (unsigned int)(payload - frame);
+   if ((frame_len == 0) || (start > frame_len) || (start > capture_len)) {
+      state->flags |= ARGUS_PRP_SUPERVISION_TRUNCATED;
+      return;
+   }
+
+   visible_end = (frame_len < capture_len) ? frame_len : capture_len;
+   logical_end = frame_len;
+   end = visible_end;
+
+   /* A short capture remains a short observation even when the fields that
+    * happened to be captured form complete TLVs. */
+   if (visible_end < logical_end)
+      state->flags |= ARGUS_PRP_SUPERVISION_TRUNCATED;
+
+   if ((model->ArgusThisPrp.rct.status == ARGUS_PRP_RCT_VALID) &&
+       (model->ArgusThisPrp.rct.offset >= start) &&
+       (model->ArgusThisPrp.rct.offset <= visible_end)) {
+      end = model->ArgusThisPrp.rct.offset;
+      logical_end = end;
+   }
+
+   if (end < start) {
+      ArgusPrpSetShortSupervision(state, end, logical_end);
+      return;
+   }
+
+   offset = start;
+   if ((end - offset) < 2) {
+      ArgusPrpSetShortSupervision(state, end, logical_end);
+      return;
+   }
+
+   {
+      unsigned short path_version = EXTRACT_16BITS(frame + offset);
+
+      state->path = (path_version >> 12) & 0x0F;
+      state->version = path_version & 0x0FFF;
+      if (!(state->flags & (ARGUS_PRP_SUPERVISION_MALFORMED |
+                            ARGUS_PRP_SUPERVISION_TRUNCATED))) {
+         state->flags |= ARGUS_PRP_SUPERVISION_VALID;
+         state->status = ARGUS_PRP_SUPERVISION_PARSE_VALID;
+      }
+      offset += 2;
+   }
+
+   if (state->version > 0) {
+      if ((end - offset) < 2) {
+         ArgusPrpSetShortSupervision(state, end, logical_end);
+         return;
+      }
+      state->sequence = EXTRACT_16BITS(frame + offset);
+      state->flags |= ARGUS_PRP_SUPERVISION_HAS_SEQUENCE;
+      offset += 2;
+   }
+
+   while (offset < end) {
+      unsigned int remaining = end - offset;
+      unsigned char type, length;
+      const unsigned char *value;
+
+      /* Zero-filled Ethernet padding may leave an odd byte after a complete
+       * TLV.  It is not a malformed TLV list. */
+      if (remaining < 2) {
+         if (ArgusPrpBytesAreZero(frame + offset, remaining))
+            state->flags |= ARGUS_PRP_SUPERVISION_PADDING;
+         else
+            ArgusPrpSetShortSupervision(state, end, logical_end);
+         break;
+      }
+
+      type = frame[offset++];
+      length = frame[offset++];
+
+      if ((type == ARGUS_PRP_SUPERVISION_TLV_EOT) && (length == 0)) {
+         state->flags |= ARGUS_PRP_SUPERVISION_EOT;
+         if (offset < end)
+            state->flags |= ARGUS_PRP_SUPERVISION_PADDING;
+         break;
+      }
+
+      if (length > (end - offset)) {
+         ArgusPrpSetShortSupervision(state, end, logical_end);
+         break;
+      }
+
+      value = frame + offset;
+      switch (type) {
+         case ARGUS_PRP_SUPERVISION_NODE_DISCARD:
+         case ARGUS_PRP_SUPERVISION_NODE_ACCEPT:
+            if ((length != 6) && (length != 12)) {
+               ArgusPrpSetMalformedSupervision(state);
+            } else {
+               if (state->node_mode == 0)
+                  state->node_mode = type;
+               else if (state->node_mode != type)
+                  state->flags |= ARGUS_PRP_SUPERVISION_CLAIM_CONFLICT;
+
+               ArgusPrpSetClaim(state, state->node_a,
+                                ARGUS_PRP_SUPERVISION_NODE_A, value);
+               if (length == 12)
+                  ArgusPrpSetClaim(state, state->node_b,
+                                   ARGUS_PRP_SUPERVISION_NODE_B, value + 6);
+            }
+            break;
+
+         case ARGUS_PRP_SUPERVISION_TLV_REDBOX:
+            if (length != 6)
+               ArgusPrpSetMalformedSupervision(state);
+            else
+               ArgusPrpSetClaim(state, state->redbox,
+                                ARGUS_PRP_SUPERVISION_REDBOX, value);
+            break;
+
+         case ARGUS_PRP_SUPERVISION_TLV_VDAN:
+            if (length != 6)
+               ArgusPrpSetMalformedSupervision(state);
+            else
+               ArgusPrpSetClaim(state, state->vdan,
+                                ARGUS_PRP_SUPERVISION_VDAN, value);
+            break;
+
+         case ARGUS_PRP_SUPERVISION_TLV_EOT:
+            /* EOT is specifically type 0 / length 0. */
+            ArgusPrpSetMalformedSupervision(state);
+            break;
+
+         default:
+            /* Unknown, bounded TLVs are intentionally skipped. */
+            break;
+      }
+
+      offset += length;
+
+      /* PRP-0 has no sequence number.  A RedBox or VDAN announcement ends
+       * its TLV data, but a two-address node announcement can be followed by
+       * a RedBox/VDAN TLV.  Only treat the remaining bytes after a node as
+       * padding when they are actually all zero, so a valid follow-on claim
+       * is not hidden by an early stop. */
+      if ((state->version == 0) &&
+          ((type == ARGUS_PRP_SUPERVISION_TLV_REDBOX) ||
+           (type == ARGUS_PRP_SUPERVISION_TLV_VDAN)) && (length == 6)) {
+         if (offset < end)
+            state->flags |= ARGUS_PRP_SUPERVISION_PADDING;
+         break;
+      }
+
+      if ((state->version == 0) &&
+          (((type == ARGUS_PRP_SUPERVISION_NODE_DISCARD) ||
+            (type == ARGUS_PRP_SUPERVISION_NODE_ACCEPT)) && (length == 12)) &&
+          (offset < end) && ArgusPrpBytesAreZero(frame + offset, end - offset)) {
+         if ((end - offset) >= 2) {
+            state->flags |= ARGUS_PRP_SUPERVISION_EOT;
+            offset += 2;
+         }
+         if (offset < end)
+            state->flags |= ARGUS_PRP_SUPERVISION_PADDING;
+         break;
+      }
+   }
+}
+
 int
 ArgusProcessGreHdr (struct ArgusModelerStruct *model, struct ip *ip, int length)
 {
-   int retn = 0, hlen = ip->ip_hl << 2;
-   char *bp = ((char *)ip + hlen);
-      
-   if (BYTESCAPTURED(model, *bp, 4)) {
-      switch (model->ArgusThisNetworkFlowType & 0xFFFF) {
-         case ETHERTYPE_IP: {
-            ArgusCreateIPv4Flow (model, (struct ip *)model->ArgusThisIpHdr);
-            bcopy(model->ArgusThisFlow, model->ArgusThisGre->tflow, sizeof(*model->ArgusThisFlow));
-            break;
-         }
-         case ETHERTYPE_IPV6: {
-            ArgusCreateIPv6Flow (model, (struct ip6_hdr *)model->ArgusThisIpHdr);
-            bcopy(model->ArgusThisFlow, model->ArgusThisGre->tflow, sizeof(*model->ArgusThisFlow));
-            break;
-         }
-      }
-
-      retn = ArgusParseGre(model, ip, length);
+   int retn, captured, iplen = length;
+   int hlen = ArgusTunnelIPHeaderLength(model, ip, &iplen, &captured);
+   if (!hlen || captured - hlen < 4)
+      return 0;
+   model->ArgusThisSnapEnd = (unsigned char *)ip + captured;
+   if (ip->ip_v == 4)
+      ArgusCreateIPv4Flow(model, ip);
+   else if (!ArgusCreateIPv6Flow(model, (struct ip6_hdr *)ip))
+      return 0;
+   bcopy(model->ArgusThisFlow, model->ArgusThisGre->tflow, sizeof(*model->ArgusThisFlow));
+   model->ArgusThisUpHdr = (unsigned char *)ip + hlen;
+   model->ArgusThisLength = iplen - hlen;
+   model->ArgusSnapLength = captured - hlen;
+   retn = ArgusParseGre(model, ip, length);
+   if (!retn) {
+      model->ArgusThisUpHdr = (unsigned char *)ip;
+      model->ArgusThisLength = iplen;
+      model->ArgusSnapLength = captured;
    }
 
 #ifdef ARGUSDEBUG
@@ -1163,8 +1781,12 @@ ArgusProcessEtherHdr (struct ArgusModelerStruct *model, struct ether_header *ep,
    /* Several real dispatch call sites (ArgusSource.c) do not consistently verify
     * length >= sizeof(struct ether_header) before calling this function -- confirm here,
     * defensively, before reading ep->ether_type below. */
+   ArgusResetPrpPacketState(model);
+
    if (!STRUCTCAPTURED(model, *ep))
       return (retn);
+
+   ArgusParsePrpRct(model, ep, length);
 
    length -= len;
    model->ArgusThisEpHdr           = ep;
@@ -1629,6 +2251,70 @@ ArgusProcessUDToEHdr (struct ArgusModelerStruct *model, char *p, int length)
 }
 
 
+/* Anchor the capture timeline to one monotonic clock reading per model.
+ * Processing time and oversleep count toward subsequent packet deadlines.
+ * The capture time may alias ArgusGlobalTime, which advances during gaps. */
+static void
+ArgusPaceReplay(struct ArgusModelerStruct *model, const struct timeval *tvp)
+{
+   if (!tvp || !model->ArgusSrc->ArgusReadingOffLine)
+      return;
+
+   const double speed = getArgusRealTime(model->ArgusSrc);
+   if (speed <= 0 || !isfinite(speed))
+      return;
+
+#if defined(ARGUS_NANOSECONDS)
+   const int64_t ticks_per_sec = 1000000000;
+#else
+   const int64_t ticks_per_sec = 1000000;
+#endif
+   const double ticks_per_ns = speed * ticks_per_sec / 1e9;
+   const struct timeval packet = *tvp;
+   const int64_t target = model->ArgusReplayStartNs ?
+                          ArgusTimeDiff(&model->ArgusReplayOrigin, &packet) : 0;
+
+   while (!ArgusShutDownFlag) {
+      struct timespec now;
+      if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+         ArgusLog(LOG_ERR, "ArgusPaceReplay: clock_gettime: %s", strerror(errno));
+         break;
+      }
+      int64_t ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+      if (!model->ArgusReplayStartNs) {
+         model->ArgusReplayOrigin = packet;
+         model->ArgusReplayStartNs = ns;
+         break;
+      }
+
+      double elapsed = (ns - model->ArgusReplayStartNs) * ticks_per_ns;
+      if (elapsed >= target)
+         break;
+
+      /* Service status/expiry queues and check shutdown during long gaps. */
+      int64_t ticks = (int64_t)elapsed;
+      int64_t fraction = model->ArgusReplayOrigin.tv_usec + ticks % ticks_per_sec;
+      model->ArgusGlobalTime.tv_sec = model->ArgusReplayOrigin.tv_sec +
+                                      ticks / ticks_per_sec + fraction / ticks_per_sec;
+      model->ArgusGlobalTime.tv_usec = fraction % ticks_per_sec;
+      if (ArgusUpdateTime(model)) {
+         ArgusQueueManager(model);
+         ArgusModelerStats(model);
+#if !defined(ARGUS_THREADS)
+         ArgusOutputProcess(ArgusOutputTask);
+#endif
+      }
+
+      double remaining = (target - elapsed) / ticks_per_ns;
+      struct timespec pause = {0, (long)ceil(fmin(remaining, 100000000.0))};
+      if (nanosleep(&pause, NULL) < 0 && errno != EINTR) {
+         ArgusLog(LOG_ERR, "ArgusPaceReplay: nanosleep: %s", strerror(errno));
+         break;
+      }
+   }
+   model->ArgusGlobalTime = packet;
+}
+
 int ArgusProcessLcpPacket (struct ArgusSourceStruct *, struct lcp_hdr *, int, struct timeval *);
 
 int
@@ -1640,6 +2326,10 @@ ArgusProcessLcpPacket (struct ArgusSourceStruct *src, struct lcp_hdr *lcp, int l
    int retn = 0, status = 0;
 
    model->ArgusTotalPacket++;
+   ArgusPaceReplay(model, tvp);
+   ArgusResetPrpPacketState(model);
+   model->ArgusThisPacket = (unsigned char *)lcp;
+   model->ArgusThisEncapsLength = 0;
    model->state &= ~ARGUS_DIRECTION;
 
    if (!(length) && !(tvp) && !(lcp))
@@ -1702,6 +2392,17 @@ ArgusProcessLcpPacket (struct ArgusSourceStruct *src, struct lcp_hdr *lcp, int l
 }
 
 
+/* Attached fragments stay on the parent's queue. Orphans follow the ordinary
+ * status/timeout queues, including when new observations arrive after a report. */
+static int
+ArgusOnParentFragmentQueue(const struct ArgusFlowStruct *flow)
+{
+   const struct ArgusNetworkStruct *net = &flow->canon.net;
+   if (net->hdr.subtype != ARGUS_NETWORK_SUBTYPE_FRAG || !net->net_union.frag.parent)
+      return 0;
+   return flow->qhdr.queue == &net->net_union.frag.parent->frag;
+}
+
 int
 ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct timeval *tvp, int type)
 {
@@ -1709,10 +2410,10 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
    struct ArgusSystemFlow *tflow = NULL;
    struct ArgusFlowStruct *flow = NULL;
    char *ptr = p;
-   float value;
    int retn = 0;
 
    model->ArgusTotalPacket++;
+   ArgusResetPrpPacketState(model);
 
    if (model->ArgusSrc->sNflag >= model->ArgusTotalPacket)
       return (retn);
@@ -1726,77 +2427,7 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
    model->ArgusThisPacket8021QEncaps = 0;
    model->ArgusInProtocol = 1;
 
-   if ((value = getArgusRealTime (model->ArgusSrc)) > 0) {
-      long long tdiff, rtdiff;
-      int tvalue;
-
-      gettimeofday(&model->ArgusNowTime, 0L);
-/*
-#ifdef ARGUSDEBUG
-      ArgusDebug (3, "ArgusProcessPacket: now %d.%06d global %d.%06d \n",
-                          model->ArgusNowTime.tv_sec, model->ArgusNowTime.tv_usec,
-                          model->ArgusGlobalTime.tv_sec, model->ArgusGlobalTime.tv_usec);
-#endif 
-*/
-      if (model->ArgusLastPacketTimer.tv_sec) {
-         tdiff  = ArgusTimeDiff (&model->ArgusLastPacketTimer, tvp);
-         rtdiff = ArgusTimeDiff (&model->ArgusAdjustedTimer, &model->ArgusNowTime);
-         tvalue = (int)(rtdiff * value);
-
-         if (tvalue > 0) {
-            struct timespec tsbuf, *ts = &tsbuf;
-            if (tvalue < 100000) {
-               ts->tv_sec  = 0;
-               ts->tv_nsec = tvalue * 1000;
-            } else {
-               ts->tv_sec  = 0;
-               ts->tv_nsec = 100000000;
-            }
-            nanosleep (ts, NULL);
-
-            while (((tdiff - tvalue) > 0) && !(ArgusShutDownFlag)) {
-#ifdef ARGUSDEBUG
-               ArgusDebug (8, "ArgusProcessPacket: stalling tdiff %lld  rtdiff %lld  tvalue %d\n", tdiff, rtdiff, tvalue);
-#endif 
-               model->ArgusGlobalTime = model->ArgusLastPacketTimer;
-
-               if (model->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) {
-                  model->ArgusGlobalTime.tv_sec  += (tvalue / 1000000000);
-                  model->ArgusGlobalTime.tv_usec += (tvalue % 1000000000);
-
-                  while (model->ArgusGlobalTime.tv_usec >= 1000000000) {
-                     model->ArgusGlobalTime.tv_sec++;
-                     model->ArgusGlobalTime.tv_usec -= 1000000000;
-                  }
-               } else {
-                  model->ArgusGlobalTime.tv_sec  += (tvalue / 1000000);
-                  model->ArgusGlobalTime.tv_usec += (tvalue % 1000000);
-
-                  while (model->ArgusGlobalTime.tv_usec >= 1000000) {
-                     model->ArgusGlobalTime.tv_sec++;
-                     model->ArgusGlobalTime.tv_usec -= 1000000;
-                  }
-               }
-
-               if (ArgusUpdateTime (model)) {
-                  ArgusQueueManager(model);
-                  ArgusModelerStats(model);
-#if !defined(ARGUS_THREADS)
-                  ArgusOutputProcess(ArgusOutputTask);
-#endif
-               }
-
-               gettimeofday(&model->ArgusNowTime, 0L);
-               rtdiff = ArgusTimeDiff (&model->ArgusAdjustedTimer, &model->ArgusNowTime);
-               tvalue = (long long)(rtdiff * value);
-            }
-         }
-      }
-
-      model->ArgusGlobalTime = *tvp;
-      model->ArgusLastPacketTimer = *tvp;
-      model->ArgusAdjustedTimer   = model->ArgusNowTime;
-   }
+   ArgusPaceReplay(model, tvp);
 
    if (!(length) && !(tvp) && !(p) && !(ArgusShutDownFlag))
       ArgusModelerCleanUp (model); 
@@ -1814,7 +2445,9 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
       }
 
       model->ArgusThisPacket = (unsigned char *) p;
-      model->ArgusThisEncapsLength = (ptr - p);
+      model->ArgusThisEncapsLength = 0;
+      if (ptr >= p && (unsigned char *)ptr <= model->ArgusThisSnapEnd && ptr - p <= length)
+         model->ArgusThisEncapsLength = ptr - p;
 
       if (model->ArgusThisEpHdr)
          ptr = (char *)model->ArgusThisEpHdr;
@@ -1834,17 +2467,15 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
                model->ArgusTotalCacheHits++;
                if (queue == model->ArgusStatusQueue) {
                   if (ArgusCheckTimeout(model, &flow->qhdr.qtime, &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
-                     ArgusProcessQueueTimeout (model, model->ArgusStatusQueue);
+                     ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX, 0);
                      ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
                      ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
                      queue->reclaim++;
                   }
  
-               } else {
-                  if (!(tflow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT)) {
-                     ArgusRemoveFromQueue(queue, &flow->qhdr, ARGUS_LOCK);
-                     ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
-                  }
+               } else if (!ArgusOnParentFragmentQueue(flow)) {
+                  ArgusRemoveFromQueue(queue, &flow->qhdr, ARGUS_LOCK);
+                  ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
                }
 
                if ((flow->qhdr.lasttime.tv_sec  < model->ArgusGlobalTime.tv_sec) ||
@@ -1858,11 +2489,8 @@ ArgusProcessPacket (struct ArgusSourceStruct *src, char *p, int length, struct t
                ArgusUpdateFlow (model, flow, ARGUS_STATUS, 1);
 
             } else {
-               struct ArgusFlowStruct *nflow;
-               ArgusRemoveHashEntry(flow->htblhdr);
-               flow->htblhdr = NULL;
-               if ((nflow = ArgusNewFlow(model, (struct ArgusSystemFlow *)flow->dsrs[ARGUS_FLOW_INDEX], model->hstruct, model->ArgusStatusQueue)) != NULL)
-                  ArgusUpdateFlow (model, nflow, ARGUS_STATUS, 1);
+               ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
+               ArgusUpdateFlow(model, flow, ARGUS_STATUS, 1);
             }
 
          } else {
@@ -1897,6 +2525,18 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
    int retn = 0, pass = 0, type = ETHERTYPE_IP; 
 
    model->ArgusTotalPacket++;
+   ArgusResetPrpPacketState(model);
+   model->ArgusThisInterface = model->ArgusSrc->ArgusThisIndex;
+   model->ArgusThisStats = NULL;
+   model->ArgusThisEpHdr = NULL;
+   model->ArgusThisIpHdr = NULL;
+   model->ArgusThisUpHdr = (unsigned char *)ip;
+   model->ArgusThisPacket = (unsigned char *)ip;
+   model->ArgusThisEncapsLength = 0;
+   model->ArgusThisMplsLabelIndex = 0;
+   model->ArgusThisNetworkFlowType = 0;
+   model->ArgusThisPacket8021QEncaps = 0;
+   model->ArgusInProtocol = 1;
 
    while (type > 0)
       if ((type = ArgusProcessPacketHdrs (model, ptr, model->ArgusThisLength, type)) >= 0)
@@ -1907,6 +2547,7 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
    if (model->ArgusSrc->sNflag >= model->ArgusTotalPacket)
       return (retn);
 
+   ArgusPaceReplay(model, tvp);
    model->state &= ~ARGUS_DIRECTION;
 
    if (!(length) && !(tvp) && !(ip))
@@ -1939,7 +2580,7 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
                   if ((queue = flow->qhdr.queue) == model->ArgusStatusQueue) {
                      if (ArgusCheckTimeout(model, &flow->qhdr.qtime, &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
                         if (flow != (struct ArgusFlowStruct *) queue->start->prv)
-                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue);       // if this record is timed out, all entries in status queue need to be timed out
+                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX, 0);
                         if (!(flow->status & ARGUS_RECORD_WRITTEN))
                            ArgusSendFlowRecord (model, flow, flow->status);
                         ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
@@ -1948,11 +2589,9 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
 
                      }
 
-                  } else {
-                     if (queue) {
-                        ArgusRemoveFromQueue(queue, &flow->qhdr, ARGUS_LOCK);
-                        ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
-                     }
+                  } else if (!ArgusOnParentFragmentQueue(flow)) {
+                     ArgusRemoveFromQueue(queue, &flow->qhdr, ARGUS_LOCK);
+                     ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
                   }
 
                   if ((flow->qhdr.lasttime.tv_sec  < model->ArgusGlobalTime.tv_sec) ||
@@ -1966,11 +2605,8 @@ ArgusProcessIpPacket (struct ArgusModelerStruct *model, struct ip *ip, int lengt
                   ArgusUpdateFlow (model, flow, ARGUS_STATUS, 1);
 
                } else {
-                  struct ArgusFlowStruct *nflow;
-                  ArgusRemoveHashEntry(flow->htblhdr);
-                  flow->htblhdr = NULL;
-                  if ((nflow = ArgusNewFlow(model, (struct ArgusSystemFlow *)flow->dsrs[ARGUS_FLOW_INDEX], model->hstruct, model->ArgusStatusQueue)) != NULL)
-                     ArgusUpdateFlow (model, nflow, ARGUS_STATUS, 1);
+                  ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
+                  ArgusUpdateFlow(model, flow, ARGUS_STATUS, 1);
                }
 
             } else {
@@ -2007,10 +2643,14 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
    char *ptr = (char *)ep;
 
    model->ArgusTotalPacket++;
+   ArgusResetPrpPacketState(model);
+   model->ArgusThisPacket = (unsigned char *)ep;
+   model->ArgusThisEncapsLength = 0;
 
    if (model->ArgusSrc->sNflag >= model->ArgusTotalPacket)
       return (retn);
 
+   ArgusPaceReplay(model, tvp);
    model->state &= ~ARGUS_DIRECTION;
 
    if (!(length) && !(tvp) && !(ep))
@@ -2036,7 +2676,7 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
                   if ((queue = flow->qhdr.queue) == model->ArgusStatusQueue) {
                      if (ArgusCheckTimeout(model, &flow->qhdr.qtime,  &model->ArgusGlobalTime, getArgusFarReportInterval(model))) {
                         if (flow != (struct ArgusFlowStruct *) queue->start->prv) 
-                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue);       // if this record is not last, other entries in status queue need to be timed out
+                           ArgusProcessQueueTimeout (model, model->ArgusStatusQueue, INT_MAX, 0);
                         if (!(flow->status & ARGUS_RECORD_WRITTEN))
                            ArgusSendFlowRecord (model, flow, flow->status);
                         ArgusRemoveFromQueue(flow->qhdr.queue, &flow->qhdr, ARGUS_LOCK);
@@ -2044,11 +2684,9 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
                         queue->reclaim++;
                      }
  
-                  } else {
-                     if (queue) {
-                        ArgusRemoveFromQueue(queue, &flow->qhdr, ARGUS_LOCK);
-                        ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
-                     }
+                  } else if (!ArgusOnParentFragmentQueue(flow)) {
+                     ArgusRemoveFromQueue(queue, &flow->qhdr, ARGUS_LOCK);
+                     ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
                   }
 
                   if ((flow->qhdr.lasttime.tv_sec  < model->ArgusGlobalTime.tv_sec) ||
@@ -2062,11 +2700,8 @@ ArgusProcessEtherPacket (struct ArgusModelerStruct *model, struct ether_header *
                   ArgusUpdateFlow (model, flow, ARGUS_STATUS, 1);
 
                } else {
-                  struct ArgusFlowStruct *nflow;
-                  ArgusRemoveHashEntry(flow->htblhdr);
-                  flow->htblhdr = NULL;
-                  if ((nflow = ArgusNewFlow(model, (struct ArgusSystemFlow *)flow->dsrs[ARGUS_FLOW_INDEX], model->hstruct, model->ArgusStatusQueue)) != NULL)
-                     ArgusUpdateFlow (model, nflow, ARGUS_STATUS, 1);
+                  ArgusPushQueue(model->ArgusStatusQueue, &flow->qhdr, ARGUS_LOCK);
+                  ArgusUpdateFlow(model, flow, ARGUS_STATUS, 1);
                }
 
             } else {
@@ -2240,14 +2875,13 @@ ArgusNewFlow (struct ArgusModelerStruct *model, struct ArgusSystemFlow *flow, st
    int len = flow->hdr.argus_dsrvl8.len;
 
    if (len > 0) {
-      model->ArgusTotalNewFlows++;
-      userlen = getArgusUserDataLen(model);
-
-      flowstr = (struct ArgusFlowStruct *) ArgusMallocAligned(sizeof(*flowstr), 64);
+      int keystroke = getArgusKeystroke(model);
+      flowstr = ArgusAllocFlow(keystroke);
       if (flowstr != NULL) {
-         int value;
-
-         memset(flowstr, 0, sizeof(*flowstr));
+         /* One writer per model; a management report can sample it at any time. */
+         long long created = atomic_load_explicit(&model->ArgusTotalNewFlows, memory_order_relaxed);
+         atomic_store_explicit(&model->ArgusTotalNewFlows, created + 1, memory_order_relaxed);
+         userlen = getArgusUserDataLen(model);
          flowstr->status          = ARGUS_START;
          flowstr->state           = model->state & ARGUS_DIRECTION;
          flowstr->trans           = model->ArgusTransactionNum++;
@@ -2271,21 +2905,21 @@ ArgusNewFlow (struct ArgusModelerStruct *model, struct ArgusSystemFlow *flow, st
             flowstr->dsrs[ARGUS_FLOW_INDEX]->subtype |= ARGUS_REVERSE;
 
          if (hstruct != NULL) {
-            if ((flowstr->htblhdr = ArgusAddHashEntry (model->ArgusHashTable, flowstr, hstruct)) != NULL) {
+            if (ArgusAddHashEntry(model->ArgusHashTable, flowstr, hstruct) != NULL) {
                if (queue != NULL)
                   ArgusPushQueue(queue, &flowstr->qhdr, ARGUS_LOCK);
             } else
                ArgusLog (LOG_ERR, "ArgusNewFlow() ArgusAddHashEntry error %s.\n", strerror(errno));
          }
 
-         if ((value = getArgusKeystroke(model)) > 0) {
-            if (value & ARGUS_SSH_KEYSTROKE)
+         if (keystroke > 0) {
+            if (keystroke & ARGUS_SSH_KEYSTROKE)
                flowstr->status |= ARGUS_SSH_MONITOR;
             flowstr->skey.prev_pno = 0 - model->ArgusKeyStroke.gpc_max;
          }
 
       } else
-         ArgusLog (LOG_WARNING, "ArgusNewFlow() ArgusMalloc error %s.\n", strerror(errno));
+         return NULL;
 
       switch (model->ArgusThisNetworkFlowType & 0xFFFF) {
          case ETHERTYPE_IPV6: 
@@ -2304,16 +2938,23 @@ ArgusNewFlow (struct ArgusModelerStruct *model, struct ArgusSystemFlow *flow, st
                flowstr->userlen = ARGUS_MAXSNAPLEN;
             break;
  
-         case ARGUS_ISIS:
-            timeout = ARGUS_OTHERTIMEOUT;
+          case ARGUS_ISIS:
+             timeout = model->ArgusOtherTimeout;
+             model->ArgusTotalNonIPFlows++;
+             if (getArgusControlMonitor(model))
+                flowstr->userlen = ARGUS_MAXSNAPLEN;
+             break;
+
+          case ETHERTYPE_PRP:
+             timeout = model->ArgusOtherTimeout;
+             model->ArgusTotalNonIPFlows++;
+             if (getArgusControlMonitor(model))
+                flowstr->userlen = ARGUS_MAXSNAPLEN;
+             break;
+
+          default:
             model->ArgusTotalNonIPFlows++;
-            if (getArgusControlMonitor(model))
-               flowstr->userlen = ARGUS_MAXSNAPLEN;
-            break;
- 
-         default:
-            model->ArgusTotalNonIPFlows++;
-            timeout = ARGUS_OTHERTIMEOUT;
+            timeout = model->ArgusOtherTimeout;
             break;
       }
 
@@ -2348,6 +2989,7 @@ ArgusUpdateBasicFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
    struct ArgusGreStruct *gre;
    struct ArgusGeneveStruct *gen;
    struct ArgusTimeObject *time;
+   struct ArgusContextStruct *context;
    struct ArgusJitterStruct *jitter;
    model->ArgusTotalUpdates++;
 
@@ -2524,8 +3166,24 @@ ArgusUpdateBasicFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
          time->hdr.subtype  = ARGUS_TIME_ABSOLUTE_RANGE;
       }
    }
-
    flow->dsrindex |= 1 << ARGUS_TIME_INDEX;
+
+   if (getArgusCreationTime (model)) {
+      if ((context = (struct ArgusContextStruct *) flow->dsrs[ARGUS_CONTEXT_INDEX]) == NULL) {
+         if ((time = (struct ArgusTimeObject *) flow->dsrs[ARGUS_TIME_INDEX]) != NULL) {
+            context = &flow->canon.context;
+            memset(context, 0, sizeof(*context));
+            flow->dsrs[ARGUS_CONTEXT_INDEX] = (struct ArgusDSRHeader *) context;
+            context->hdr.type               = ARGUS_CONTEXT_DSR;
+            context->hdr.subtype            = ARGUS_TIME_ABSOLUTE_TIMESTAMP;
+            context->hdr.argus_dsrvl8.len   = 3;
+            context->ctime.tv_sec           = model->ArgusGlobalTime.tv_sec;
+            context->ctime.tv_usec          = model->ArgusGlobalTime.tv_usec;
+
+            flow->dsrindex |= 1 << ARGUS_CONTEXT_INDEX;
+         }
+      }
+   }
 
    if (getArgusHashflag (model)) {
       struct ArgusFlowHashStruct *hash;
@@ -2539,8 +3197,17 @@ ArgusUpdateBasicFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
          hash->hdr.argus_dsrvl8.len    = 3;
 
          if (model->hstruct != NULL) {
-            hash->hash = model->hstruct->hash;
-            hash->ind  = model->hstruct->ind;
+            /* Keep the v5 hash DSR stable across sensor runs. Compute it
+             * only when creating this DSR, not on every table lookup. */
+            const struct ArgusHashStruct *key = model->hstruct;
+            unsigned int value = 0;
+            for (unsigned int i = 0; i < key->len; i++)
+               value ^= key->key[i];
+            value ^= value >> 16;
+            value ^= value >> 8;
+            hash->hash = value;
+            if (model->ArgusHashTableSize > 1)
+               hash->ind = value % (model->ArgusHashTableSize - 1);
          }
 
          flow->dsrindex |= 1 << ARGUS_FLOW_HASH_INDEX;
@@ -2555,9 +3222,9 @@ ArgusUpdateBasicFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
             memset(mac, 0, sizeof(*mac));
             flow->dsrs[ARGUS_MAC_INDEX] = &mac->hdr;
             mac->hdr.type                = ARGUS_MAC_DSR;
-            mac->hdr.subtype             = 0;
+            mac->hdr.subtype             = ARGUS_MAC_DSR_BASE;
             mac->hdr.argus_dsrvl8.qual   = 0;
-            mac->hdr.argus_dsrvl8.len    = 5;
+            mac->hdr.argus_dsrvl8.len    = ARGUS_MAC_DSR_BASE_LEN;
 
             if (model->ArgusThisDir) {
                bcopy ((char *)model->ArgusThisEpHdr, (char *)&mac->mac.mac_union.ether, sizeof(struct ether_header));
@@ -2565,14 +3232,14 @@ ArgusUpdateBasicFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
                bcopy ((char *)&model->ArgusThisEpHdr->ether_dhost, 
                       (char *)&mac->mac.mac_union.ether.ehdr.ether_shost, sizeof(struct ether_addr));
                bcopy ((char *)&model->ArgusThisEpHdr->ether_shost, 
-                      (char *)&mac->mac.mac_union.ether.ehdr.ether_dhost, sizeof(struct ether_header));
+                      (char *)&mac->mac.mac_union.ether.ehdr.ether_dhost, sizeof(struct ether_addr));
             }
             mac->mac.mac_union.ether.ehdr.ether_type = ntohs(model->ArgusThisEpHdr->ether_type); 
 
             flow->dsrindex |= 1 << ARGUS_MAC_INDEX;
          }
 
-      } else {
+      } else if (model->ArgusThisEpHdr != NULL) {
          if (model->ArgusThisDir) {
             if (bcmp ((char *)&model->ArgusThisEpHdr->ether_shost,
                       (char *)&mac->mac.mac_union.ether.ehdr.ether_shost, sizeof(struct ether_addr)) ||
@@ -2827,6 +3494,9 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
          case ETHERTYPE_IP: {
             struct ip *iphdr = (struct ip *) model->ArgusThisIpHdr;
             u_short ip_off = ntohs(iphdr->ip_off);
+            int first = (ip_off & (IP_MF | 0x1fff)) == IP_MF &&
+                        !(model->ArgusThisFlow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT);
+            int fragment_length = model->ArgusThisIPv4FragmentLength;
 
             if (model->ArgusThisDir) {
                if (!(attr->hdr.argus_dsrvl8.qual & ARGUS_IPATTR_SRC)) {
@@ -2859,8 +3529,10 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
 
             retn = ArgusUpdateState (model, flow, state, update);
 
-            if ((model->ArgusFlowKey & ARGUS_FLOW_KEY_CLASSIC5TUPLE) &&
-                (((ip_off & 0x1fff) == 0) && (ip_off & IP_MF))) {
+            if (!retn)
+               return NULL;
+
+            if ((model->ArgusFlowKey & ARGUS_FLOW_KEY_CLASSIC5TUPLE) && first) {
 /*
          This is also a fragment, so we need to setup the expected fragment
          cache, so we can find the fragments that will be coming in.
@@ -2874,6 +3546,12 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                struct ArgusSystemFlow *fflow = NULL;
                struct ArgusFlowStruct *frag = NULL;
                int tstate = model->state;
+               int user_index = model->ArgusThisDir ? ARGUS_SRCUSERDATA_INDEX : ARGUS_DSTUSERDATA_INDEX;
+
+               if (model->ArgusThisDir)
+                  attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
+               else
+                  attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_DST_FRAGMENTS;
 
                if ((fflow = ArgusCreateFRAGFlow (model, iphdr, ETHERTYPE_IP)) == NULL)
                   ArgusLog (LOG_ERR, "ArgusCreateFRAGFlow() returned NULL.\n");
@@ -2881,8 +3559,12 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                ArgusCreateFlowKey(model, fflow, model->hstruct);
                   
                if ((frag = ArgusFindFlow (model, model->hstruct)) == NULL) {
-                  if ((frag = ArgusNewFlow (model, fflow, model->hstruct, &flow->frag)) == NULL)
-                     ArgusLog (LOG_ERR, "ArgusNewFlow() returned NULL.\n");
+                  if ((frag = ArgusNewFlow (model, fflow, model->hstruct, &flow->frag)) == NULL) {
+                     model->state = tstate;
+                     if (flow->userlen && update)
+                        ArgusCaptureFirstIPv4Fragment(model, flow, NULL, iphdr, user_index);
+                     break;
+                  }
                 
                   memset (&frag->canon.net, 0, sizeof(struct ArgusFragObject) + 4);
                   frag->canon.net.hdr.type            = ARGUS_NETWORK_DSR;
@@ -2901,6 +3583,8 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                      struct ArgusNetworkStruct *net = (struct ArgusNetworkStruct *)frag->dsrs[ARGUS_FRAG_INDEX];
                      struct ArgusFragObject *ofrag = &net->net_union.frag;
 
+                     if (frag->status & ARGUS_RECORD_WRITTEN)
+                        ArgusZeroRecord(frag);
                      net->hdr.argus_dsrvl8.qual |= ARGUS_FRAG_OUT_OF_ORDER;
                      if (ofrag->parent == NULL) {
                         ofrag->parent = flow;
@@ -2912,15 +3596,19 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                   }
                }
 
+               if (flow->userlen && update) {
+                  int attached = frag->canon.net.hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG &&
+                                 frag->canon.net.net_union.frag.parent == flow;
+                  ArgusCaptureFirstIPv4Fragment(model, flow, attached ? frag : NULL, iphdr, user_index);
+               }
+               /* ICMP may have inspected an embedded IP header. Coverage and
+                * completion belong to the enclosing fragment, not that quote. */
+               model->ArgusThisIpHdr = iphdr;
+               model->ArgusThisIPv4FragmentLength = fragment_length;
                if (ArgusUpdateFRAGState (model, frag, state, ETHERTYPE_IP))
                   ArgusDeleteObject (frag);
 
                model->state = tstate;
-
-               if (model->ArgusThisDir) 
-                  attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
-               else
-                  attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_DST_FRAGMENTS;
    
             }
             break;
@@ -2934,9 +3622,6 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
             unsigned char ttl;
             struct ip6_frag *tfrag = NULL;
 
-            /* model->ArgusThisIpHdr for IPv6 may point past the captured buffer after
-             * walking a chain of extension headers (see ArgusCreateIPv6Flow) -- confirm
-             * the header is actually captured before reading ip6_flow/ip6_hlim. */
             if (!STRUCTCAPTURED(model, *iphdr))
                break;
 
@@ -2992,6 +3677,10 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                         int tstate = model->state;
 
                         if ((fflow = ArgusCreateFRAGFlow (model, iphdr, ETHERTYPE_IPV6)) != NULL) {
+                           if (model->ArgusThisDir)
+                              attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
+                           else
+                              attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_DST_FRAGMENTS;
                            ArgusCreateFlowKey(model, fflow, model->hstruct);
                               
                            if ((frag = ArgusFindFlow (model, model->hstruct)) == NULL) {
@@ -3001,8 +3690,10 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
    onto the parent flow, and proceed
 */
 
-                              if ((frag = ArgusNewFlow (model, fflow, model->hstruct, &flow->frag)) == NULL)
-                                 ArgusLog (LOG_ERR, "ArgusNewFlow() returned NULL.\n");
+                              if ((frag = ArgusNewFlow (model, fflow, model->hstruct, &flow->frag)) == NULL) {
+                                 model->state = tstate;
+                                 break;
+                              }
                             
                               memset (&frag->canon.net, 0, sizeof(struct ArgusFragObject) + 4);
                               frag->canon.net.hdr.type             = ARGUS_NETWORK_DSR;
@@ -3039,11 +3730,6 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                            if (ArgusUpdateFRAGState (model, frag, state, ETHERTYPE_IPV6))
                               ArgusDeleteObject (frag);
                            model->state = tstate;
-
-                           if (model->ArgusThisDir)
-                              attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
-                           else
-                              attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_DST_FRAGMENTS;
                         }
                      }
                   }
@@ -3107,17 +3793,14 @@ ArgusTallyStats (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow)
             tpsize->psizemin = bytes;
 
          if (getArgusGeneratePacketSizeHisto(model)) {
-            double value = log2(bytes - 40);
-            double integral;
+            int bin = 0;
+            /* Bin 1 starts at 40 + 32 bytes; subsequent thresholds double
+             * the size above the 40-byte baseline. Short packets use bin 0. */
+            while (bin < 7 && bytes >= 40 + (32 << bin))
+               bin++;
+            tpsize->psize[bin]++;
 
-            modf(value, &integral);
-            integral -= 4;
-
-            if (integral < 0) integral = 0;
-            if (integral > 7) integral = 7;
-            tpsize->psize[(int)integral]++;
-
-            if (tpsize->psize[(int)integral] >= 254) {
+            if (tpsize->psize[bin] >= 254) {
                for (int i = 0; i < 8; i++) {
                   if (tpsize->psize[i] > 1)
                      tpsize->psize[i] <<= 1;
@@ -3151,10 +3834,7 @@ ArgusTallyStats (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow)
          if (ArgusThisTime->lasttime.tv_sec > 0) {
             if ((ArgusThisInterval = ArgusAbsTimeDiff (&model->ArgusGlobalTime, &ArgusThisTime->lasttime)) > 0) {
                timeout = *getArgusFarReportInterval (model);
-               if (model->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS)
-                  tout = (timeout.tv_sec * 1000000000LL) + timeout.tv_usec;
-               else
-                  tout = (timeout.tv_sec * 1000000LL) + timeout.tv_usec;
+               tout = timeout.tv_sec * (long long)ARGUS_FRACTION_TIME + timeout.tv_usec;
 
                if (tout > 0) {
                   if (ArgusThisInterval < (tout * 2)) {
@@ -3193,7 +3873,163 @@ void ArgusUpdateMACState (struct ArgusModelerStruct *, struct ArgusFlowStruct *,
 void
 ArgusUpdateMACState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flowstr, unsigned char *state)
 {
+   struct ArgusMacStruct *mac;
+   struct ArgusMacPrpDirection *direction;
 
+   (void)state;
+
+   if ((model == NULL) || (flowstr == NULL) || !getArgusmflag(model) ||
+        (model->ArgusThisPrp.rct.status == ARGUS_PRP_RCT_NONE))
+      return;
+
+   if ((mac = (struct ArgusMacStruct *)flowstr->dsrs[ARGUS_MAC_INDEX]) == NULL)
+      return;
+
+   mac->hdr.subtype = ARGUS_MAC_DSR_V2;
+   mac->hdr.argus_dsrvl8.len = ARGUS_MAC_DSR_V2_LEN;
+
+   if (model->ArgusThisDir) {
+      mac->hdr.argus_dsrvl8.qual |= ARGUS_MAC_SRC_PRP;
+      direction = &mac->src_prp;
+   } else {
+      mac->hdr.argus_dsrvl8.qual |= ARGUS_MAC_DST_PRP;
+      direction = &mac->dst_prp;
+   }
+
+   if (model->ArgusThisPrp.rct.status == ARGUS_PRP_RCT_INVALID) {
+      direction->flags |= ARGUS_MAC_PRP_MALFORMED_RCT;
+   } else if (model->ArgusThisPrp.rct.status == ARGUS_PRP_RCT_VALID) {
+      const struct ArgusPrpRctPacketState *rct = &model->ArgusThisPrp.rct;
+      struct ArgusPrpPending *pending = &flowstr->prp_pending[!!model->ArgusThisDir];
+      long long now = (long long)model->ArgusGlobalTime.tv_sec * 1000000;
+#if defined(ARGUS_NANOSECONDS)
+      now += model->ArgusGlobalTime.tv_usec / 1000;
+#else
+      now += model->ArgusGlobalTime.tv_usec;
+#endif
+
+      /* Pair only within one second of the first observation. A same-LAN
+       * repeat does not refresh its timestamp or extend its lifetime. */
+      if (pending->lan_id && pending->version == rct->version && pending->sequence == rct->sequence &&
+          now >= pending->time_us && now - pending->time_us <= 1000000) {
+         if (pending->lan_id != rct->lan_id) {
+            long long delta = now - pending->time_us;
+            direction->matched_pairs++;
+            direction->skew_sum_us += (rct->lan_id == ARGUS_PRP_LAN_B_ID) ? delta : -delta;
+            pending->lan_id = 0;
+         }
+      } else {
+         pending->lan_id = rct->lan_id;
+         pending->version = rct->version;
+         pending->sequence = rct->sequence;
+         pending->time_us = now;
+      }
+
+      if (model->ArgusThisPrp.rct.lan_id == ARGUS_PRP_LAN_A_ID) {
+         direction->flags |= ARGUS_MAC_PRP_LAN_A;
+         direction->lan_a.packets++;
+      } else if (model->ArgusThisPrp.rct.lan_id == ARGUS_PRP_LAN_B_ID) {
+         direction->flags |= ARGUS_MAC_PRP_LAN_B;
+         direction->lan_b.packets++;
+      }
+   }
+
+}
+
+
+static void
+ArgusMergePrpSupervisionClaim(struct ArgusPrpSupervisionObject *prp,
+                              unsigned char *target, unsigned int flag,
+                              const unsigned char *value)
+{
+   if (!(prp->flags & flag)) {
+      bcopy(value, target, 6);
+   } else if (bcmp(target, value, 6)) {
+      prp->flags |= ARGUS_PRP_SUPERVISION_CLAIM_CONFLICT;
+   }
+}
+
+
+static void
+ArgusUpdatePrpSupervisionState(struct ArgusModelerStruct *model,
+                               struct ArgusFlowStruct *flowstr)
+{
+   const struct ArgusPrpSupervisionPacketState *state;
+   struct ArgusNetworkStruct *net;
+   struct ArgusPrpSupervisionObject *prp;
+
+   if ((model == NULL) || (flowstr == NULL) ||
+       ((model->ArgusThisNetworkFlowType & 0xFFFF) != ETHERTYPE_PRP))
+      return;
+
+   state = &model->ArgusThisPrp.supervision;
+   if (!(state->flags & ARGUS_PRP_SUPERVISION_PRESENT))
+      return;
+
+   net = (struct ArgusNetworkStruct *)flowstr->dsrs[ARGUS_NETWORK_INDEX];
+   if (net == NULL) {
+      net = &flowstr->canon.net;
+      flowstr->dsrs[ARGUS_NETWORK_INDEX] = &net->hdr;
+      flowstr->dsrindex |= 1 << ARGUS_NETWORK_INDEX;
+   }
+
+   if ((net->hdr.type != ARGUS_NETWORK_DSR) ||
+       (net->hdr.subtype != ARGUS_NETWORK_SUBTYPE_PRP)) {
+      memset(net, 0, sizeof(*net));
+      net->hdr.type              = ARGUS_NETWORK_DSR;
+      net->hdr.subtype           = ARGUS_NETWORK_SUBTYPE_PRP;
+      net->hdr.argus_dsrvl8.qual = 0;
+      net->hdr.argus_dsrvl8.len  = ARGUS_PRP_SUPERVISION_DSR_LEN;
+   }
+
+   prp = &net->net_union.prp;
+   if (state->flags & ARGUS_PRP_SUPERVISION_VALID) {
+      if (!(prp->flags & ARGUS_PRP_SUPERVISION_VALID)) {
+         prp->version = state->version;
+         prp->path = state->path;
+      } else if ((prp->version != state->version) ||
+                 (prp->path != state->path)) {
+         prp->flags |= ARGUS_PRP_SUPERVISION_CLAIM_CONFLICT;
+      }
+   }
+
+   if (state->node_mode != 0) {
+      if (prp->node_mode == 0)
+         prp->node_mode = state->node_mode;
+      else if (prp->node_mode != state->node_mode)
+         prp->flags |= ARGUS_PRP_SUPERVISION_CLAIM_CONFLICT;
+   }
+
+   /* The supervision sequence is deliberately independent of the RCT.  It
+    * changes per announcement, so retain the most recently observed value. */
+   if (state->flags & ARGUS_PRP_SUPERVISION_HAS_SEQUENCE)
+      prp->sequence = state->sequence;
+
+   if (state->flags & ARGUS_PRP_SUPERVISION_REPORTER)
+      ArgusMergePrpSupervisionClaim(prp, prp->reporter,
+                                    ARGUS_PRP_SUPERVISION_REPORTER,
+                                    state->reporter);
+   if (state->flags & ARGUS_PRP_SUPERVISION_NODE_A)
+      ArgusMergePrpSupervisionClaim(prp, prp->node_a,
+                                    ARGUS_PRP_SUPERVISION_NODE_A,
+                                    state->node_a);
+   if (state->flags & ARGUS_PRP_SUPERVISION_NODE_B)
+      ArgusMergePrpSupervisionClaim(prp, prp->node_b,
+                                    ARGUS_PRP_SUPERVISION_NODE_B,
+                                    state->node_b);
+   if (state->flags & ARGUS_PRP_SUPERVISION_REDBOX)
+      ArgusMergePrpSupervisionClaim(prp, prp->redbox,
+                                    ARGUS_PRP_SUPERVISION_REDBOX,
+                                    state->redbox);
+   if (state->flags & ARGUS_PRP_SUPERVISION_VDAN)
+      ArgusMergePrpSupervisionClaim(prp, prp->vdan,
+                                    ARGUS_PRP_SUPERVISION_VDAN,
+                                    state->vdan);
+
+   /* Fixed fields make this a bounded report-window summary.  Claim bytes are
+    * retained only for the first value in each role; a later distinct value
+    * is represented by the conflict bit for client-side inventory handling. */
+   prp->flags |= state->flags;
 }
 
 
@@ -3224,7 +4060,7 @@ ArgusUpdateState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow
       }
    }
 
-   ArgusUpdateMACState(model, flowstr, &state);
+   ArgusUpdatePrpSupervisionState(model, flowstr);
 
    flow = (struct ArgusSystemFlow *) flowstr->dsrs[ARGUS_FLOW_INDEX];
 
@@ -3237,6 +4073,7 @@ ArgusUpdateState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow
             ip_p = flow->ip_flow.ip_p;
             
          if (model->ArgusThisFlow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT) {
+            ArgusUpdateMACState(model, flowstr, &state);
             ArgusTallyStats (model, flowstr);
             if (ArgusUpdateFRAGState (model, flowstr, state, proto)) {
                ArgusDeleteObject(flowstr);
@@ -3269,25 +4106,21 @@ ArgusUpdateState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow
                   break;
 
                case IPPROTO_IGMP:
-                  if (flowstr->timeout == model->ArgusIGMPTimeout)
-                     flowstr->timeout = model->ArgusIGMPTimeout;
+                  flowstr->timeout = model->ArgusIGMPTimeout;
                   break;
 
                case IPPROTO_UDP:
                   ArgusUpdateUDPState (model, flowstr, &state);
-                  if (flowstr->timeout == model->ArgusIPTimeout)
-                     flowstr->timeout = model->ArgusIPTimeout;
+                  flowstr->timeout = model->ArgusIPTimeout;
                   break;
 
                case IPPROTO_ESP:
                   ArgusUpdateESPState (model, flowstr, &state);
-                  if (flowstr->timeout == model->ArgusIPTimeout)
-                     flowstr->timeout = model->ArgusIPTimeout;
+                  flowstr->timeout = model->ArgusIPTimeout;
                   break;
 
                default:
-                  if (flowstr->timeout == model->ArgusIPTimeout)
-                     flowstr->timeout = model->ArgusIPTimeout;
+                  flowstr->timeout = model->ArgusIPTimeout;
                   break;
             }
          }
@@ -3304,8 +4137,10 @@ ArgusUpdateState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow
    }
 
    if (update) {
-      if (!(model->ArgusThisFlow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT))
+      if (!(model->ArgusThisFlow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT)) {
+         ArgusUpdateMACState(model, flowstr, &state);
          ArgusTallyStats (model, flowstr);
+      }
 
       ArgusUpdateAppState (model, flowstr, state); 
    }
@@ -3355,6 +4190,11 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
                            *dsrptr++ = ((unsigned int *)rec->dsrs[i])[x];
                         break;
 
+                     case ARGUS_CONTEXT_INDEX:
+                        for (x = 0; x < len; x++)
+                           *dsrptr++ = ((unsigned int *)rec->dsrs[i])[x];
+                        break;
+
                      case ARGUS_GRE_INDEX:
                         for (x = 0; x < len; x++)
                            *dsrptr++ = ((unsigned int *)rec->dsrs[i])[x];
@@ -3377,9 +4217,9 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
 
 
                      case ARGUS_TRANSPORT_INDEX: {
-                        struct ArgusTransportStruct *trans = (struct ArgusTransportStruct *)rec->dsrs[i];
-                        unsigned int *sptr = (unsigned int *)&trans->srcid;
-                        int z, tlen = 0;
+                        const struct ArgusTransportStruct *trans = (const struct ArgusTransportStruct *)dsr;
+                        struct ArgusDSRHeader header = trans->hdr;
+                        int tlen = 0;
 
                         switch (trans->hdr.argus_dsrvl8.qual & ~ARGUS_TYPE_INTERFACE) {
                            /* ARGUS_TYPE_STRING kept at 4 bytes intentionally,
@@ -3399,11 +4239,12 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
                         len = 1 + (tlen / 4) + ((trans->hdr.argus_dsrvl8.qual & ARGUS_TYPE_INTERFACE) ? 1 : 0)
                                              + ((trans->hdr.subtype           & ARGUS_SEQ) ? 1 : 0);
 
-                        trans->hdr.argus_dsrvl8.len = len;
-                        *dsrptr++ = *(unsigned int *)&trans->hdr;
-
-                        for (z = 0; z < (tlen / 4); z++)
-                           *dsrptr++ = *sptr++;
+                        /* The queued header can predate the interface and sequence.
+                         * Copy the final wire header without aliasing it as an int. */
+                        header.argus_dsrvl8.len = len;
+                        memcpy(dsrptr++, &header, sizeof(header));
+                        memcpy(dsrptr, &trans->srcid.a_un, tlen);
+                        dsrptr += tlen / 4;
 
                         if (trans->hdr.argus_dsrvl8.qual & ARGUS_TYPE_INTERFACE) {
                            bcopy(&trans->srcid.inf, dsrptr++, sizeof(trans->srcid.inf));
@@ -3436,7 +4277,8 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
 
                                  case ARGUS_TYPE_ARP: {
                                     struct ArgusArpFlow *arp = &((struct ArgusFlow *)dsr)->flow_un.arp;
-                                    dsr->argus_dsrvl8.len = 4 + (arp->hln + 3)/4;
+                                    /* Header and fixed ARP fields occupy five words. */
+                                    dsr->argus_dsrvl8.len = 5 + (arp->hln + 3)/4;
                                     len = dsr->argus_dsrvl8.len;
 
                                     dsrptr[0] = ((unsigned int *)dsr)[0];
@@ -3444,6 +4286,8 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
                                     dsrptr[2] = ((unsigned int *)dsr)[2];
                                     dsrptr[3] = ((unsigned int *)dsr)[3];
                                     dsrptr[4] = ((unsigned int *)dsr)[4];
+                                    if (arp->hln % 4)
+                                       dsrptr[len - 1] = 0;
                                     bcopy (&arp->haddr,  &((char *)&dsrptr[5])[0], arp->hln);
                                     dsrptr += dsr->argus_dsrvl8.len;
                                     break;
@@ -4093,19 +4937,22 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
                            *dsrptr++ = attr->dst.options;
                            tattr->hdr.argus_dsrvl8.len++;
                         }
+                        if (attr->hdr.argus_dsrvl8.qual & ARGUS_IPATTR_FRAG_INVALID) {
+                           *dsrptr++ = attr->invalid_fragment;
+                           tattr->hdr.argus_dsrvl8.len++;
+                        }
                         len = tattr->hdr.argus_dsrvl8.len;
                         break;
                      }
 
                      case ARGUS_ENCAPS_INDEX: {
                         struct ArgusEncapsStruct *encaps = (struct ArgusEncapsStruct *) dsr;
-                        unsigned char *elen = (unsigned char *)&encaps->hdr.argus_dsrvl8.len;
+                        struct ArgusDSRHeader *hdr = (struct ArgusDSRHeader *)dsrptr;
                         int x, i, slen = 0, dlen = 0;
 
                         if ((encaps->slen > 0) || (encaps->dlen > 0)) {
                            slen = ((encaps->slen + 3) / 4);
 			   dlen = ((encaps->dlen + 3) / 4);
-                           *elen += (1 + slen + dlen);
                         }
 
                         len = 3;
@@ -4128,6 +4975,8 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
                               }
                            }
                         }
+                        /* The same record may be serialized for several outputs. */
+                        hdr->argus_dsrvl8.len = len;
                         break;
                      }
 
@@ -4159,6 +5008,7 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
             retn->hdr.len = dsrlen;
             break;
          }
+         case ARGUS_DATASUP:
          case ARGUS_MAR: {
             bcopy ((char *)&rec->canon, (char *) retn, rec->hdr.len * 4);
             retn->hdr = rec->hdr;
@@ -4184,8 +5034,6 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
 
 struct ArgusRecordStruct *ArgusCopyRecordStruct (struct ArgusRecordStruct *);
 
-#define ARGUS_MAX_OS_STATUS     4204
-
 struct ArgusRecordStruct *
 ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
 {
@@ -4194,16 +5042,32 @@ ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
 
    if (rec) {
       switch (rec->hdr.type & 0xF0) {
-         case ARGUS_EVENT: {
-            if ((retn = (struct ArgusRecordStruct *) ArgusMallocListRecord (ARGUS_MAX_OS_STATUS)) != NULL)
-               bcopy ((char *)rec, (char *)retn, ARGUS_MAX_OS_STATUS);
+         case ARGUS_DATASUP:
+         case ARGUS_MAR: {
+            size_t bytes = rec->hdr.len * 4U;
+            if (bytes <= sizeof(rec->canon) && (retn = ArgusMallocListRecord(sizeof(*retn))) != NULL) {
+               memset(retn, 0, sizeof(*retn));
+               retn->hdr = rec->hdr;
+               memcpy(&retn->canon, &rec->canon, bytes);
+            }
             break;
          }
-
+         case ARGUS_EVENT:
+         case ARGUS_NETFLOW:
          case ARGUS_FAR: {
             if ((retn = (struct ArgusRecordStruct *) ArgusMallocListRecord (sizeof(*retn))) != NULL) {
+               memset(retn->dsrs, 0, sizeof(retn->dsrs));
                bcopy ((char *)&rec->hdr, (char *)&retn->hdr, sizeof (rec->hdr));
-               bcopy ((char *)&rec->canon, (char *)&retn->canon, sizeof (rec->canon));
+               if ((rec->hdr.type & 0xF0) == ARGUS_EVENT) {
+                  /* The producer uses the event layout inside canon. Store
+                   * its fixed DSRs at the normal retry-record offsets. */
+                  memset(&retn->canon, 0, sizeof(retn->canon));
+                  if (rec->dsrs[ARGUS_TRANSPORT_INDEX])
+                     memcpy(&retn->canon.trans, rec->dsrs[ARGUS_TRANSPORT_INDEX], sizeof(retn->canon.trans));
+                  if (rec->dsrs[ARGUS_TIME_INDEX])
+                     memcpy(&retn->canon.time, rec->dsrs[ARGUS_TIME_INDEX], sizeof(retn->canon.time));
+               } else
+                  memcpy(&retn->canon, &rec->canon, sizeof(retn->canon));
 
                retn->status    = rec->status;
                retn->trans     = rec->trans;
@@ -4246,6 +5110,7 @@ ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
                                 * rather than sharing rec's.
                                 */
                                struct ArgusEncapsStruct *rencaps = &retn->canon.encaps;
+                               retn->dsrs[i] = &rencaps->hdr;
                                rencaps->sbuf = NULL;
                                rencaps->dbuf = NULL;
 
@@ -4253,48 +5118,46 @@ ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
                                   if ((rencaps->sbuf = (char *) ArgusCalloc(1, ((rencaps->slen + 3) / 4) * 4)) != NULL) {
                                      bcopy (((struct ArgusEncapsStruct *)rec->dsrs[i])->sbuf, rencaps->sbuf, rencaps->slen);
                                   } else
-                                     rencaps->slen = 0;
+                                     goto copy_failed;
                                }
                                if (rencaps->dlen > 0) {
                                   if ((rencaps->dbuf = (char *) ArgusCalloc(1, ((rencaps->dlen + 3) / 4) * 4)) != NULL) {
                                      bcopy (((struct ArgusEncapsStruct *)rec->dsrs[i])->dbuf, rencaps->dbuf, rencaps->dlen);
                                   } else
-                                     rencaps->dlen = 0;
+                                     goto copy_failed;
                                }
-                               retn->dsrs[i] = &retn->canon.encaps.hdr;
                                break;
                             }
                            case ARGUS_PSIZE_INDEX:     retn->dsrs[i] = &retn->canon.psize.hdr; break;
                            case ARGUS_MAC_INDEX:       retn->dsrs[i] = &retn->canon.mac.hdr; break;
                            case ARGUS_VLAN_INDEX:      retn->dsrs[i] = &retn->canon.vlan.hdr; break;
                            case ARGUS_GENEVE_INDEX:    retn->dsrs[i] = &retn->canon.gen.hdr; break;
+                           case ARGUS_CONTEXT_INDEX:   retn->dsrs[i] = &retn->canon.context.hdr; break;
+                           case ARGUS_LOCAL_INDEX:
+                              retn->local = rec->local;
+                              retn->dsrs[i] = &retn->local.hdr;
+                              break;
                            case ARGUS_GRE_INDEX:       retn->dsrs[i] = &retn->canon.gre.hdr; break;
                            case ARGUS_VXLAN_INDEX:     retn->dsrs[i] = &retn->canon.vxlan.hdr; break;
                            case ARGUS_MPLS_INDEX:      retn->dsrs[i] = &retn->canon.mpls.hdr; break;
+                           case ARGUS_BEHAVIOR_INDEX:  retn->dsrs[i] = &retn->canon.actor.hdr; break;
 
                            case ARGUS_SRCUSERDATA_INDEX:
                            case ARGUS_DSTUSERDATA_INDEX: {
                               struct ArgusDataStruct *user = (struct ArgusDataStruct *) rec->dsrs[i];
-                              if (user->count > 0) {
-                                 if ((retn->dsrs[i] = (void *) ArgusCalloc(1, (8 + user->size))) != NULL) {
-                                    bcopy ((char *)rec->dsrs[i], (char *)retn->dsrs[i], 8 + user->count);
-                                 } else {
-                                    retn->dsrindex &= ~(0x01 << i);
-                                 }
-                                 break;
-                              }
+                              /* A blocked client outlives the producer's
+                               * record. count is the stored length; size may
+                               * describe uncompressed data. Pad to v5 words. */
+                              int words = 2 + (user->count + 3) / 4;
+                              retn->dsrs[i] = ArgusCalloc(words, 4);
+                              if (!retn->dsrs[i])
+                                 goto copy_failed;
+                              memcpy(retn->dsrs[i], user, sizeof(*user) + user->count);
+                              break;
                            }
                         }
 
                      } else {
-                        switch (i) {
-                           case ARGUS_SRCUSERDATA_INDEX:
-                           case ARGUS_DSTUSERDATA_INDEX:
-                              if (retn->dsrs[i] != NULL)
-                                 ArgusFree(retn->dsrs[i]);
-                              break;
-                        }
-                        retn->dsrs[i] = NULL;
                         retn->dsrindex &= ~(0x01 << i);
                      }
                   }
@@ -4317,8 +5180,10 @@ ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
 #ifdef ARGUSDEBUG
    ArgusDebug (8, "ArgusCopyRecordStruct (0x%x) done\n", rec);
 #endif 
-
    return (retn);
+copy_failed:
+   ArgusFreeListRecord(retn);
+   return NULL;
 }
 
 
@@ -4335,6 +5200,7 @@ ArgusGenerateListRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruc
             for (i = 0; i < ARGUSMAXDSRTYPE; i++) {
                if (flow->dsrs[i] != NULL) {
                   switch (i) {
+                     case ARGUS_CONTEXT_INDEX:     retn->dsrs[i] = &retn->canon.context.hdr; break;
                      case ARGUS_TRANSPORT_INDEX:   retn->dsrs[i] = &retn->canon.trans.hdr; break;
                      case ARGUS_TIME_INDEX:        retn->dsrs[i] = &retn->canon.time.hdr; break;
                      case ARGUS_ENCAPS_INDEX: {
@@ -4380,7 +5246,20 @@ ArgusGenerateListRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruc
                      case ARGUS_METRIC_INDEX:      retn->dsrs[i] = &retn->canon.metric.hdr; break;
                      case ARGUS_PSIZE_INDEX:       retn->dsrs[i] = &retn->canon.psize.hdr; break;
                      case ARGUS_IPATTR_INDEX:      retn->dsrs[i] = &retn->canon.attr.hdr; break;
-                     case ARGUS_MAC_INDEX:         retn->dsrs[i] = &retn->canon.mac.hdr; break;
+                     case ARGUS_MAC_INDEX: {
+                        struct ArgusMacStruct *mac = &retn->canon.mac;
+
+                        /* A malformed suffix alone is not evidence of PRP traffic. */
+                        if (mac->hdr.subtype == ARGUS_MAC_DSR_V2 &&
+                            !mac->src_prp.lan_a.packets && !mac->src_prp.lan_b.packets &&
+                            !mac->dst_prp.lan_a.packets && !mac->dst_prp.lan_b.packets) {
+                           mac->hdr.subtype = ARGUS_MAC_DSR_BASE;
+                           mac->hdr.argus_dsrvl8.len = ARGUS_MAC_DSR_BASE_LEN;
+                           mac->hdr.argus_dsrvl8.qual &= ~(ARGUS_MAC_SRC_PRP | ARGUS_MAC_DST_PRP);
+                        }
+                        retn->dsrs[i] = &mac->hdr;
+                        break;
+                     }
                      case ARGUS_ICMP_INDEX:        retn->dsrs[i] = &retn->canon.icmp.hdr; break;
 
 /* pass the user data buffer into the list record */
@@ -4562,6 +5441,15 @@ ArgusGenerateListRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruc
             }
          }
 
+         if (model->ArgusSrc && model->ArgusSrc->ArgusGenerateLocality &&
+             (retn->dsrindex & (1U << ARGUS_FLOW_INDEX))) {
+            int imported = (flow->canon.hdr.type & 0xf0) == ARGUS_NETFLOW;
+            int input = flow->srcint >= 0 ? flow->srcint : flow->dstint;
+            if (imported || input < 0)
+               input = model->ArgusSrc->ArgusThisIndex;
+            dsrlen += ArgusRecordLocality(model->ArgusSrc, input, imported, retn);
+         }
+
          retn->srate     = ArgusFetchSrcRate(retn);
          retn->drate     = ArgusFetchDstRate(retn);
          retn->sload     = ArgusFetchSrcLoad(retn);
@@ -4630,17 +5518,11 @@ ArgusSendFlowRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
                flow->canon.trans.seqnum = model->ArgusSeqNum++;
 
             if ((argus = ArgusGenerateListRecord (model, flow, state)) != NULL) {
-               ArgusPushBackList (model->ArgusOutputList, (struct ArgusListRecord *) argus, ARGUS_LOCK);
+               ArgusQueueOutput(model->ArgusOutputList, argus);
                flow->status |= ARGUS_RECORD_WRITTEN;
                model->ArgusTotalSends++;
 #ifdef ARGUSDEBUG
                scheduled = 1;
-#endif
-
-#if defined(ARGUS_THREADS)
-               pthread_mutex_lock(&model->ArgusOutputList->lock);
-               pthread_cond_signal(&model->ArgusOutputList->cond);
-               pthread_mutex_unlock(&model->ArgusOutputList->lock);
 #endif
             }
 
@@ -4728,14 +5610,48 @@ ArgusCmp(void *p1, void *p2, int len)
 }
 
 
+/* A zero ip6_plen carries data only when the first Hop-by-Hop header has
+ * a valid RFC 2675 Jumbo Payload option. Never substitute the capture size. */
+static uint32_t
+ArgusIPv6JumboLength(const unsigned char *hop, int available)
+{
+   int pos = 2, end;
+   if (available < 2 || (end = (hop[1] + 1) * 8) > available)
+      return 0;
+   while (pos < end) {
+      unsigned int type = hop[pos++];
+      if (type == 0) /* Pad1 */
+         continue;
+      if (pos == end)
+         return 0;
+      int size = hop[pos++];
+      if (size > end - pos)
+         return 0;
+      if (type == 0xc2) {
+         if (size != 4)
+            return 0;
+         uint32_t jumbo = EXTRACT_32BITS(hop + pos);
+         return jumbo > UINT16_MAX ? jumbo : 0;
+      }
+      pos += size;
+   }
+   return 0;
+}
+
 void *
 ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
 {
    void *retn = NULL;
    struct ArgusSystemFlow *tflow;
 
-   if ((ip != NULL) && STRUCTCAPTURED(model, *ip)) {
-      int nxt = 0, done = 0, i = 0;
+   int captured = ArgusAvailableBytes(model, (unsigned char *)ip);
+   if (captured >= (int)sizeof(*ip)) {
+      int nxt = ip->ip6_nxt, i = 0;
+      int wire;
+      uint32_t payload = ntohs(ip->ip6_plen);
+      unsigned char *cursor = (unsigned char *)(ip + 1);
+      struct ip6_frag *frag = NULL;
+      int has_ah = 0;
       unsigned int saddr[4], *sp = saddr;
       unsigned int daddr[4], *dp = daddr;
       unsigned short alen, sport = 0, dport = 0;
@@ -4746,65 +5662,55 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
       bcopy(&ip->ip6_src, sp, sizeof(ip->ip6_src));
       bcopy(&ip->ip6_dst, dp, sizeof(ip->ip6_dst));
 
-      model->ArgusThisIpv6Frag = NULL;
-      model->ArgusThisLength -= sizeof(*ip);
-      model->ArgusSnapLength -= sizeof(*ip);
+      wire = model->ArgusThisLength - sizeof(*ip);
+      captured -= sizeof(*ip);
+      if (payload == 0 && nxt == IPPROTO_HOPOPTS)
+         payload = ArgusIPv6JumboLength(cursor, captured);
+      if ((uint32_t)wire > payload)
+         wire = payload;
+      if (captured > wire)
+         captured = wire;
 
-      model->ArgusThisUpHdr = (unsigned char *)(ip + 1);
-      nxt = ip->ip6_nxt;
-      ip++;
-       
-      while (!done) {
-         switch (nxt) {
-            case IPPROTO_FRAGMENT: {
-               /* F-22a fix: struct ip6_hbh is only 2 bytes (ip6h_nxt, ip6h_len), but
-                * this case reinterprets the same memory as struct ip6_frag (8 bytes:
-                * ip6f_nxt, ip6f_reserved, ip6f_offlg[2], ip6f_ident[4]) and dereferences
-                * tfrag->ip6f_offlg (bytes 2-3) below -- validate the full 8-byte
-                * ip6_frag struct, not just the 2-byte ip6_hbh alias. */
-               if (!STRUCTCAPTURED(model, *(struct ip6_frag *)ip)) {
-                  done++;
-                  break;
-               }
-               int offset = ((((struct ip6_hbh *)ip)->ip6h_len + 1) << 3);
-               struct ip6_frag *tfrag = (struct ip6_frag *) ip;
-
-               model->ArgusThisIpv6Frag = tfrag;
-               nxt = *(char *)ip;
-
-               if ((ntohs(tfrag->ip6f_offlg & IP6F_OFF_MASK)) != 0)
-                  done++;
-
-               ip = (struct ip6_hdr *)((char *)ip + offset);
-               model->ArgusThisLength -= offset;
-               model->ArgusSnapLength -= offset;
-               model->ArgusThisUpHdr  += offset;
-               break;
-            }
-
-            case IPPROTO_HOPOPTS:
-            case IPPROTO_DSTOPTS:
-            case IPPROTO_ROUTING: {
-               /* ip6h_len is read from the extension header itself, which must be
-                * confirmed captured before dereferencing it. */
-               if (!STRUCTCAPTURED(model, *(struct ip6_hbh *)ip)) {
-                  done++;
-                  break;
-               }
-               int offset = ((((struct ip6_hbh *)ip)->ip6h_len + 1) << 3);
-               nxt = *(char *)ip;
-               ip = (struct ip6_hdr *)((char *)ip + offset);
-               model->ArgusThisLength -= offset;
-               model->ArgusSnapLength -= offset;
-               model->ArgusThisUpHdr  += offset;
-               break;
-            }
-
-            default:
-               done++;
-               break;
+      while (nxt == IPPROTO_FRAGMENT || nxt == IPPROTO_HOPOPTS ||
+             nxt == IPPROTO_DSTOPTS || nxt == IPPROTO_ROUTING || nxt == IPPROTO_AH) {
+         int size;
+         if (captured < 2)
+            return NULL;
+         if (nxt == IPPROTO_FRAGMENT) {
+            size = sizeof(*frag);
+            frag = (struct ip6_frag *)cursor;
+         } else if (nxt == IPPROTO_AH) {
+            size = (cursor[1] + 2) * 4;
+            if (size < 12)
+               return NULL;
+            has_ah = 1;
+         } else {
+            size = (cursor[1] + 1) * 8;
          }
+         if (size > captured)
+            return NULL;
+         nxt = cursor[0];
+         /* The transport protocol may follow one or more extension headers. */
+         ArgusMatchIPv6NextHeader(model, nxt);
+         cursor += size;
+         wire -= size;
+         captured -= size;
+         if (frag && (frag->ip6f_offlg & IP6F_OFF_MASK))
+            break;
       }
+      if ((model->ArgusFlowKey & ARGUS_FLOW_KEY_CLASSIC5TUPLE) &&
+          !(frag && (frag->ip6f_offlg & IP6F_OFF_MASK)) &&
+          (nxt == IPPROTO_TCP || nxt == IPPROTO_UDP) && captured < 4)
+         return NULL;
+
+      model->ArgusThisIpHdr = ip;
+      model->ArgusThisIpv6Frag = frag;
+      model->ArgusThisUpHdr = cursor;
+      model->ArgusThisLength = wire;
+      model->ArgusSnapLength = captured;
+      model->ArgusThisSnapEnd = cursor + captured;
+      if (has_ah)
+         model->ArgusThisEncaps |= ARGUS_ENCAPS_AH;
 
       tflow->hdr.type       = ARGUS_FLOW_DSR;
       retn = tflow;
@@ -4815,24 +5721,10 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
          tflow->ipv6_flow.ip_p        = nxt;
          tflow->ipv6_flow.flow        = 0;
 
-         model->ArgusThisIpHdr = ip;
-
          if ((model->ArgusThisIpv6Frag) && ((ntohs(model->ArgusThisIpv6Frag->ip6f_offlg & IP6F_OFF_MASK)) != 0)) {
             tflow->fragv6_flow.ip_id = model->ArgusThisIpv6Frag->ip6f_ident;
             tflow->hdr.argus_dsrvl8.qual |= ARGUS_FRAGMENT;
          } else {
-            if (nxt == IPPROTO_AH) {
-               struct AHHeader *ah = (struct AHHeader *) model->ArgusThisUpHdr;
-
-               model->ArgusThisEncaps |= ARGUS_ENCAPS_AH;
-
-               if (STRUCTCAPTURED(model, *ah)) {
-                  nxt = ah->nxt;
-                  model->ArgusThisUpHdr = (unsigned char *)(ah + 1);
-                  tflow->ipv6_flow.ip_p = nxt;
-               }
-            }
-
             switch (nxt) {
                case IPPROTO_TCP: {
                   struct tcphdr *tp = (struct tcphdr *) model->ArgusThisUpHdr;
@@ -4921,17 +5813,32 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
                tflow->ipv6_flow.sport    = sport;
                tflow->ipv6_flow.dport    = dport;
             }
+         } else if (!(tflow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT)) {
+            /* Unidirectional transport tuples keep wire order. Fragment keys
+             * use the port slots for the fragment ID instead. */
+            memcpy(tflow->ipv6_flow.ip_src, saddr, sizeof(saddr));
+            memcpy(tflow->ipv6_flow.ip_dst, daddr, sizeof(daddr));
+            tflow->ipv6_flow.sport = sport;
+            tflow->ipv6_flow.dport = dport;
          }
 
-      } else {
-         if (model->ArgusFlowKey & ARGUS_FLOW_KEY_LAYER_3_MATRIX) {
-            tflow->hdr.subtype          = ARGUS_FLOW_LAYER_3_MATRIX;
-            tflow->hdr.argus_dsrvl8.qual = ARGUS_TYPE_IPV6;
-            tflow->hdr.argus_dsrvl8.len  = 9;
-            tflow->ipv6_flow.sport = 0;
-            tflow->ipv6_flow.dport = 0;
-            tflow->ipv6_flow.ip_p = 0;
+      } else if (model->ArgusFlowKey & ARGUS_FLOW_KEY_LAYER_3_MATRIX) {
+         tflow->hdr.subtype           = ARGUS_FLOW_LAYER_3_MATRIX;
+         tflow->hdr.argus_dsrvl8.qual = ARGUS_TYPE_IPV6;
+         tflow->hdr.argus_dsrvl8.len  = 9;
+
+         /* A matrix key contains only the two network-order addresses. */
+         if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL && memcmp(saddr, daddr, sizeof(saddr)) > 0) {
+            sp = daddr;
+            dp = saddr;
+            model->state |= ARGUS_DIRECTION;
+            tflow->hdr.subtype |= ARGUS_REVERSE;
          }
+         memcpy(tflow->ipv6_flow.ip_src, sp, sizeof(saddr));
+         memcpy(tflow->ipv6_flow.ip_dst, dp, sizeof(daddr));
+         tflow->ipv6_flow.sport = 0;
+         tflow->ipv6_flow.dport = 0;
+         tflow->ipv6_flow.ip_p = 0;
       }
    }
 
@@ -4957,7 +5864,6 @@ ArgusCreateIPv4Flow (struct ArgusModelerStruct *model, struct ip *ip)
       /* F-16 fix: ip->ip_hl must not be read until after the NULL/STRUCTCAPTURED
        * check above -- previously nxtHdr was computed from ip->ip_hl before this
        * point, dereferencing ip unconditionally. */
-      nxtHdr = (unsigned char *)((char *)ip + (ip->ip_hl << 2));
       model->ArgusThisIpHdr = ip;
  
 #ifdef _LITTLE_ENDIAN
@@ -4974,7 +5880,26 @@ ArgusCreateIPv4Flow (struct ArgusModelerStruct *model, struct ip *ip)
 #endif 
    
       hlen = tip->ip_hl << 2;
-      len = (tip->ip_len - hlen);
+      int fragmented = tip->ip_off & (IP_MF | 0x1fff);
+      int fragment_key = tip->ip_off & 0x1fff;
+      if (fragmented) {
+         int captured = ArgusAvailableBytes(model, (unsigned char *)ip);
+         len = ArgusIPv4FragmentLength(ip, model->ArgusThisLength);
+         model->ArgusThisIPv4FragmentLength = len;
+         if (!len || hlen > captured || ((ip->ip_p == IPPROTO_UDP || ip->ip_p == IPPROTO_TCP) &&
+                                         (captured - hlen < 4 || len < 4)))
+            fragment_key = 1; /* No usable transport key; account by IPv4 ID. */
+         nxtHdr = (unsigned char *)ip + (hlen <= captured ? hlen : captured);
+         model->ArgusSnapLength = hlen <= captured ? captured - hlen : 0;
+         if (model->ArgusSnapLength > (int)len)
+            model->ArgusSnapLength = len;
+         model->ArgusThisUpHdr = nxtHdr;
+         model->ArgusThisSnapEnd = nxtHdr + model->ArgusSnapLength;
+      } else {
+         len = tip->ip_len - hlen;
+         nxtHdr = (unsigned char *)ip + hlen;
+         model->ArgusSnapLength -= hlen;
+      }
 
       model->ArgusOptionIndicator = '\0';
       if ((ArgusOptionLen = (hlen - sizeof (struct ip))) > 0) {
@@ -4987,7 +5912,6 @@ ArgusCreateIPv4Flow (struct ArgusModelerStruct *model, struct ip *ip)
          model->ArgusOptionIndicator = 0;
 
       model->ArgusThisLength  = len;
-      model->ArgusSnapLength -= hlen;
 
       if (model->ArgusFlowKey & ARGUS_FLOW_KEY_CLASSIC5TUPLE) {
          bzero ((char *)model->ArgusThisFlow, sizeof(*model->ArgusThisFlow));
@@ -4998,7 +5922,7 @@ ArgusCreateIPv4Flow (struct ArgusModelerStruct *model, struct ip *ip)
 
          proto = ip->ip_p;
 
-         if (!(tip->ip_off & 0x1fff)) {
+         if (!fragment_key) {
             if (proto == IPPROTO_AH) {
                struct AHHeader *ah = (struct AHHeader *) nxtHdr;
 
@@ -5016,7 +5940,7 @@ ArgusCreateIPv4Flow (struct ArgusModelerStruct *model, struct ip *ip)
                case IPPROTO_TCP: {
                   model->ArgusThisFlow->ip_flow.smask = 0;
                   model->ArgusThisFlow->ip_flow.dmask = 0;
-                  if (len >= sizeof (struct tcphdr)) {
+                  if (fragmented || len >= sizeof (struct tcphdr)) {
                      struct tcphdr *tp = (struct tcphdr *) nxtHdr;
                      if (BYTESCAPTURED(model, *tp, 4)) {
                         sport = ntohs(tp->th_sport);
@@ -5028,7 +5952,7 @@ ArgusCreateIPv4Flow (struct ArgusModelerStruct *model, struct ip *ip)
                 case IPPROTO_UDP: {
                    model->ArgusThisFlow->ip_flow.smask = 0;
                    model->ArgusThisFlow->ip_flow.dmask = 0;
-                   if (len >= sizeof (struct udphdr)) {
+                    if (fragmented || len >= sizeof (struct udphdr)) {
                       struct udphdr *up = (struct udphdr *) nxtHdr;
                       if (BYTESCAPTURED(model, *up, 4)) {
                          sport = ntohs(up->uh_sport);
@@ -5218,13 +6142,10 @@ void
 setArgusTcpFallowTimeout (struct ArgusModelerStruct *model, int value)
 {
    if (model != NULL) {
-      /* F-2 fix: ARGUS_TCP_FALLOW_TIMEOUT (this value) is later used unchecked as an index into
-       * ArgusTimeOutQueue[ARGUSTIMEOUTQS] (ArgusModeler.c, TCP fallow-timeout path). Validate the
-       * range here, at the point the config value enters the model, rather than trusting the
-       * config file / CLI value all the way through to the array-index use. */
-      if ((value < 0) || (value > ARGUSTIMEOUTQS - 1)) {
+      /* The separate TCP fallow queue has its own configuration limit. */
+      if ((value < 0) || (value > ARGUS_MAX_TCP_FALLOW)) {
          ArgusLog (LOG_ERR, "setArgusTcpFallowTimeout: value %d out of range [0, %d]\n",
-                   value, ARGUSTIMEOUTQS - 1);
+                   value, ARGUS_MAX_TCP_FALLOW);
          return;
       }
       model->ArgusTCPFallowTimeout = value;
@@ -5311,7 +6232,7 @@ setArgusTunnelInformation(struct ArgusModelerStruct *model, char *optarg)
 int
 getArgusHashTableSize (struct ArgusModelerStruct *model)
 {
-   return(model->ArgusHashflag);
+   return(model->ArgusHashTableSize);
 }
 
 int
@@ -5647,12 +6568,12 @@ getArgusFragTimeout(struct ArgusModelerStruct *model) {
 
 int
 getArgusArpTimeout(struct ArgusModelerStruct *model) {
-   return (model->ArgusFRAGTimeout);
+   return (model->ArgusARPTimeout);
 }
 
 int
 getArgusOtherTimeout(struct ArgusModelerStruct *model) {
-   return (model->ArgusFRAGTimeout);
+   return (model->ArgusOtherTimeout);
 }
 
 
@@ -5675,28 +6596,7 @@ getArgusListenInterval(struct ArgusModelerStruct *model) {
 void
 setArgusFarReportInterval (struct ArgusModelerStruct *model, char *value)
 {
-   float fvalue;
-   char *ptr;
-   int i = *value;
-
-   if (((ptr = strchr(value, '.')) != NULL) || isdigit(i)) {
-      int ivalue = 0;
-
-      if (ptr != NULL) {
-         fvalue = atof(value);
-         model->ArgusFarReportInterval.tv_sec  = floorf(fvalue);
-         if (model->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) 
-            model->ArgusFarReportInterval.tv_usec = fabs(remainderf(fvalue, 1.0) * 1000000000);
-         else
-            model->ArgusFarReportInterval.tv_usec = fabs(remainderf(fvalue, 1.0) * 1000000);
-
-      } else {
-         if (isdigit(i)) {
-            ivalue = atoi(value);
-            model->ArgusFarReportInterval.tv_sec = ivalue;
-         }
-      }
-   }
+   ArgusParseInterval(&model->ArgusFarReportInterval, value, ARGUS_FRACTION_TIME);
 }
 
 int
@@ -5733,6 +6633,16 @@ setArgusHashflag(struct ArgusModelerStruct *model, int value)
    model->ArgusHashflag = value;
 }
 
+int
+getArgusCreationTime(struct ArgusModelerStruct *model) {
+   return (model->ArgusCreationTime);
+}
+
+void
+setArgusCreationTime(struct ArgusModelerStruct *model, int value)
+{
+   model->ArgusCreationTime = value;
+}
 
 int
 getArgusdflag(struct ArgusModelerStruct *model) {

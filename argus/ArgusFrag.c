@@ -77,6 +77,11 @@ ArgusCreateFRAGFlow (struct ArgusModelerStruct *model, void *ptr, unsigned short
 #endif
          model->state &= ~ARGUS_DIRECTION;
          if (STRUCTCAPTURED(model, *ip)) {
+            memset(model->ArgusThisFlow, 0, sizeof(*model->ArgusThisFlow));
+            model->ArgusThisFlow->hdr.type = ARGUS_FLOW_DSR;
+            model->ArgusThisFlow->hdr.subtype = ARGUS_FLOW_CLASSIC5TUPLE;
+            model->ArgusThisFlow->hdr.argus_dsrvl8.qual = ARGUS_TYPE_IPV4 | ARGUS_FRAGMENT;
+            model->ArgusThisFlow->hdr.argus_dsrvl8.len = 5;
             if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL) {
                if (tip->ip_src.s_addr > tip->ip_dst.s_addr) {
                   model->state |= ARGUS_DIRECTION;
@@ -85,8 +90,6 @@ ArgusCreateFRAGFlow (struct ArgusModelerStruct *model, void *ptr, unsigned short
                }
             }
  
-            model->ArgusThisFlow->hdr.argus_dsrvl8.qual |= ARGUS_FRAGMENT;
-
             if (model->state & ARGUS_DIRECTION) {
                model->ArgusThisFlow->ip_flow.ip_src   = tip->ip_dst.s_addr;
                model->ArgusThisFlow->ip_flow.ip_dst   = tip->ip_src.s_addr;
@@ -96,8 +99,6 @@ ArgusCreateFRAGFlow (struct ArgusModelerStruct *model, void *ptr, unsigned short
             }
             model->ArgusThisFlow->frag_flow.ip_p       = tip->ip_p;
             model->ArgusThisFlow->frag_flow.ip_id      = tip->ip_id;
-            model->ArgusThisFlow->frag_flow.pad[0]     = 0;
-            model->ArgusThisFlow->frag_flow.pad[1]     = 0;
             retn = model->ArgusThisFlow;
          }
          break;
@@ -126,12 +127,178 @@ ArgusCreateFRAGFlow (struct ArgusModelerStruct *model, void *ptr, unsigned short
    return (retn);
 }
 
-/*
-struct ArgusFragObject {
-   unsigned int fragnum, frag_id;
-   unsigned short totlen, currlen, maxfraglen, pad;
+/* Private capture window in IP-payload coordinates. The bitmap describes
+ * bytes actually captured; the existing range list describes bytes on wire. */
+#define FRAG_PAGE_BYTES 512
+struct ArgusFragmentPage {
+   unsigned char present[FRAG_PAGE_BYTES / 8];
+   unsigned char bytes[];
 };
-*/
+
+struct ArgusFragmentCapture {
+   unsigned int pages, limit, next;
+   int parent_index;
+   struct ArgusFragmentPage *page[];
+};
+
+void
+ArgusFreeFragmentCapture(struct ArgusFlowStruct *flow)
+{
+   struct ArgusFragmentCapture *capture = flow->frag_capture;
+   if (capture) {
+      for (unsigned int i = 0; i < capture->pages; i++)
+         if (capture->page[i])
+            ArgusFree(capture->page[i]);
+      ArgusFree(capture);
+      flow->frag_capture = NULL;
+   }
+}
+
+static struct ArgusFragmentCapture *
+ArgusFragmentCaptureWindow(struct ArgusFlowStruct *flow, unsigned int limit)
+{
+   struct ArgusFragmentCapture *capture = flow->frag_capture;
+   if (!capture && limit) {
+      if (limit > UINT16_MAX)
+         limit = UINT16_MAX;
+      unsigned int pages = (limit + FRAG_PAGE_BYTES - 1) / FRAG_PAGE_BYTES;
+      capture = ArgusCalloc(1, sizeof(*capture) + pages * sizeof(*capture->page));
+      if (capture) {
+         capture->pages = pages;
+         capture->limit = limit;
+         flow->frag_capture = capture;
+      }
+   }
+   return capture;
+}
+
+static void
+ArgusSaveFragmentBytes(struct ArgusFragmentCapture *capture, unsigned int offset,
+                       const unsigned char *data, int length)
+{
+   if (!capture || length <= 0 || offset >= capture->limit)
+      return;
+   unsigned int count = length;
+   if (count > capture->limit - offset)
+      count = capture->limit - offset;
+   while (count) {
+      unsigned int i = offset / FRAG_PAGE_BYTES, pos = offset % FRAG_PAGE_BYTES;
+      unsigned int size = capture->limit - i * FRAG_PAGE_BYTES;
+      if (size > FRAG_PAGE_BYTES)
+         size = FRAG_PAGE_BYTES;
+      struct ArgusFragmentPage *page = capture->page[i];
+      if (!page) {
+         /* A single late fragment need not allocate the intervening holes. */
+         page = ArgusCalloc(1, sizeof(*page) + size);
+         if (!page)
+            return;
+         capture->page[i] = page;
+      }
+      unsigned int n = size - pos;
+      if (n > count)
+         n = count;
+      memcpy(page->bytes + pos, data, n);
+      for (unsigned int bit = pos; bit < pos + n; bit++)
+         page->present[bit / 8] |= 1U << (bit % 8);
+      data += n;
+      offset += n;
+      count -= n;
+   }
+}
+
+static void
+ArgusCaptureLaterIPv4Fragment(struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
+                              const struct ip *ip, unsigned int offset)
+{
+   struct ArgusFlowStruct *parent = flow->canon.net.net_union.frag.parent;
+   unsigned int userlen = parent ? parent->userlen : flow->userlen;
+   int count = ArgusAvailableBytes(model, model->ArgusThisUpHdr);
+   /* Without fragment zero there are no ports for control-plane selection,
+    * or an application cursor (e.g. a variable-length RTP header). Pages
+    * are allocated only for observed bytes, within a single IPv4 datagram. */
+   if (!parent && model->ArgusControlMonitor && model->cps && (ip->ip_p == IPPROTO_TCP || ip->ip_p == IPPROTO_UDP))
+      userlen = ARGUS_MAXSNAPLEN;
+   if (count > 0 && userlen) {
+      unsigned int limit = UINT16_MAX;
+      if (ip->ip_p == IPPROTO_TCP)
+         limit = userlen + 60; /* maximum TCP header length */
+      if (offset < limit)
+         ArgusSaveFragmentBytes(ArgusFragmentCaptureWindow(flow, limit), offset, model->ArgusThisUpHdr, count);
+   }
+}
+
+void
+ArgusCaptureFirstIPv4Fragment(struct ArgusModelerStruct *model, struct ArgusFlowStruct *parent,
+                              struct ArgusFlowStruct *flow, const struct ip *ip, int index)
+{
+   const unsigned char *payload = (const unsigned char *)ip + ip->ip_hl * 4;
+   unsigned char *app = model->ArgusThisUpHdr;
+   if (model->ArgusThisIpHdr != ip || app < payload || app > model->ArgusThisSnapEnd)
+      return;
+   unsigned int start = app - payload;
+   unsigned int limit = start + parent->userlen;
+   if (ip->ip_p == IPPROTO_TCP && start < sizeof(struct tcphdr))
+      return;
+   if (ip->ip_p == IPPROTO_UDP) {
+      if (start < sizeof(struct udphdr))
+         return;
+      unsigned int udp_length = ntohs(((const struct udphdr *)payload)->uh_ulen);
+      if (limit > udp_length)
+         limit = udp_length;
+   }
+   int count = ArgusAvailableBytes(model, app);
+   struct ArgusFragmentCapture *capture = flow ? ArgusFragmentCaptureWindow(flow, limit) : NULL;
+   if (!capture) {
+      ArgusAppendUserData(parent, index, app, count, ARGUS_STATUS);
+      return;
+   }
+   if (!capture->parent_index) {
+      capture->parent_index = index;
+      capture->next = start;
+      if (capture->limit > limit)
+         capture->limit = limit;
+   }
+   /* Preserve normal first-packet capture, including its place relative to
+    * other datagrams. A second copy can supply a previously truncated tail. */
+   unsigned int end = start + count;
+   if (end > capture->limit)
+      end = capture->limit;
+   if (start <= capture->next && capture->next < end) {
+      ArgusAppendUserData(parent, index, app + (capture->next - start), end - capture->next, ARGUS_STATUS);
+      capture->next = end;
+   }
+}
+
+static void
+ArgusMergeFragmentObservation(struct ArgusFlowStruct *flow, struct ArgusFlowStruct *parent)
+{
+   struct ArgusFragmentCapture *capture = flow->frag_capture;
+   struct ArgusIPAttrStruct *attr = &flow->canon.attr;
+   unsigned char flags = attr->hdr.argus_dsrvl8.qual & (ARGUS_IPATTR_FRAG_INVALID | ARGUS_IPATTR_FRAG_OVERLAP);
+   if (flags) {
+      if (parent->status & ARGUS_RECORD_WRITTEN)
+         ArgusZeroRecord(parent);
+      parent->canon.attr.hdr.argus_dsrvl8.qual |= flags;
+      if (flags & ARGUS_IPATTR_FRAG_INVALID)
+         parent->canon.attr.invalid_fragment = attr->invalid_fragment;
+      attr->hdr.argus_dsrvl8.qual &= ~flags;
+   }
+   while (capture && capture->parent_index && capture->next < capture->limit) {
+      struct ArgusFragmentPage *page = capture->page[capture->next / FRAG_PAGE_BYTES];
+      unsigned int pos = capture->next % FRAG_PAGE_BYTES, n = 0;
+      if (!page)
+         break;
+      while (pos + n < FRAG_PAGE_BYTES && capture->next + n < capture->limit &&
+             (page->present[(pos + n) / 8] & (1U << ((pos + n) % 8))))
+         n++;
+      if (!n)
+         break;
+      if (parent->status & ARGUS_RECORD_WRITTEN)
+         ArgusZeroRecord(parent);
+      ArgusAppendUserData(parent, capture->parent_index, page->bytes + pos, n, ARGUS_STATUS);
+      capture->next += n;
+   }
+}
 
 int
 ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flowstr, unsigned char state, unsigned short proto)
@@ -146,6 +313,7 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
    struct ArgusFragOffsetStruct *nxtfragOffset = NULL;
 
    int offset = 0, length = 0, end = 0, newbytes = 1, found = 0;
+   int overlap = 0;
 
 /* so the trick is to deal with out of order and missing fragments */
 /* so lets figure out if this is the next chunk and get out fast if it is */
@@ -156,7 +324,7 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
 
          up_p = ip->ip_p;
          offset = (ntohs(ip->ip_off) & 0x1fff) << 3;
-         length = ntohs(ip->ip_len) - (ip->ip_hl * 4);
+         length = model->ArgusThisIPv4FragmentLength;
          end = offset + length;
          break;
       }
@@ -185,6 +353,29 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
 
       if (net->hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG) {
          frag = &net->net_union.frag;
+         frag->fragnum++;
+         if (proto == ETHERTYPE_IP) {
+            struct ip *ip = model->ArgusThisIpHdr;
+            struct ArgusFlowStruct *parent = frag->parent;
+            if (parent && (parent->status & ARGUS_RECORD_WRITTEN) && flowstr->qhdr.queue == &parent->frag) {
+               /* A child hit is activity on the parent too. Schedule a new
+                * report even if no further transport packet hits its key. */
+               ArgusZeroRecord(parent);
+               if (parent->qhdr.queue && parent->qhdr.queue != model->ArgusStatusQueue) {
+                  ArgusRemoveFromQueue(parent->qhdr.queue, &parent->qhdr, ARGUS_LOCK);
+                  ArgusPushQueue(model->ArgusStatusQueue, &parent->qhdr, ARGUS_LOCK);
+               }
+            }
+            if (!length) {
+               /* The packet was counted. Keep its identity, but it supplies
+                * neither payload coverage nor a terminal datagram length. */
+               flowstr->canon.attr.hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_FRAG_INVALID;
+               flowstr->canon.attr.invalid_fragment = (uint32_t)ntohs(ip->ip_id) << 16 | ntohs(ip->ip_off);
+               return 0;
+            }
+            if (offset)
+               ArgusCaptureLaterIPv4Fragment(model, flowstr, ip, offset);
+         }
          frag->totbytes += model->ArgusThisLength;
 
 /* is this the first fragment chunk seen ?*/
@@ -228,7 +419,7 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
 /* this frag overlaps, so chop this frag, set overlap, and then continue */
                         offset = nxtfragOffset->start;
                         fragOffset->end = nxtfragOffset->start;
-                        flowstr->canon.net.hdr.argus_dsrvl8.qual |= ARGUS_FRAGOVERLAP;
+                        overlap = 1;
                         prvfragOffset = fragOffset;
                         fragOffset = nxtfragOffset;
                      }
@@ -246,7 +437,7 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
                      } else {
 /* so end is in or past this frag, if past, then remove the smaller frag in list and start over */
                         if (end > fragOffset->end) {
-                           flowstr->canon.net.hdr.argus_dsrvl8.qual |= ARGUS_FRAGOVERLAP;
+                           overlap = 1;
                            frag->bytes -= (fragOffset->end - fragOffset->start);
 /* if there is a nxt fragment, replace the overlaping frag (fragOffset) with it */
                            if (fragOffset->nxt != NULL) {
@@ -272,7 +463,7 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
                            fragOffset = &frag->offsets;
                         } else {
 /* so (end < fragOffset->end), overlap but account for previous missing chunk */
-                           flowstr->canon.net.hdr.argus_dsrvl8.qual |= ARGUS_FRAGOVERLAP;
+                           overlap = 1;
                            end = fragOffset->start;
                            fragOffset->start = offset;
                            found = 1;
@@ -287,12 +478,12 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
                      if ((offset == fragOffset->start) && (end == fragOffset->end))
                         flowstr->canon.net.hdr.argus_dsrvl8.qual |= ARGUS_SRC_PKTS_RETRANS;
                      else
-                        flowstr->canon.net.hdr.argus_dsrvl8.qual |= ARGUS_FRAGOVERLAP;
+                        overlap = 1;
                      newbytes = 0;
                      found = 1;
                   } else {
 /* this end extends beyond this frag, so clip and continue */
-                     flowstr->canon.net.hdr.argus_dsrvl8.qual |= ARGUS_FRAGOVERLAP;
+                     overlap = 1;
 /* if we do, chop this frag, set overlap, and then continue */
                      if ((fragOffset->nxt != NULL) && (fragOffset->nxt->start < end)) {
                            offset = fragOffset->nxt->start;
@@ -306,6 +497,11 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
                }
             }
 
+            if (overlap) {
+               net->hdr.argus_dsrvl8.qual |= ARGUS_FRAGOVERLAP;
+               if (proto == ETHERTYPE_IP)
+                  flowstr->canon.attr.hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_FRAG_OVERLAP;
+            }
             if (flowstr->canon.net.hdr.argus_dsrvl8.qual & ARGUS_FRAGOVERLAP)
 /* first check the TCP header overlap condition */
                if ((up_p == IPPROTO_TCP) && ((offset > 0) && (offset < 2)))
@@ -316,8 +512,6 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
          if (newbytes)
             frag->bytes += end - offset;
 
-         frag->fragnum++;
-
          if (model->ArgusThisLength > frag->maxfraglen)
             frag->maxfraglen = model->ArgusThisLength;
 
@@ -326,8 +520,7 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
                struct ip *iphdr = (struct ip *)model->ArgusThisIpHdr;
 
                if (!(ntohs(iphdr->ip_off) & IP_MF))
-                  frag->totlen = ((ntohs(iphdr->ip_off) & 0x1fff) << 3) +
-                                  (ntohs(iphdr->ip_len) - (iphdr->ip_hl << 2));
+                  frag->totlen = ((ntohs(iphdr->ip_off) & 0x1fff) << 3) + length;
                break;
             }
             case ETHERTYPE_IPV6: {
@@ -428,26 +621,17 @@ ArgusUpdateParentFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct 
    struct ArgusNetworkStruct *net = NULL;
    struct ArgusFragObject *frag = NULL;
    struct ArgusFlowStruct *parent;
-   int retn = 0, found = 0;
+   int retn = 0;
 
-   if (flowstr->canon.metric.src.pkts || flowstr->canon.metric.dst.pkts) {
-      if ((net = (struct ArgusNetworkStruct *) flowstr->dsrs[ARGUS_FRAG_INDEX]) != NULL) {
-         frag = &net->net_union.frag;
-         if ((parent = frag->parent) != NULL) {
-            if (flowstr->qhdr.queue == &parent->frag) {
-               found++;
-            } else {
-            }
-         }
-   
-      } else {
-#ifdef ARGUSDEBUG
-         ArgusDebug (2, "ArgusUpdateFRAGState(0x%x, 0x%x) parent has no frag struct", model, flowstr);
-#endif 
-         return (retn);
-      }
+   net = (struct ArgusNetworkStruct *)flowstr->dsrs[ARGUS_FRAG_INDEX];
+   if (net && net->hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG) {
+      frag = &net->net_union.frag;
+      parent = frag->parent;
+      if (!parent || flowstr->qhdr.queue != &parent->frag)
+         return 0;
+      ArgusMergeFragmentObservation(flowstr, parent);
 
-      if (found) {
+      if (flowstr->canon.metric.src.pkts || flowstr->canon.metric.dst.pkts) {
          struct ArgusTimeObject *ftime = NULL, *ptime = NULL;
          struct ArgusSystemFlow *flow = NULL;
          struct ArgusMetricStruct *metrics = NULL;
@@ -545,13 +729,8 @@ ArgusUpdateParentFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct 
             }
             parent->dsrindex |= 1 << ARGUS_TIME_INDEX;
          }
-         retn = 1;
-
-      } else {
-#ifdef ARGUSDEBUG
-         ArgusDebug (2, "ArgusUpdateParentFlow(0x%x) did not find parent 0x%x\n", flowstr, parent);
-#endif 
       }
+      retn = 1;
    }
 
 #ifdef ARGUSDEBUG

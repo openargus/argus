@@ -29,15 +29,17 @@ Rules:
 
 The sensor's configuration model is a simple two-step, single-pass process, from `main()`:
 
-1. **`/etc/argus.conf` loads first, unconditionally, if it exists** — checked with `stat()` before command
-   line parsing begins. This is the *only* automatically-searched config file.
+1. **`/etc/argus.conf` loads first, if it exists, unless `-F` or `-X` appears anywhere on the command line**
+   — a preliminary scan of `argv` suppresses the implicit `/etc/argus.conf` load whenever `-F` or `-X` is
+   present. `/etc/argus.conf` is the *only* automatically-searched config file.
 2. **Command-line arguments are then parsed once, left to right**, via a single `getopt()` loop. `-F <file>`
-   loads an additional config file at exactly the point it appears in the argument list. Any flag appearing
-   later on the command line overrides a value set earlier (by `/etc/argus.conf` or an earlier `-F` file).
+   loads an explicit config file at the exact point it appears in the argument list, and `-X` clears prior
+   configuration. Any flag appearing later on the command line overrides a value set earlier (by
+   `/etc/argus.conf` or an earlier `-F` file).
 
 ```bash
-# /etc/argus.conf loads first (if present), then this -F file, then -i overrides
-# whatever interface either config file set, because it comes last on the command line
+# Because -F is present, /etc/argus.conf is skipped; site.conf loads at -F,
+# then -i eth0 overrides whatever interface site.conf set because it comes later
 argus -F /etc/argus/site.conf -i eth0
 ```
 
@@ -81,8 +83,11 @@ variable is not in this list, the sensor's config-file parser does not recognize
 
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
-| `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
-| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Seconds between checks for new/changed interfaces (1–60, default 1). |
+| `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
+| `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Fallback interface scan interval for `ind:all` (1–60 seconds, default 2). Decimal `10`, octal `010` and hexadecimal `0x10` mean 10, 8 and 16 seconds. Values outside 1–60 are clamped after integer validation. Threaded macOS and Linux sensors use kernel notifications when available. `ind:all` includes loopback and interfaces without IP addresses. |
+| `ARGUS_INTERFACE_ADDRESS` | none | Repeatable `source,address/prefix` fallback for [endpoint locality](#endpoint-locality). Does not configure an OS interface. |
+| `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). New pairs are dropped at capacity. The source ID's `inf` field carries the numeric sFlow sub-agent ID; this limit does not restrict its value. |
+| `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |
 | `ARGUS_BIND_IP` | `-B` | Select the local IP address or addresses for an enabled `ARGUS_ACCESS_PORT`, comma-separated. Without this setting, an enabled access port listens only on `::1` and `127.0.0.1`; specify a non-loopback address explicitly for external TCP access. |
 | `ARGUS_PCAP_BUF_SIZE` | none | libpcap capture buffer size; accepts `K`/`M`/`G` suffixes, e.g. `1G`. |
@@ -93,6 +98,8 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | `ARGUS_PACKET_CAPTURE_ON_PROTO` | none | Limit raw packet capture to specific protocols. |
 | `ARGUS_PACKET_CAPTURE_ON_ERROR` | none | Trigger raw packet capture on error conditions. |
 
+Each `cisco:` input has 256 exporter slots. Existing sessions can refresh templates at capacity; a slot is reclaimed when all its templates have expired (30 minutes without a template refresh). Template count and byte limits still apply. Admission warnings distinguish sender and input-pool limits, with cumulative counts and a final summary when the input closes. NetFlow UDP sender addresses are not authenticated: restrict `cisco:` capture filters to expected exporters and enforce source-address filtering on the monitoring network. Exporters behind one NAT share a sender quota.
+
 `bond`/`dup`/`ind` are Argus's own interface-combination keywords — they are unrelated to OS-level
 bonding or VLAN subinterfaces, which Argus treats as ordinary interface names if the OS exposes them
 that way.
@@ -102,12 +109,37 @@ that way.
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_FLOW_TYPE` | none | `Uni` or `Bi` (case-insensitive prefix match — `"Uni..."` / `"Bi..."`), i.e. unidirectional or bidirectional flow tracking. |
-| `ARGUS_FLOW_KEY` | none | Space/`+`-separated combination of: `CLASSIC_5_TUPLE`, `LAYER_2`, `LOCAL_MPLS`, `COMPLETE_MPLS`, `VLAN`, `LAYER_2_MATRIX`, `LAYER_3_MATRIX`. Default is `CLASSIC_5_TUPLE` if unset. |
+| `ARGUS_FLOW_KEY` | none | Defaults to `CLASSIC_5_TUPLE` when omitted. Each explicit definition requires exactly one base. See the combinations below. |
 | `ARGUS_IP_TIMEOUT`, `ARGUS_TCP_TIMEOUT`, `ARGUS_ICMP_TIMEOUT`, `ARGUS_IGMP_TIMEOUT`, `ARGUS_FRAG_TIMEOUT`, `ARGUS_ARP_TIMEOUT`, `ARGUS_OTHER_TIMEOUT` | none | Per-protocol flow-cache idle timeout in seconds. Defaults: IP 30, TCP 60, ICMP 5, IGMP 30, Frag 5, ARP 5, Other 30. Max 65534. |
 | `ARGUS_TCP_FALLOW_TIMEOUT` | none | Moves an idle TCP flow into an extended "fallow" timeout queue (instead of deleting it) when its last observed state was not LISTEN/CLOSED/CLOSING, to retain syn/synack-direction knowledge for long-lived, otherwise-quiet sessions. `0` (default) disables the feature; valid range when enabled is 1–65533 seconds. |
-| `ARGUS_HASHTABLE_SIZE` | none | Flow classification hash table size. Default 4096 (suited to <1M flows/day). For 40–100G sensors, the man page recommends >10M (`0x1000000`). |
+| `ARGUS_HASHTABLE_SIZE` | `-H <size>` | Bucket count per flow table. Compiled default: 16,777,216. Use a positive decimal integer. |
+| `ARGUS_FLOW_CACHE_MAX_FLOWS` | none | Maximum live flow objects across all source models (default 1,000,000). Objects are allocated on demand. When full, the sensor declines new flows and continues tracking existing ones until slots are freed. |
 | `ARGUS_TRACK_DUPLICATES` / `ARGUS_DEDUP` | none | Duplicate packet detection/handling. |
 | `ARGUS_GENERATE_HASH_METRICS` | none | Export the flow hash value as a DSR (`ARGUS_FLOW_HASH_DSR` — see `docs/data-model.md`). |
+
+Choose one base: `CLASSIC_5_TUPLE`, `LAYER_2_MATRIX` or `LAYER_3_MATRIX`.
+Any base can include `VLAN` and one of `LOCAL_MPLS` or `COMPLETE_MPLS`.
+`LAYER_2` can extend the classic or layer-3 base; `LAYER_2_MATRIX` already
+includes those fields. Both MPLS names currently use the first label stack
+entry, including its control bits and TTL. Neither compares the full stack.
+
+Use complete, case-insensitive names in any order, separated by whitespace
+or `+`. For example, `CLASSIC_5_TUPLE+VLAN` keeps conversations separate
+within each VLAN, while `VLAN+LAYER_3_MATRIX` groups ports by address pair
+and VLAN. Each line replaces the previous key. A missing base (`VLAN` alone),
+conflicting or repeated terms, and empty terms such as `CLASSIC_5_TUPLE++VLAN`
+stop startup with a configuration error.
+
+Size each table for the flows active **at the same time**. Each source model, including
+each sFlow exporter, has its own table. On a 64-bit sensor the default array reserves
+128 MiB of address space per model. The allocator can supply zero-filled pages on demand;
+even a short capture with many distinct flows can touch most pages. Budget for the full
+array separately from `ARGUS_FLOW_CACHE_MAX_FLOWS`.
+
+The sample configurations explicitly select 4,096 or 8,192 buckets (32 or 64 KiB on
+64-bit systems). These settings suit small working sets. More simultaneous flows per
+bucket increase lookup costs. Changing the bucket count also changes the index in
+the optional flow hash DSR. Keep the same setting when comparing those indices.
 
 ### Metrics / feature toggles
 
@@ -116,12 +148,15 @@ that way.
 | `ARGUS_GENERATE_RESPONSE_TIME_DATA` | `-R` | Report data suited to app-response-time / RTT calculation. |
 | `ARGUS_GENERATE_PACKET_SIZE` | `-Z` | Generate packet-size data. |
 | `ARGUS_PACKET_SIZE_HISTOGRAM` | none | Enable packet-size histogram DSR. |
-| `ARGUS_GENERATE_JITTER_DATA` | none | Generate jitter metrics (`ARGUS_JITTER_DSR`). |
-| `ARGUS_JITTER_HISTOGRAM` | none | Jitter histogram variant. |
-| `ARGUS_GENERATE_MAC_DATA` | none | Include L2 MAC DSR. |
-| `ARGUS_GENERATE_APPBYTE_METRIC` | none | Application-byte counting. |
+| `ARGUS_GENERATE_JITTER_DATA` | `-J` | Generate jitter metrics (`ARGUS_JITTER_DSR`). |
+| `ARGUS_JITTER_HISTOGRAM` | none | Reserved jitter histogram variable (parsed, currently a no-op in `ArgusParseResourceFile()`). |
+| `ARGUS_GENERATE_MAC_DATA` | `-m` | Include the L2 MAC DSR. For recognized PRP-0/1 trailers, emit directional LAN A/B totals, matched pairs and signed skew; ordinary MAC DSRs remain v0. |
+| `ARGUS_PRP0_HEURISTIC` | none | Also recognize suffixless trailers on opaque Ethernet payloads; default `no`. |
+| `ARGUS_GENERATE_APPBYTE_METRIC` | `-A` | Application-byte counting. |
 | `ARGUS_GENERATE_TCP_PERF_METRIC` | none | TCP performance metrics. |
 | `ARGUS_GENERATE_BIDIRECTIONAL_TIMESTAMPS` | none | Separate src/dst timestamps. |
+| `ARGUS_GENERATE_CREATION_TIME` | none | Emit persistent flow creation timestamp DSR (`ARGUS_CONTEXT_DSR`, slot 25) preserved across status-window resets. Default `yes`. |
+| `ARGUS_GENERATE_LOCALITY` | none | Emit numeric `sloc` and `dloc` in `ARGUS_LOCAL_DSR` for IP endpoints, including IPv4 ARP. Default `no`. |
 | `ARGUS_GENERATE_START_RECORDS` | none | Emit an explicit record at flow start (in addition to status/stop). |
 | `ARGUS_CAPTURE_DATA_LEN` | `-U <bytes>` | Number of user/application payload bytes to capture (`ARGUS_DATA_DSR` — see `docs/data-model.md` §4). **Data-sensitivity implication: nonzero here means raw payload bytes, not just metadata, are captured.** |
 | `ARGUS_ENCAPS_CAPTURE` | none | Capture encapsulation headers for debugging unknown tunnel types. Default `no`. |
@@ -136,6 +171,46 @@ that way.
 Note: the sensor has no alerting concept — it emits flow records; alerting on patterns like SYN floods or
 port scans is client/analyst tooling built on top of the record stream, not a sensor feature.
 
+`ARGUS_GENERATE_MAC_DATA` controls **emission**, not PRP recognition. The Ethernet parser always validates
+PRP-1 and boundary-validated PRP-0 trailers; `ARGUS_PRP0_HEURISTIC=yes` additionally enables
+tail-only PRP-0 recognition on opaque EtherTypes (default: no). `-m` / MAC reporting is required before a
+MAC-v2 PRP observation is included in a flow record. PRP accounting is flow-local and directional, while the
+ordinary Metric DSR continues to count physical packets and bytes without PRP copy suppression.
+
+PRP supervision frames (post-VLAN EtherType `0x88fb`) use the Network DSR and are emitted independently of
+the MAC option. Enable `ARGUS_CAPTURE_FULL_CONTROL_DATA=yes` / `-C` when the bounded supervision metadata
+must be accompanied by the captured supervision payload in the existing User Data DSR.
+
+#### Endpoint locality
+
+```ini
+ARGUS_GENERATE_LOCALITY=yes
+ARGUS_INTERFACE_ADDRESS=en0,192.0.2.10/24
+ARGUS_INTERFACE_ADDRESS=en0,2001:db8:1::10/64
+```
+
+For each endpoint, an assigned address scores **0**, another address on an assigned
+subnet scores **1**, and any other address scores **2**. No assignment for that
+family means `2,2`; disabling labeling omits the DSR entirely. Specify a **host
+address and prefix**, retaining host bits. `/32` and `/128` match only the host.
+Live assignments (including aliases) take precedence over configured addresses
+for the same interface and family. `ind:` sources are separate; `bond:` and
+`dup:` use the union of their members' effective assignments.
+
+Labels use the assignments in effect when each report is generated. Live
+inventory updates use interface notifications where available and
+`ARGUS_INTERFACE_SCAN_INTERVAL` for fallback scans. For `-r`, use the exact input
+path as the source name (without the `sflow:` or `cisco:` mode prefix). For a
+live sFlow listener use its full `sflow://...` input name. Explicit assignments
+on an import input apply to all its exporters; neither imports nor file replay
+inherit addresses from the collector host. `-X` resets both settings.
+
+When rewriting sensor records with `ralabel` 5.0.4, default direction correction
+can swap the IPv4 or IPv6 endpoint scores even with `RALABEL_LOCALITY_OVERWRITE=no`.
+To preserve the scores, put `RA_RECORD_CORRECTION=no` in the client configuration
+passed to `ralabel -F`. Check `sloc` and `dloc` against `saddr` and `daddr`
+after rewriting.
+
 ### Output
 
 | Variable | CLI equiv. | Purpose |
@@ -143,8 +218,8 @@ port scans is client/analyst tooling built on top of the record stream, not a se
 | `ARGUS_OUTPUT_FILE` | `-w <file>` | Write to file. Supports up to 5 concurrent files, each with its own optional filter: `ARGUS_OUTPUT_FILE=/path/to/file "filter expr"`. |
 | `ARGUS_OUTPUT_STREAM` | `-w argus-udp://host:port` | Write to a remote host over UDP (unregistered/unsolicited push), up to 5 concurrent streams, each with its own optional filter: `ARGUS_OUTPUT_STREAM="argus-udp://224.0.20.21:561 'filter'"`. |
 | `ARGUS_ACCESS_PORT` | `-P <port>` | Enables a **listening** TCP port for clients to pull data. `0` disables the listener. With a positive port and no `ARGUS_BIND_IP`, Argus listens only on `::1` and `127.0.0.1`; external TCP access requires both a positive port and an explicit non-loopback bind address. This is distinct from `ARGUS_OUTPUT_STREAM`'s sensor-push model. |
-| `ARGUS_FLOW_STATUS_INTERVAL` | `-S <secs>` | How often a status record is emitted for ongoing flows. |
-| `ARGUS_MAR_STATUS_INTERVAL` | none | MAR (management/health) record interval — see `docs/data-model.md` §6 for what's in a MAR. |
+| `ARGUS_FLOW_STATUS_INTERVAL` | `-S <secs>` | Status interval for active flows. Default 5 seconds. Fractional seconds are supported. |
+| `ARGUS_MAR_STATUS_INTERVAL` | `-M <secs>` | Management/health record interval. Default 60 seconds. See `docs/data-model.md` §6. |
 | `ARGUS_MAR_INTERFACE_INTERVAL` | none | Interface-specific MAR interval. |
 
 **Note:** file output is `ARGUS_OUTPUT_FILE`, remote output is `ARGUS_OUTPUT_STREAM` — they are not
@@ -154,24 +229,31 @@ interval in seconds; it is unrelated to socket/host configuration.
 There is no file-rotation-by-size/time, output buffer-size tuning, or output compression variable in the
 sensor's config system. See `docs/architecture.md` §6 for the output-capability description.
 
+For external rotation of a named regular file, rename the old file and create an empty
+replacement at the same path, writable by the sensor. Argus checks the device and inode
+on output, at most once per second. Allow for complete records to reach the old file
+until the switch. The empty replacement begins with a START management record.
+
 ### Security / access control
 
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_BIND_IP` | `-B` | (see Interfaces table above) selects listener addresses. It is required with a non-loopback address to intentionally expose `ARGUS_ACCESS_PORT` beyond the local host. |
+| `ARGUS_MIN_SSF` / `ARGUS_MAX_SSF` | none | Minimum and maximum SASL security strength factors for client connections. Defaults: `0` and `0`. |
 
-TCP-wrapper (`hosts.allow`/`hosts.deny`) and SASL authentication are real (see `docs/architecture.md`
-§8), but are **not controlled via `argus.conf` variables** — they're compiled-in behavior
-(`#include <tcpd.h>`, `#ifdef ARGUS_SASL`) configured through the standard system files
-(`/etc/hosts.allow`, `/etc/hosts.deny`) or SASL's own configuration, not through Argus-specific config
-variables.
+When built with libwrap, Argus checks `/etc/hosts.allow` and `/etc/hosts.deny` for each incoming TCP
+connection before sending the initial management record or starting SASL. The daemon name in these
+rules is the executable basename (normally `argus`). Argus also refuses hosts that libwrap identifies
+as `PARANOID` (hostname/address mismatch). Unix-domain sockets are outside this host-based policy.
+`./configure` detects libwrap automatically; use `--with-wrappers` to require it or
+`--without-wrappers` to disable it. SASL authentication is a separate build and configuration option.
 
 ### Debug / logging
 
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_DEBUG_LEVEL` | `-D <n>` | Debug verbosity (requires debug-enabled build). Default 0. |
-| `ARGUS_LOG_DISPLAY_PRIORITY` | none | Controls which syslog priority levels are shown. |
+| `ARGUS_LOG_DISPLAY_PRIORITY` | `-k <level>` | Controls which syslog priority levels (0–7) are shown. |
 
 ### Miscellaneous
 
@@ -179,7 +261,6 @@ variables.
 |---|---|---|
 | `ARGUS_ENV` | none | Sets an OS/library-level environment variable via `putenv()` for dependencies like PF_RING — **does not configure Argus itself.** See §2 above. |
 | `ARGUS_TIMESTAMP_TYPE` | none | Packet timestamp source/type selection. |
-| `ARGUS_MIN_SSF` / `ARGUS_MAX_SSF` | none | Sampling/subsampling-factor bounds. |
 
 ## 4. Interface specification syntax (detail)
 
@@ -194,6 +275,7 @@ directly:
 -i dup:[bond:en0,en1],en2/srcid
 -i en0/srcid -i en1/srcid       (equivalent to '-i ind:en0/srcid,en1/srcid')
 -i en0 en1                       (equivalent to '-i bond:en0,en1')
+-i sflow://[host:]port           (live UDP sFlow v5 datagram listener)
 ```
 
 - `ind:` — track each listed interface independently (separate flow state per interface).
@@ -237,33 +319,54 @@ ARGUS_OUTPUT_STREAM="argus-udp://collector.example.com:561"
 
 ## 6. Validating configuration
 
-There is no `-V`/"validate only" flag. Options for checking configuration:
+There is no validate-only flag. To check startup and record generation without opening
+a capture interface, replay a known pcap using a staging copy of the configuration.
+Use a fresh output filename. Remove or redirect any configured raw packet dump, and
+use paths and credentials appropriate to the staging host.
 
 ```bash
-# Run in foreground with debug output to see what's being parsed/applied
-argus -F /etc/argus.conf -D 1 -d
-
-# Short capture test, then inspect with a client program
-timeout 60 argus -F /etc/argus.conf -i eth0 -w /tmp/test.argus
-# (radump/ra are client-repo tools, not part of this sensor)
+argus -X -F staging.conf -P 0 -r sample.pcap -w sample.argus
 ```
 
-## 7. Related documentation
+Check the exit status and startup diagnostics. This unpaced replay exercises configuration,
+flow processing and file output. It does not exercise a live interface, the TCP access
+port or periodic event programs.
+
+## 7. Upgrading a 5.0.4 sensor
+
+1. Save the executable, site configuration and service definition together. Retain the
+   last pre-upgrade status timestamp and sensor ID so that a restart gap is identifiable.
+2. Replay the same pcap with both versions into separate files. Compare the sensor ID,
+   flow keys, packet/byte totals and metrics your site uses. The wire format remains v5;
+   new optional data and corrected management counters can change record content.
+3. Check the collector path. If a TCP collector previously relied on a wildcard bind,
+   configure its intended **local sensor address** with `ARGUS_BIND_IP`. An enabled
+   access port with no bind address now defaults to loopback. Preserve any required
+   SASL and host-access settings.
+4. Carry forward the site's table size and flow-key settings. The compiled bucket count
+   remains 16,777,216; the packaged examples choose smaller tables. Check the
+   [flow limit](#flow-model) against the expected concurrent flow count. MARs
+   report capture drops; they do not report flow-cache admission refusals.
+5. Before switching the production service, run the candidate with its own output path
+   and port. Verify capture on the intended interfaces, delivery after a subscriber
+   reconnects, external file rotation and a final STOP on graceful shutdown. At cutover,
+   check the new START and advancing status and flow records at the collector. If those
+   checks fail, restore the saved executable and configuration and document the gap.
+
+## 8. Related documentation
 
 - [`man/man5/argus.conf.5`](../man/man5/argus.conf.5) — the primary authoritative reference; this document
   is a curated/cross-referenced summary of it, not a replacement.
 - [`docs/architecture.md`](architecture.md) — sensor process/component architecture.
 - [`docs/data-model.md`](data-model.md) — wire format and DSR reference; several config variables above
-  directly control which DSRs get populated (jitter, packet-size histogram, MAC, hash metrics, keystroke,
-  data-capture length).
+  directly control which DSRs get populated (jitter, packet-size histogram, MAC/PRP, flow creation time,
+  hash metrics, keystroke, data-capture length).
 
 ---
 
 ## Known gaps
 
-1. `ARGUS_COLLECTOR` appears in `ArgusResourceFileStr[]` and is parsed, but its `case` body is a no-op
-   (`break;` with no action) — likely a legacy or reserved variable. Its intended behavior (if any) is
-   undocumented.
-2. A handful of default values above (`ARGUS_HASHTABLE_SIZE=4096`, `ARGUS_MIN_SSF`/`ARGUS_MAX_SSF`
-   bounds) are transcribed from the man page rather than independently re-derived from source; treat as
-   generally reliable but not exhaustively cross-checked.
+1. `ARGUS_COLLECTOR` and `ARGUS_JITTER_HISTOGRAM` appear in `ArgusResourceFileStr[]` and are recognized by
+   the config parser, but `ARGUS_COLLECTOR` has an empty `case` body (`break;`) and `ARGUS_JITTER_HISTOGRAM`
+   has no `case` handler in `ArgusParseResourceFile()` — both are legacy or reserved no-ops.
+2. The `ARGUS_MIN_SSF`/`ARGUS_MAX_SSF` bounds above are transcribed from the man page.

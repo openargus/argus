@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdatomic.h>
 
 #include <string.h>
 #include <strings.h>
@@ -56,9 +57,8 @@
 #include <sys/simulator.h>
 #include <sys/profiler.h>
 
-#else
-#include <pcap.h>
 #endif
+#include "ArgusInterfaceStatus.h"
 
 /*-
  * Copyright (c) 2003, 2004 David Young.  All rights reserved.
@@ -171,6 +171,7 @@ int pcap_offline_read(pcap_t *, int, pcap_handler, u_char *);
 struct ArgusSflowExporterStruct {
    unsigned int type;
    unsigned char address[16];
+   uint32_t sub_agent_id;
    struct ArgusSourceStruct *source;
 };
 
@@ -253,7 +254,7 @@ struct arguspcap_md {
 struct arguspcap {
    int fd;
    int snapshot;
-   int linktype;
+   atomic_int linktype; /* published by the capture worker for management records */
    int tzoff;		/* timezone offset */
    int offset;		/* offset for proper alignment */
  
@@ -290,10 +291,11 @@ struct ArgusInterfaceStruct {
    struct ArgusSflowExporterRegistry *ArgusSflowExporterRegistry;
    pcap_t *ArgusPd;
    struct bpf_program ArgusFilter;
-   int state, index, ArgusInterfaceType;
+   int state, index;
+   atomic_int ArgusInterfaceType;
+   int ArgusPcapNonBlock;
    pcap_handler ArgusCallBack;
    struct arguspcap ArgusPcap;
-   struct pcap_stat ArgusStat;
 
    unsigned int status, offset;
    int type, mode;
@@ -313,6 +315,7 @@ struct ArgusInterfaceStruct {
    struct ifreq ifr;
 
    unsigned int ArgusLocalNet, ArgusNetMask;
+   unsigned int ArgusLocalityGroup; /* first capture index of this logical source */
 
    int ArgusReadDone, ArgusBufferLen;
    unsigned char *ArgusReadBuffer, *ArgusConvBuffer;
@@ -322,13 +325,13 @@ struct ArgusInterfaceStruct {
    int ArgusReadSocketNum, ArgusReadSize;
 
    long ArgusPacketOffset;
-   long long ArgusTotalPkts;
+   atomic_llong ArgusTotalPkts;
    long long ArgusTotalIPPkts;
    long long ArgusTotalNonIPPkts;
    long long ArgusLastPkts;
-   long long ArgusTotalDrop;
+   atomic_llong ArgusTotalDrop;
    long long ArgusLastDrop;
-   long long ArgusTotalBytes;
+   atomic_llong ArgusTotalBytes;
    long long ArgusLastBytes;
 
    u_char *ArgusPacketBuffer;
@@ -780,6 +783,11 @@ struct ArgusDumpStruct {
    char *ppc;
 };
 
+struct ArgusSourceCounters {
+   unsigned long long packets, bytes;
+   unsigned int dropped, flows;
+};
+
 struct ArgusSourceStruct {
    int state, status, proc;
    int timeStampType;
@@ -803,6 +811,16 @@ struct ArgusSourceStruct {
 
    int ArgusPcapBufSize, ArgusPcapDispatchNum, type, mode;
    int ArgusInterfaceScanInterval;
+   int ArgusMonitorAll, ArgusManagedInterface, ArgusStopCapture;
+   unsigned int ArgusIfIndex, ArgusIfFlags;
+   time_t ArgusNextOpen;
+   char *ArgusAllDlt, *ArgusAllSrcid;
+   struct ArgusInterfaceList ArgusInventory;
+   int ArgusGenerateLocality;
+#ifndef ARGUS_THREADS
+   time_t ArgusNextLocalityScan;
+#endif
+   struct ArgusLocalAddress *ArgusLocalConfig, *ArgusLocalAddresses;
 
    struct timeval ArgusStartTime, ArgusEndTime, lasttime;
 
@@ -827,19 +845,19 @@ struct ArgusSourceStruct {
    struct ieee80211_radiotap ArgusThisRadioTap;
 
    unsigned char ArgusInterfaceType;
-   unsigned char ArgusInterfaceStatus;
+   atomic_uchar ArgusInterfaceStatus;
   
    int Argustflag, sNflag, eNflag, kflag, pflag, uflag, tflag;
    float Tflag;
 
-   pcap_if_t *ArgusPacketDevices;
    pcap_if_t *ArgusDevice;
 
-     int ArgusInterfaceIndex, ArgusThisIndex, ArgusInterfaces;
-     struct ArgusInterfaceStruct ArgusInterface[ARGUS_MAXINTERFACE];
-     struct ArgusSourceStruct *srcs[ARGUS_MAXINTERFACE];
-     /* This cap applies independently to each offline sFlow input. */
-     unsigned int ArgusSflowExporterLimit;
+   int ArgusInterfaceIndex, ArgusThisIndex, ArgusInterfaces;
+   struct ArgusInterfaceStruct ArgusInterface[ARGUS_MAXINTERFACE];
+   struct ArgusSourceStruct *srcs[ARGUS_MAXINTERFACE];
+   struct ArgusSourceCounters pending; /* unreported deltas from retired sources */
+   /* This cap applies independently to each sFlow input. */
+   unsigned int ArgusSflowExporterLimit;
 
 #if defined(ARGUS_TILERA)
   netio_queue_t queue;
@@ -850,7 +868,6 @@ struct ArgusSourceStruct {
    int Argusbpflag, ArgusCaptureFlag, Argusfflag;
 
    FILE *ArgusPacketInput;
-   long ArgusInputOffset;
  
    int ArgusSnapLen, ArgusOflag, Arguspflag;
    char **ArgusArgv;
@@ -860,6 +877,12 @@ struct ArgusSourceStruct {
 
 
 int setArgusListInterfaces (struct ArgusSourceStruct *, int);
+int ArgusParseLocalAddress(struct ArgusSourceStruct *, char *);
+void ArgusFreeLocalAddresses(struct ArgusLocalAddress **);
+void ArgusRefreshLocalAddresses(struct ArgusSourceStruct *, const pcap_if_t *);
+int ArgusRecordLocality(struct ArgusSourceStruct *, int, int, struct ArgusRecordStruct *);
+unsigned int ArgusCollectSourceCounters(struct ArgusSourceStruct *, struct ArgusSourceCounters *);
+void ArgusCountPacket(struct ArgusInterfaceStruct *, unsigned int);
 void setArgusSflowExporterLimit (struct ArgusSourceStruct *, int);
 void ArgusCloseSflowExporters (struct ArgusSourceStruct *);
 int setArgusTimestampType(char *);

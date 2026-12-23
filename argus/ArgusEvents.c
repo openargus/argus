@@ -195,6 +195,8 @@ ArgusEventsProcess(void *arg)
 
       if (!(ArgusListEmpty(events->ArgusEventsList))) {
          cnt = ArgusGetListCount(events->ArgusEventsList);
+         if (cnt > sizeof(evtarray) / sizeof(evtarray[0]))
+            ArgusLog(LOG_ERR, "Too many event sources (maximum 1024)");
          memset(evtarray, 0, sizeof(evtarray));
 
          for (i = 0; i < cnt; i++) {
@@ -245,7 +247,7 @@ ArgusEventsProcess(void *arg)
             break;
 
          if ((rec = ArgusGenerateEventRecord(events, evt, ARGUS_STATUS)) != NULL)
-            ArgusPushBackList (events->ArgusOutputList, (struct ArgusListRecord *) rec, ARGUS_LOCK);
+            ArgusQueueOutput(events->ArgusOutputList, rec);
 
          if (evt->interval > 0) {
             gettimeofday(tvp, 0L);
@@ -254,7 +256,14 @@ ArgusEventsProcess(void *arg)
             evt->remaining.tv_sec  = evt->interval;
 
          } else {
-            evtarray[0] = NULL;
+            /* A one-shot event was requeued during the scheduling pass.
+             * Remove it before releasing the list's ownership. */
+            for (i = 0; i < cnt; i++) {
+               struct ArgusListRecord *item = ArgusPopFrontList(events->ArgusEventsList, ARGUS_LOCK);
+               if ((void *)item == evt)
+                  break;
+               ArgusPushBackList(events->ArgusEventsList, item, ARGUS_LOCK);
+            }
             if (evt->entry)
                free(evt->entry);
             if (evt->method)
@@ -262,6 +271,8 @@ ArgusEventsProcess(void *arg)
             if (evt->filename)
                free(evt->filename);
             ArgusFree(evt);
+            if (ArgusListEmpty(events->ArgusEventsList))
+               break;
          }
       }
 
@@ -313,10 +324,10 @@ ArgusGenerateEventRecord (struct ArgusEventsStruct *events, struct ArgusEventRec
             snprintf (buf, ARGUS_MAX_OS_STATUS - 1, "file=%s\n", evt->filename);
             tcnt = strlen(buf);
             if ((cnt = read(fd, &ptr[tcnt], (ARGUS_MAX_OS_STATUS - tcnt))) > 0) {
-               uLong slen = cnt, dlen = (ARGUS_MAX_OS_STATUS - tcnt);
+               uLong slen = cnt + tcnt, dlen = ARGUS_MAX_OS_STATUS;
                if (compress((Bytef *) &rec->argus_event.data.array, &dlen, (Bytef *)&buf, slen) != Z_OK)
                   ArgusLog (LOG_ERR, "compress problem %s", strerror(errno));
-               ocnt = cnt;
+               ocnt = slen;
                cnt = dlen;
             }
          } else {
@@ -334,6 +345,8 @@ ArgusGenerateEventRecord (struct ArgusEventsStruct *events, struct ArgusEventRec
              * above already uses the correct, smaller ARGUS_MAX_OS_STATUS bound -- use the same
              * constant here for consistency and correctness. */
             cnt = read(fd, &rec->argus_event.data.array[tcnt], ARGUS_MAX_OS_STATUS - tcnt);
+            if (cnt > 0)
+               cnt += tcnt;
             ocnt = cnt;
 #if defined(HAVE_ZLIB_H)
          }
@@ -508,7 +521,7 @@ struct ArgusRecord {
          tlen +=4;
       }
 
-      trans->seqnum                = events->ArgusSrc->ArgusModel->ArgusSeqNum++;
+      trans->seqnum                = events->ArgusModel->ArgusSeqNum++;
       trans->hdr.argus_dsrvl8.len  = tlen + 2;
 
       retn->dsrs[ARGUS_TRANSPORT_INDEX] = &trans->hdr;
@@ -543,6 +556,9 @@ struct ArgusRecord {
 #ifdef ARGUSDEBUG
       ArgusDebug (3, "ArgusGenerateEventRecord(%s:%s) retn 0x%x cnt %d ocnt %d", evt->method, evt->filename, retn, cnt, ocnt);
 #endif
+   } else {
+      ArgusFreeListRecord(retn);
+      retn = NULL;
    }
 
 #ifdef ARGUSDEBUG

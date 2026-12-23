@@ -43,6 +43,7 @@
 #include <ArgusOutput.h>
 #include <ArgusSource.h>
 #include <ArgusUtil.h>
+#include <string.h>
 
 
 struct ArgusSystemFlow *
@@ -51,65 +52,53 @@ ArgusCreateICMPv6Flow (struct ArgusModelerStruct *model, struct icmp6_hdr *icmp)
    struct ArgusSystemFlow *retn = NULL;
 
    if (STRUCTCAPTURED(model, *icmp)) {
-      struct ArgusICMPv6Flow *icmpv6Flow = &model->ArgusThisFlow->icmpv6_flow;
+      const struct ip6_hdr *ip = model->ArgusThisIpHdr;
+      struct ArgusICMPv6Flow *flow = &model->ArgusThisFlow->icmpv6_flow;
 
-      icmpv6Flow->type = icmp->icmp6_type;
+      /* ArgusCreateIPv6Flow returns here before its transport address handling.
+       * Pair replies in request order, even when the reply was observed first. */
+      flow->type = icmp->icmp6_type;
+      flow->code = icmp->icmp6_code;
+      flow->id = 0;
+      if (flow->type == ICMP6_ECHO_REQUEST || flow->type == ICMP6_ECHO_REPLY)
+         flow->id = ntohs(icmp->icmp6_id);
 
-      switch (icmp->icmp6_type & ICMP6_INFOMSG_MASK) {
-         case ICMP6_INFOMSG_MASK: 
-            switch (icmp->icmp6_type) {
-               case ICMP6_ECHO_REPLY:
-                  if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL)
-                     icmpv6Flow->type = ICMP6_ECHO_REQUEST;
-                  break;
-
-               case ICMP6_MEMBERSHIP_REPORT:
-               case ICMP6_MEMBERSHIP_REDUCTION:
-                  if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL)
-                     icmpv6Flow->type = ICMP6_MEMBERSHIP_QUERY;
-                  break;
-
-               case ND_ROUTER_ADVERT:
-                  if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL)
-                     icmpv6Flow->type = ND_ROUTER_SOLICIT;
-                  break;
-
-               case ND_NEIGHBOR_ADVERT:
-                  if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL)
-                     icmpv6Flow->type = ND_NEIGHBOR_SOLICIT;
-                  break;
-
-               case ICMP6_HADISCOV_REPLY:
-                  if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL)
-                     icmpv6Flow->type = ICMP6_HADISCOV_REQUEST;
-                  break;
-            }
-            icmpv6Flow->code = icmp->icmp6_code;
-            break;
-
-         default: {
-            switch (icmp->icmp6_type) {
-               case ICMP6_DST_UNREACH:
-               case ICMP6_PACKET_TOO_BIG:
-               case ICMP6_TIME_EXCEEDED:
-               case ICMP6_PARAM_PROB:
-                  break;
-            }
-
-            icmpv6Flow->type = icmp->icmp6_type;
-            icmpv6Flow->code = icmp->icmp6_code;
-            break;
+      if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL) {
+         switch (icmp->icmp6_type) {
+            case ICMP6_ECHO_REPLY:
+               flow->type = ICMP6_ECHO_REQUEST;
+               break;
+            case ICMP6_MEMBERSHIP_REPORT:
+            case ICMP6_MEMBERSHIP_REDUCTION:
+               flow->type = ICMP6_MEMBERSHIP_QUERY;
+               break;
+            case ND_ROUTER_ADVERT:
+               flow->type = ND_ROUTER_SOLICIT;
+               break;
+            case ND_NEIGHBOR_ADVERT:
+               flow->type = ND_NEIGHBOR_SOLICIT;
+               break;
+            case ICMP6_HADISCOV_REPLY:
+               flow->type = ICMP6_HADISCOV_REQUEST;
+               break;
          }
       }
 
-      if (model->state & ARGUS_DIRECTION) {
+      if (flow->type != icmp->icmp6_type) {
+         model->state |= ARGUS_DIRECTION;
+         model->ArgusThisFlow->hdr.subtype |= ARGUS_REVERSE;
+         memcpy(flow->ip_src, &ip->ip6_dst, sizeof(flow->ip_src));
+         memcpy(flow->ip_dst, &ip->ip6_src, sizeof(flow->ip_dst));
+      } else {
+         memcpy(flow->ip_src, &ip->ip6_src, sizeof(flow->ip_src));
+         memcpy(flow->ip_dst, &ip->ip6_dst, sizeof(flow->ip_dst));
       }
 
-      retn = (struct ArgusSystemFlow *) model->ArgusThisFlow;
+      retn = model->ArgusThisFlow;
    }
 
 #ifdef ARGUSDEBUG
-   ArgusDebug (8, "ArgusCreateICMPFlow(0x%x) returning %d\n", icmp, retn);
+   ArgusDebug (8, "ArgusCreateICMPv6Flow(%p) returning %p\n", icmp, retn);
 #endif 
    return (retn);
 }
@@ -240,7 +229,6 @@ ArgusCreateICMPFlow (struct ArgusModelerStruct *model, struct ip *ip)
 }
 
 
-#include <string.h>
 #include <errno.h>
 
 void ArgusUpdateICMPState (struct ArgusModelerStruct *, struct ArgusFlowStruct *, unsigned char *);

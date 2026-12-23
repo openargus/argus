@@ -39,6 +39,7 @@
 #endif
 
 #include <unistd.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -57,7 +58,7 @@
 #include <pthread.h>
 #endif
 
-#include "ArgusGetTimeOfDay.h"
+#include <time.h>
 
 void *ArgusOutputProcess(void *);
 
@@ -75,7 +76,7 @@ void setArgusMarReportInterval(struct ArgusOutputStruct *, char *);
 
 struct ArgusRecord *ArgusGenerateInitialMar (struct ArgusOutputStruct *);
 struct ArgusRecordStruct *ArgusGenerateMarInterfaceRecord (struct ArgusOutputStruct *, unsigned char);
-struct ArgusRecordStruct *ArgusGenerateStatusMarRecord (struct ArgusOutputStruct *, unsigned char);
+static struct ArgusRecordStruct *ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *, unsigned char);
 
 int RaDiffTime (struct timeval *, struct timeval *, struct timeval *);
 
@@ -87,11 +88,9 @@ ArgusNewOutput (struct ArgusSourceStruct *src, struct ArgusModelerStruct *model)
    if ((retn = (struct ArgusOutputStruct *) ArgusCalloc (1, sizeof (struct ArgusOutputStruct))) == NULL)
      ArgusLog (LOG_ERR, "ArgusNewOutput() ArgusCalloc error %s\n", strerror(errno));
 
-   ArgusGetTimeOfDay(src, &retn->ArgusGlobalTime);
+   /* v5 management timestamps are always wall-clock microseconds. */
+   gettimeofday(&retn->ArgusGlobalTime, NULL);
    retn->ArgusStartTime = retn->ArgusGlobalTime;
-
-   retn->ArgusReportTime.tv_sec   = retn->ArgusGlobalTime.tv_sec + retn->ArgusMarReportInterval.tv_sec;
-   retn->ArgusReportTime.tv_usec += retn->ArgusMarReportInterval.tv_usec;
    retn->ArgusLastMarUpdateTime   = retn->ArgusGlobalTime;
 
    if ((retn->ArgusClients = ArgusNewQueue()) == NULL)
@@ -190,6 +189,30 @@ static const struct sasl_callback argus_cb[] = {
 
 
 
+static char *
+ArgusSetClientFilter(struct ArgusClientData *client, char *expression)
+{
+   struct nff_program candidate = {0};
+   char *reply = ArgusFilterCompile(&candidate, expression, 1);
+
+   if (reply && !strcmp(reply, "OK")) {
+      free(client->ArgusNFFcode.bf_insns);
+      client->ArgusNFFcode = candidate;
+      client->ArgusFilterInitialized = 1;
+#ifdef ARGUSDEBUG
+      if (Argusdflag >= 5) {
+         char *code = ArgusCalloc(1, MAXSTRLEN);
+         if (code == NULL)
+            ArgusLog(LOG_ERR, "ArgusSetClientFilter: ArgusCalloc error %s", strerror(errno));
+         nff_dump(&client->ArgusNFFcode, code, MAXSTRLEN, 1);
+         ArgusDebug(5, "ArgusSetClientFilter: compiled filter:\n%s", code);
+         ArgusFree(code);
+      }
+#endif
+   }
+   return reply;
+}
+
 void
 ArgusInitOutput (struct ArgusOutputStruct *output)
 {
@@ -218,6 +241,13 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
 
    if (output->ArgusPortNum != 0) {
       char errbuf[256];
+#ifdef ARGUS_SASL
+      if (ArgusMinSsf > ArgusMaxSsf)
+         ArgusLog(LOG_ERR, "ARGUS_MIN_SSF exceeds ARGUS_MAX_SSF");
+#else
+      if (ArgusMinSsf > 0 || ArgusMaxSsf > 0)
+         ArgusLog(LOG_ERR, "SASL requested but not compiled in");
+#endif
       if (ArgusEstablishListen (output, errbuf, sizeof(errbuf)) < 0)
          ArgusLog (LOG_ERR, "%s", errbuf);
    }
@@ -352,68 +382,32 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
             }
 
             if (wfile->filter != NULL) {
-               char *reply = NULL;
-               /*
-                * ArgusFilterCompile() returns char *, not an int status code,
-                * and its non-error return value is not a fixed sentinel:
-                *   - NULL on a hard failure (e.g. the compiler subprocess
-                *     died or the control pipe broke).
-                *   - The 2-byte strings "SY" (syntax error), "ER" (compiler
-                *     error) or "TI" (compiler timeout) when argus_parse()
-                *     rejected the filter expression.
-                *   - "OK" (or, in the non-forked code path, a pointer to
-                *     program->bf_len) on success.
-                * The original code compared this pointer with "< 0", which
-                * is always false, so no error here -- NULL or otherwise --
-                * was ever detected: client->ArgusFilterInitialized still got
-                * set even though client->ArgusNFFcode.bf_insns was left NULL
-                * (its zero-initialized default; ArgusFilterCompile() never
-                * populates it on any error path). Downstream,
-                * ArgusFilterRecord() treats a NULL instruction pointer as "no
-                * filter" and unconditionally passes every record through --
-                * i.e. a mistyped -w file:filter destination filter failed
-                * open, silently writing every record to that output instead
-                * of rejecting the malformed filter at startup.
-                *
-                * Fixed by checking both the NULL case and the "OK" string,
-                * matching the already-correct handling of this same
-                * ArgusFilterCompile() contract in the RADIUM_FILTER case
-                * below (this file).
-                */
-               if ((reply = ArgusFilterCompile (&client->ArgusNFFcode, wfile->filter, 1)) == NULL)
+               char *reply = ArgusSetClientFilter(client, wfile->filter);
+               if (reply == NULL || strcmp(reply, "OK"))
                   ArgusLog (LOG_ERR, "ArgusInitOutput: ArgusFilter syntax error: %s", wfile->filter);
-
-               if (strcmp(reply, "OK"))
-                  ArgusLog (LOG_ERR, "ArgusInitOutput: ArgusFilter syntax error: %s", wfile->filter);
-
-               client->ArgusFilterInitialized++;
-#ifdef ARGUSDEBUG
-               {
-                  char *code = NULL;
-                  if ((code = ArgusCalloc (1, MAXSTRLEN)) == NULL)
-                     ArgusLog (LOG_ERR, "ArgusInitOutput:ArgusCalloc error %s\n", strerror(errno));
-                  nff_dump(&client->ArgusNFFcode, code, MAXSTRLEN, 1);
-                  ArgusDebug (5, "ArgusInitOutput: ArgusFilterCompile returned: \n%s\n", code);
-                  ArgusFree (code);
-               }
-#endif
             }
 
             if ((client->sock = ArgusNewSocket(client->fd)) == NULL)
                ArgusLog (LOG_ERR, "ArgusInitOutput: ArgusNewSocket error %s", strerror(errno));
+
+            /* Only unpaced replay to an unfiltered regular file can combine
+             * writes. Pipes, datagrams and live clients keep record boundaries. */
+            if (output->ArgusSrc->ArgusReadingOffLine && !getArgusRealTime(output->ArgusSrc) &&
+                !getArgusfflag(output->ArgusSrc) && !client->host && !client->ArgusFilterInitialized) {
+               struct stat st;
+               if (fstat(client->fd, &st) == 0 && S_ISREG(st.st_mode))
+                  client->sock->fileBatch = ArgusMalloc(ARGUS_FILE_BATCH_BYTES);
+            }
 
             if (client->host != NULL) {
                if ((retn = sendto(client->fd, (char *) output->ArgusInitMar, len, 0, client->host->ai_addr, client->host->ai_addrlen)) < 0)
                   ArgusLog (LOG_ERR, "ArgusInitOutput: sendto(): retn %d %s", retn, strerror(errno));
 
             } else {
-               while ((retn = write (client->fd, (char *) output->ArgusInitMar, len)) != len) {
-                  if (!output->ArgusWriteStdOut) {
-                     close (client->fd);
-                     unlink (wfile->filename);
-                  }
-                  ArgusLog (LOG_ERR, "ArgusInitOutput: write(): retn %d %s", retn, strerror(errno));
-               }
+               /* An existing audit file may contain earlier runs. Never
+                * unlink it when the first write fails. */
+               if (ArgusWriteFile(output, client->sock, (void *)output->ArgusInitMar, len) < 0)
+                  ArgusLog(LOG_ERR, "ArgusInitOutput: cannot write initial MAR to %s", wfile->filename);
             }
 
             if (strcmp(wfile->filename, "/dev/null"))
@@ -439,7 +433,8 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
          ArgusLog (LOG_ERR, "ArgusInitOutput: setuid error %s", strerror(errno));
 
 #ifdef ARGUS_SASL
-   if ((retn = sasl_server_init(argus_cb, ArgusProgramName)) != SASL_OK)
+   if (output->ArgusPortNum != 0 && ArgusMaxSsf > 0 &&
+       (retn = sasl_server_init(argus_cb, ArgusProgramName)) != SASL_OK)
       ArgusLog (LOG_ERR, "ArgusInitOutput() sasl_server_init failed %d\n", retn);
 #endif /* ARGUS_SASL */
 
@@ -455,6 +450,18 @@ ArgusInitOutput (struct ArgusOutputStruct *output)
 }
 
 
+static void
+ArgusCloseOutputClients(struct ArgusOutputStruct *output)
+{
+   struct ArgusClientData *client;
+   while ((client = (void *)ArgusPopQueue(output->ArgusClients, ARGUS_LOCK)) != NULL) {
+      if (client->fd != -1 && client->sock != NULL)
+         ArgusWriteOutSocket(output, client);
+      ArgusDeleteSocket(output, client);
+      ArgusFree(client);
+   }
+}
+
 void
 ArgusCloseOutput(struct ArgusOutputStruct *output)
 {
@@ -465,9 +472,11 @@ ArgusCloseOutput(struct ArgusOutputStruct *output)
    ArgusDebug (1, "ArgusCloseOutput(%p) scheduling closure after %d records\n", output, output->ArgusInputList->count);
 #endif
    if ((output != NULL) && (output->thread != 0)) {
+      pthread_mutex_lock(&output->ArgusInputList->lock);
       output->status |= ARGUS_SHUTDOWN;
-      if (output->thread)
-         pthread_join(output->thread, &retn);
+      pthread_cond_signal(&output->ArgusInputList->cond);
+      pthread_mutex_unlock(&output->ArgusInputList->lock);
+      pthread_join(output->thread, &retn);
    } else {
 #ifdef ARGUSDEBUG
       ArgusDebug (4, "ArgusCloseOutput(%p) no output or output->thread available\n", output);
@@ -483,6 +492,7 @@ ArgusCloseOutput(struct ArgusOutputStruct *output)
    }
 #endif /* ARGUS_THREADS */
 
+   ArgusCloseOutputClients(output);
    ArgusDeleteList(output->ArgusInputList, ARGUS_OUTPUT_LIST);
    ArgusDeleteList(output->ArgusOutputList, ARGUS_OUTPUT_LIST);
    ArgusDeleteList(output->ArgusBindAddrs, ARGUS_BIND_ADDR_LIST);
@@ -510,56 +520,44 @@ int ArgusCongested = 0;
 
 int ArgusOutputStatusTime(struct ArgusOutputStruct *);
 
+static struct timeval
+ArgusReportClock(void)
+{
+   struct timespec now;
+   if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+      ArgusLog(LOG_ERR, "ArgusReportClock: %s", strerror(errno));
+   return (struct timeval){now.tv_sec, now.tv_nsec / (1000000000 / ARGUS_FRACTION_TIME)};
+}
+
+static struct timeval
+ArgusNextReport(struct timeval now, struct timeval interval)
+{
+   now.tv_sec += interval.tv_sec;
+   now.tv_usec += interval.tv_usec;
+   if (now.tv_usec >= ARGUS_FRACTION_TIME) {
+      now.tv_sec++;
+      now.tv_usec -= ARGUS_FRACTION_TIME;
+   }
+   return now;
+}
+
 int
 ArgusOutputStatusTime(struct ArgusOutputStruct *output)
 {
-   long long dtime;
-   int retn = 0;
-
-   if ((dtime = ArgusTimeDiff(&output->ArgusReportTime, &output->ArgusGlobalTime)) >= 0) {
-      retn = 1;
-
-      output->ArgusReportTime  = output->ArgusGlobalTime;
-      output->ArgusReportTime.tv_sec  += getArgusMarReportInterval(output)->tv_sec;
-      output->ArgusReportTime.tv_usec += getArgusMarReportInterval(output)->tv_usec;
-
-      if (output->ArgusReportTime.tv_usec > ARGUS_FRACTION_TIME) {
-         output->ArgusReportTime.tv_sec++;
-         output->ArgusReportTime.tv_usec -= ARGUS_FRACTION_TIME;
-      }
-   }
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (7, "ArgusOutputStatusTime(%p) done", output);
-#endif
-   return (retn);
+   struct timeval now = ArgusReportClock();
+   if (ArgusTimeDiff(&output->ArgusReportTime, &now) < 0)
+      return 0;
+   output->ArgusReportTime = ArgusNextReport(now, output->ArgusMarReportInterval);
+   return 1;
 }
 
 
 int
 ArgusOutputMarInfTime(struct ArgusOutputStruct *output)
 {
-   long long dtime;
-   int retn = 0;
-
-   if ((dtime = ArgusTimeDiff(&output->ArgusMarInfTime, &output->ArgusGlobalTime)) >= 0) {
-// For now always return 0.
-//    retn = 1;
-
-      output->ArgusMarInfTime  = output->ArgusGlobalTime;
-      output->ArgusMarInfTime.tv_sec  += getArgusMarInfReportInterval(output)->tv_sec;
-      output->ArgusMarInfTime.tv_usec += getArgusMarInfReportInterval(output)->tv_usec;
-
-      if (output->ArgusMarInfTime.tv_usec > ARGUS_FRACTION_TIME) {
-         output->ArgusMarInfTime.tv_sec++;
-         output->ArgusReportTime.tv_usec -= ARGUS_FRACTION_TIME;
-      }
-   }
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (7, "ArgusOutputMarInfTime(%p) done", output);
-#endif
-   return (retn);
+   /* Per-interface MAR generation is reserved. It must not change the
+    * process-wide status deadline. */
+   return 0;
 }
 
 
@@ -572,10 +570,6 @@ ArgusOutputProcess(void *arg)
    struct ArgusListStruct *list = NULL;
    int val, count;
    void *retn = NULL;
-
-#if defined(ARGUS_THREADS)
-   sigset_t blocked_signals;
-#endif /* ARGUS_THREADS */
 
 #ifdef ARGUSDEBUG
 #if defined(ARGUS_THREADS)
@@ -590,14 +584,7 @@ ArgusOutputProcess(void *arg)
 #endif
 
 #if defined(ARGUS_THREADS)
-   sigfillset(&blocked_signals);
-   pthread_sigmask(SIG_BLOCK, &blocked_signals, NULL);
-
-#if defined(HAVE_SOLARIS)
-   sigignore(SIGPIPE);
-#else
-   (void) signal (SIGPIPE, SIG_IGN);
-#endif
+   ArgusBlockControlSignals();
 
    while ((list = output->ArgusInputList) == NULL) {
       struct timespec tsbuf = {0, 10000000}, *ts = &tsbuf;
@@ -607,15 +594,14 @@ ArgusOutputProcess(void *arg)
       nanosleep (ts, NULL);
    }
 
-   while (!(output->status & ARGUS_SHUTDOWN) || ((output->status & ARGUS_SHUTDOWN) && !ArgusListEmpty(list))) {
+   for (;;) {
 #else
       if ((list = output->ArgusInputList) != NULL) {
 #endif
          struct ArgusRecordStruct *rec = NULL;
+         int have_input, closing;
 
          gettimeofday (&output->ArgusGlobalTime, 0L);
-         if (output->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) 
-            output->ArgusGlobalTime.tv_usec *= 1000;
 
 #ifdef ARGUSDEBUG
          ArgusDebug (6, "ArgusOutputProcess() looping\n");
@@ -699,18 +685,21 @@ ArgusOutputProcess(void *arg)
 #endif
                }
 
+               ArgusNextUpdate = output->ArgusGlobalTime;
                ArgusNextUpdate.tv_usec += ArgusUpDate.tv_usec;
-               ArgusNextUpdate.tv_sec  += ArgusUpDate.tv_sec;
 
-               if (ArgusNextUpdate.tv_usec > ARGUS_FRACTION_TIME) {
+               if (ArgusNextUpdate.tv_usec >= 1000000) {
                   ArgusNextUpdate.tv_sec++;
-                  ArgusNextUpdate.tv_usec -= ARGUS_FRACTION_TIME;
+                  ArgusNextUpdate.tv_usec -= 1000000;
                }
             }
          }
 
 #if defined(ARGUS_THREADS)
-         if (ArgusListEmpty(list)) {
+         /* Test the predicate under the same lock used by producers. A
+          * missed empty-to-nonempty transition costs a full 100 ms tick. */
+         pthread_mutex_lock(&list->lock);
+         if (ArgusListEmpty(list) && !(output->status & ARGUS_SHUTDOWN)) {
             struct timeval tvp;
             struct timespec tsbuf, *ts = &tsbuf;
             gettimeofday (&tvp, 0L);
@@ -724,24 +713,19 @@ ArgusOutputProcess(void *arg)
 #ifdef ARGUSDEBUG
             ArgusDebug (6, "ArgusOutputProcess() waiting for input list\n");
 #endif
-            if (pthread_mutex_lock(&list->lock)) {
-#ifdef ARGUSDEBUG
-               ArgusDebug (6, "ArgusOutputProcess() pthread_mutex_lock error %s\n", strerror(errno));
-#endif
-            }
-
             if (pthread_cond_timedwait(&list->cond, &list->lock, ts) == EINVAL) {
 #ifdef ARGUSDEBUG
                ArgusDebug (6, "ArgusOutputProcess() pthread_cond_timedwait error bad value\n");
 #endif
             }
-
-            if (pthread_mutex_unlock(&list->lock)) {
-#ifdef ARGUSDEBUG
-               ArgusDebug (6, "ArgusOutputProcess() pthread_mutex_lock error %s\n", strerror(errno));
-#endif
-            }
          }
+#endif
+         have_input = !ArgusListEmpty(list);
+         closing = output->status & ARGUS_SHUTDOWN;
+#if defined(ARGUS_THREADS)
+         pthread_mutex_unlock(&list->lock);
+         if (closing && !have_input)
+            break;
 #endif
 
          if (ArgusOutputStatusTime(output)) {
@@ -754,7 +738,7 @@ ArgusOutputProcess(void *arg)
                      struct ArgusClientData *client = (void *)output->ArgusClients->start;
                      do {
                         if ((client->fd != -1) && (client->sock != NULL) && client->ArgusClientStart) {
-                           if (ArgusWriteSocket (output, client, rec) < 0) {
+                           if (ArgusWriteSocket(output, client, rec) < 0) {
                               ArgusDeleteSocket(output, client);
                            }
                         }
@@ -795,12 +779,14 @@ ArgusOutputProcess(void *arg)
          }
 
 
-         if (output->ArgusOutputList && !(ArgusListEmpty(list))) {
+         if (output->ArgusOutputList && have_input) {
             int done = 0;
             ArgusLoadList(list, output->ArgusOutputList);
 
-            while (!done && ((rec = (struct ArgusRecordStruct *) ArgusPopFrontList(output->ArgusOutputList, ARGUS_LOCK)) != NULL)) {
-               output->ArgusTotalRecords++;
+            /* After the transfer only this consumer owns the output list. */
+            while (!done && ((rec = (struct ArgusRecordStruct *) ArgusPopFrontList(output->ArgusOutputList, ARGUS_NOLOCK)) != NULL)) {
+               if ((rec->hdr.type & 0xF0) != ARGUS_MAR)
+                  output->ArgusTotalRecords++;
 
                switch (rec->hdr.type & 0xF0) {
                   case ARGUS_FAR:
@@ -815,10 +801,17 @@ ArgusOutputProcess(void *arg)
 #endif
                if (((rec->hdr.type & 0xF0) == ARGUS_MAR) && ((rec->hdr.cause & 0xF0) == ARGUS_STOP)) {
                   done++;
+                  closing = ARGUS_SHUTDOWN;
+#if defined(ARGUS_THREADS)
+                  pthread_mutex_lock(&list->lock);
+#endif
                   output->status |= ARGUS_SHUTDOWN;
+#if defined(ARGUS_THREADS)
+                  pthread_mutex_unlock(&list->lock);
+#endif
                   ArgusFreeListRecord(rec);
-                  if ((rec = ArgusGenerateStatusMarRecord(output, ARGUS_STOP)) == NULL) {
-                  }
+                  if ((rec = ArgusGenerateStatusMarRecord(output, ARGUS_STOP)) == NULL)
+                     break;
 #ifdef ARGUSDEBUG
                   ArgusDebug (3, "ArgusOutputProcess(%p) rec %d received as stop record \n", output, output->ArgusTotalRecords);
 #endif
@@ -847,7 +840,7 @@ ArgusOutputProcess(void *arg)
                            }
 
                            if (ArgusWriteRecord) {
-                              if (ArgusWriteSocket (output, client, rec) < 0) {
+                              if (ArgusWriteSocket(output, client, rec) < 0) {
                                  ArgusDeleteSocket(output, client);
                               } else {
                                  if (ArgusWriteOutSocket (output, client) < 0) {
@@ -905,13 +898,13 @@ ArgusOutputProcess(void *arg)
 #if defined(ARGUS_THREADS)
          pthread_mutex_lock(&output->ArgusClients->lock);
 #endif
-         if ((output->ArgusPortNum != 0) && (output->ArgusClients->count)) {
+         if (output->ArgusClients->count) {
             struct ArgusClientData *client = (void *)output->ArgusClients->start;
             int i;
 
             for (i = 0; i < output->ArgusClients->count; i++) {
                if ((client->fd != -1) && (client->sock != NULL)) {
-                  if (output->status & ARGUS_SHUTDOWN) {
+                  if (closing) {
                      ArgusWriteOutSocket (output, client);
                      ArgusDeleteSocket(output, client);
                   } else {
@@ -924,7 +917,7 @@ ArgusOutputProcess(void *arg)
             }
 
             for (i = 0, count = output->ArgusClients->count; (i < count) && output->ArgusClients->count; i++) {
-               if ((client->fd == -1) && (client->sock == NULL) && client->ArgusClientStart) {
+               if ((client->fd == -1) && (client->sock == NULL)) {
                   if (ArgusRemoveFromQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK) != NULL)
                      ArgusFree(client);
                   i = 0; count = output->ArgusClients->count;
@@ -956,18 +949,7 @@ ArgusOutputProcess(void *arg)
 #endif
 
 #if defined(ARGUS_THREADS)
-   {
-      struct ArgusClientData *client;
-      while ((client = (void *) output->ArgusClients->start) != NULL) {
-         if ((client->fd != -1) && (client->sock != NULL))
-            ArgusWriteOutSocket (output, client);
-
-         ArgusDeleteSocket(output, client);
-         if (ArgusRemoveFromQueue(output->ArgusClients, &client->qhdr, ARGUS_LOCK) != NULL)
-            ArgusFree(client);
-      }
-   }
-
+   ArgusCloseOutputClients(output);
 #ifdef ARGUSDEBUG
    ArgusDebug (1, "ArgusOutputProcess(%p) exiting\n", output);
 #endif
@@ -1260,205 +1242,129 @@ ArgusEstablishListen (struct ArgusOutputStruct *output, char *errbuf,
 
 int ArgusAuthenticateClient (struct ArgusClientData *);
 #ifdef ARGUS_SASL
-static sasl_ssf_t extprops_ssf = 0;
-static char clienthost[NI_MAXHOST*2+1] = "[local]";
-
 sasl_security_properties_t *mysasl_secprops(int);
+
+static int
+ArgusInitClientSasl(struct ArgusClientData *client)
+{
+   struct sockaddr_storage peer, local;
+   socklen_t peerlen = sizeof(peer), locallen = sizeof(local);
+   char remoteip[NI_MAXHOST + NI_MAXSERV + 2], localip[sizeof(remoteip)];
+   int status;
+
+   if (getpeername(client->fd, (struct sockaddr *)&peer, &peerlen) < 0)
+      return SASL_FAIL;
+   int inet = peer.ss_family == AF_INET || peer.ss_family == AF_INET6;
+   if (inet && (getsockname(client->fd, (struct sockaddr *)&local, &locallen) < 0 ||
+                iptostring((struct sockaddr *)&peer, peerlen, remoteip, sizeof(remoteip)) < 0 ||
+                iptostring((struct sockaddr *)&local, locallen, localip, sizeof(localip)) < 0))
+      return SASL_FAIL;
+
+   status = sasl_server_new("argus", NULL, NULL, inet ? localip : NULL,
+                            inet ? remoteip : NULL, NULL, 0, &client->sasl_conn);
+   if (status != SASL_OK)
+      return status;
+   return sasl_setprop(client->sasl_conn, SASL_SEC_PROPS, mysasl_secprops(SASL_SEC_NOANONYMOUS));
+}
 #endif
 
 
 void
 ArgusCheckClientStatus (struct ArgusOutputStruct *output, int s)
 {
-   struct sockaddr from;
-   int len = sizeof (from), bytes;
-   int fd;
+   struct sockaddr_storage from;
+   socklen_t fromlen = sizeof(from);
+   int len, bytes, flags;
+   int fd = accept(s, (struct sockaddr *)&from, &fromlen);
+
+   if (fd < 0) {
+      ArgusLog(LOG_WARNING, "ArgusCheckClientStatus: accept: %s", strerror(errno));
+      return;
+   }
+#ifdef HAVE_TCP_WRAPPER
+   if (ArgusTcpWrapper(fd, (struct sockaddr *)&from) < 0) {
+      close(fd);
+      return;
+   }
+#endif
+   flags = fcntl(fd, F_GETFL, 0L);
+   if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+      ArgusLog(LOG_WARNING, "ArgusCheckClientStatus: fcntl: %s", strerror(errno));
+      close(fd);
+      return;
+   }
+
+   if (output->ArgusClients && output->ArgusClients->count < ARGUS_MAXLISTEN) {
+      struct ArgusClientData *client = (void *) ArgusCalloc (1, sizeof(struct ArgusClientData));
+
+      if (client == NULL)
+         ArgusLog (LOG_ERR, "ArgusCheckClientStatus: ArgusCalloc %s", strerror(errno));
+
+      client->fd = fd;
+      client->startime = output->ArgusGlobalTime;
+#ifdef ARGUSDEBUG
+      ArgusDebug (2, "ArgusCheckClientStatus() new client\n");
+#endif
+      if ((client->sock = ArgusNewSocket(fd)) == NULL)
+         ArgusLog (LOG_ERR, "ArgusInitOutput: ArgusNewSocket error %s", strerror(errno));
+
+      if (output->ArgusInitMar != NULL)
+         ArgusFree(output->ArgusInitMar);
+
+      if ((output->ArgusInitMar = ArgusGenerateInitialMar(output)) == NULL)
+         ArgusLog (LOG_ERR, "ArgusCheckClientStatus: ArgusGenerateInitialMar error %s", strerror(errno));
 
 #ifdef ARGUS_SASL
-#define SASL_SEC_MASK   0x0fff
-   struct sockaddr_storage localaddr, remoteaddr;
-   int retn, argus_have_addr = 0;
-   char localhostname[1024];
-   sasl_conn_t *conn = NULL;
-
-   socklen_t salen;
-   sasl_security_properties_t *secprops = NULL;
-   char localip[60], remoteip[60];
-#endif
-
-   if ((fd = accept (s, (struct sockaddr *)&from, (socklen_t *)&len)) > 0) {
-      int flags = fcntl (fd, F_GETFL, 0L);
-      int retn = 0;
-
-      if ((fcntl (fd, F_SETFL, flags | O_NONBLOCK)) >= 0) {
-         if (output->type != ARGUS_DOMAIN_SOURCE) {
-/*
-            if ((retn = ArgusTcpWrapper (fd, &from)) < 0) {
-               ArgusLog (LOG_WARNING, "ArgusCheckClientStatus: ArgusTcpWrapper rejects");
-               close (fd);
-            }
-*/
-         } else
-            retn = 0;
-
-         if (retn >= 0) {
-            if (output->ArgusClients && (output->ArgusClients->count < ARGUS_MAXLISTEN)) {
-               struct ArgusClientData *client = (void *) ArgusCalloc (1, sizeof(struct ArgusClientData));
-
-               if (client == NULL)
-                  ArgusLog (LOG_ERR, "ArgusCheckClientStatus: ArgusCalloc %s", strerror(errno));
-
-               client->fd = fd;
-               client->startime = output->ArgusGlobalTime;
-#ifdef ARGUSDEBUG
-               ArgusDebug (2, "ArgusCheckClientStatus() new client\n");
-#endif
-               if ((client->sock = ArgusNewSocket(fd)) == NULL)
-                  ArgusLog (LOG_ERR, "ArgusInitOutput: ArgusNewSocket error %s", strerror(errno));
-
-               if (output->ArgusInitMar != NULL)
-                  ArgusFree(output->ArgusInitMar);
-
-               if ((output->ArgusInitMar = ArgusGenerateInitialMar(output)) == NULL)
-                  ArgusLog (LOG_ERR, "ArgusCheckClientStatus: ArgusGenerateInitialMar error %s", strerror(errno));
-
-#ifdef ARGUS_SASL
-               if (ArgusMaxSsf == 0)
-                  goto no_auth;
-#ifdef ARGUSDEBUG
-               ArgusDebug (2, "ArgusCheckClientStatus: SASL enabled\n");
-#endif
-               {
-                  char hbuf[NI_MAXHOST];
-                  int niflags;
-                  salen = sizeof(remoteaddr);
-
-                  bzero(hbuf, sizeof(hbuf));
-
-                  if (getpeername(fd, (struct sockaddr *)&remoteaddr, &salen) == 0 && (remoteaddr.ss_family == AF_INET || remoteaddr.ss_family == AF_INET6)) {
-                      if (getnameinfo((struct sockaddr *)&remoteaddr, salen, hbuf, sizeof(hbuf), NULL, 0, NI_NAMEREQD) == 0) {
-                          strncpy(clienthost, hbuf, sizeof(hbuf));
-                      } else {
-                          clienthost[0] = '\0';
-                      }
-                      niflags = NI_NUMERICHOST;
-#ifdef NI_WITHSCOPEID
-                      if (((struct sockaddr *)&remoteaddr)->sa_family == AF_INET6)
-                          niflags |= NI_WITHSCOPEID;
-#endif
-                      if (getnameinfo((struct sockaddr *)&remoteaddr, salen, hbuf, sizeof(hbuf), NULL, 0, niflags) != 0)
-                          strncpy(hbuf, "unknown", sizeof(hbuf));
-
-                      snprintf(&clienthost[strlen(clienthost)], sizeof(clienthost) - strlen(clienthost), "[%s]", hbuf);
-
-                      salen = sizeof(localaddr);
-                      if (getsockname(fd, (struct sockaddr *)&localaddr, &salen) == 0) {
-                          if ((iptostring((struct sockaddr *)&remoteaddr, salen, remoteip, sizeof(remoteip)) == 0) &&
-                              (iptostring((struct sockaddr *)&localaddr, salen, localip, sizeof(localip)) == 0)) {
-                             argus_have_addr = 1;
-                          }
-                      }
-                  }
-               }
-
-               gethostname(localhostname, 1024);
-               if (!strchr (localhostname, '.')) {
-                  char domainname[256];
-                  strlcat (localhostname, ".", sizeof(localhostname));
-                  if (getdomainname (domainname, 256)) {
-                     snprintf (&localhostname[strlen(localhostname)], 1024 - strlen(localhostname), "%s", domainname);
-                  }
-               }
-
-               if ((retn = sasl_server_new("argus", NULL, NULL, localip, remoteip, NULL, 0,
-                               &client->sasl_conn)) != SASL_OK)
-                  ArgusLog (LOG_ERR, "ArgusCheckClientStatus: sasl_server_new failed %d", retn);
-
-               conn = client->sasl_conn;
-
-              /* set required security properties here */
-
-               if (extprops_ssf)
-                  sasl_setprop(conn, SASL_SSF_EXTERNAL, &extprops_ssf);
-
-               secprops = mysasl_secprops(0);
-               sasl_setprop(conn, SASL_SEC_PROPS, secprops);
-
-
-              /* set ip addresses */
-               if (argus_have_addr) {
-                  sasl_setprop(conn, SASL_IPREMOTEPORT, remoteip);
-                  if (client->saslprops.ipremoteport != NULL)
-                     free(client->saslprops.ipremoteport);
-                  client->saslprops.ipremoteport = strdup(remoteip);
-
-                  sasl_setprop(conn, SASL_IPLOCALPORT, localip);
-                  if (client->saslprops.iplocalport != NULL)
-                     free(client->saslprops.iplocalport);
-                  client->saslprops.iplocalport = strdup(localip);
-               }
-
-               output->ArgusInitMar->argus_mar.status |= htonl(ARGUS_SASL_AUTHENTICATE);
-no_auth:
-#endif
-               len = ntohs(output->ArgusInitMar->hdr.len) * 4;
-
-               if ((bytes = write (client->fd, (char *) output->ArgusInitMar, len)) != len) {
-                  close (client->fd);
-                  ArgusLog (LOG_ALERT, "ArgusInitOutput: write(): %s", strerror(errno));
-               } else {
-#ifdef ARGUSDEBUG
-                  ArgusDebug (2, "ArgusCheckClientStatus: wrote %d bytes to client\n", bytes);
-#endif
-               }
-
-#ifdef ARGUS_SASL
-               if (ArgusMaxSsf > 0) {
-                  int flags = fcntl (fd, F_GETFL, 0);
-
-                  fcntl (fd, F_SETFL, flags & ~O_NONBLOCK);
-                  if (ArgusAuthenticateClient (client)) {
-                     ArgusDeleteSocket(output, client);
-                     ArgusLog (LOG_ALERT, "ArgusCheckClientStatus: ArgusAuthenticateClient failed\n");
-                  } else {
-                     ArgusAddToQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK);
-                     fcntl (fd, F_SETFL, flags);
-                  }
-
-               } else {
-                  ArgusAddToQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK);
-               }
-#else
-               ArgusAddToQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK);
-#endif
-            } else {
-               char buf[256];
-               struct ArgusRecord *argus = (struct ArgusRecord *) &buf;
-               if ((argus = ArgusGenerateRecord (output->ArgusModel, NULL, ARGUS_ERROR, (struct ArgusRecord *) &buf)) != NULL) {
-                  len = argus->hdr.len * 4;
-                  argus->hdr.len = ntohs(argus->hdr.len);
-                  argus->hdr.cause |= ARGUS_MAXLISTENEXCD;
-                  if (write (fd, (char *) argus, len) != len) {
-                     ArgusLog (LOG_ERR, "ArgusInitOutput: write(): %s", strerror(errno));
-                  } else {
-#ifdef ARGUSDEBUG
-                     ArgusDebug (2, "ArgusCheckClientStatus: wrote %d bytes to client fd %d\n", len, fd);
-#endif
-                  }
-                  close(fd);
-               }
-            }
-
+      if (ArgusMaxSsf > 0) {
+         if (ArgusInitClientSasl(client) != SASL_OK) {
+            ArgusDeleteSocket(output, client);
+            ArgusFree(client);
+            ArgusLog(LOG_WARNING, "Could not initialize SASL for output client");
+            return;
          }
-         
-      } else {
-         ArgusLog (LOG_WARNING, "ArgusCheckClientStatus: fcntl: %s", strerror(errno));
-         close (fd);
+         output->ArgusInitMar->argus_mar.status |= htonl(ARGUS_SASL_AUTHENTICATE);
       }
+#endif
+      len = ntohs(output->ArgusInitMar->hdr.len) * 4;
+      if ((bytes = write(client->fd, output->ArgusInitMar, len)) != len) {
+         ArgusDeleteSocket(output, client);
+         ArgusFree(client);
+         return;
+      }
+#ifdef ARGUSDEBUG
+      ArgusDebug (2, "ArgusCheckClientStatus: wrote %d bytes to client\n", bytes);
+#endif
+#ifdef ARGUS_SASL
+      if (ArgusMaxSsf > 0) {
+         if (fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0 ||
+             ArgusAuthenticateClient(client) != SASL_OK ||
+             fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            ArgusDeleteSocket(output, client);
+            ArgusFree(client);
+            ArgusLog(LOG_WARNING, "Output client SASL authentication failed");
+            return;
+         }
+      }
+#endif
+      ArgusAddToQueue(output->ArgusClients, &client->qhdr, ARGUS_NOLOCK);
+   } else {
+      char buf[256];
+      struct ArgusRecord *argus = ArgusGenerateRecord(output->ArgusModel, NULL, ARGUS_ERROR, (struct ArgusRecord *)buf);
+      if (argus != NULL) {
+         len = argus->hdr.len * 4;
+         argus->hdr.len = htons(argus->hdr.len);
+         argus->hdr.cause |= ARGUS_MAXLISTENEXCD;
+         if (write(fd, argus, len) != len) {
+            ArgusLog(LOG_ERR, "ArgusCheckClientStatus: write(): %s", strerror(errno));
+         } else {
+#ifdef ARGUSDEBUG
+            ArgusDebug (2, "ArgusCheckClientStatus: wrote %d bytes to client fd %d\n", len, fd);
+#endif
+         }
+      }
+      close(fd);
+   }
 
-   } else 
-      ArgusLog (LOG_WARNING, "ArgusCheckClientStatus: accept: %s", strerror(errno));
-     
 #ifdef ARGUSDEBUG
    ArgusDebug (2, "ArgusCheckClientStatus() returning\n");
 #endif
@@ -1490,47 +1396,43 @@ ArgusCheckClientMessage (struct ArgusOutputStruct *output, struct ArgusClientDat
    int retn = 0, cnt = 0, found = 0;
    char *buf = NULL, *ptr = NULL;
    int i,  fd = client->fd;
-   unsigned int value = 0;
     
 #ifdef ARGUS_SASL
    const char *outputbuf = NULL;
    unsigned int outputlen = 0;
 #endif /* ARGUS_SASL */
 
-   if ((buf = ArgusCalloc (1, MAXSTRLEN)) != NULL) {
+   if ((buf = ArgusCalloc (1, MAXSTRLEN + 1)) != NULL) {
       ptr = buf;
-      value = MAXSTRLEN;
-
-      if ((cnt = recv (fd, buf, value, 0)) > 0) {
+      if ((cnt = recv(fd, buf, MAXSTRLEN, 0)) > 0) {
+         buf[cnt] = '\0';
 #ifdef ARGUSDEBUG
          ArgusDebug (3, "ArgusCheckClientMessage (0x%x, %d) recv() returned %d bytes\n", client, fd, cnt);
 #endif
 
 #ifdef ARGUS_SASL
          if ((client->sasl_conn)) {
-            const int *ssfp;
-            int result;
+            const sasl_ssf_t *ssfp;
 
-            if ((result = sasl_getprop(client->sasl_conn, SASL_SSF, (const void **) &ssfp)) != SASL_OK)
-               ArgusLog (LOG_ERR, "sasl_getprop: error %s\n", sasl_errdetail(client->sasl_conn));
-
-            if (ssfp && (*ssfp > 0)) {
+            if (sasl_getprop(client->sasl_conn, SASL_SSF, (const void **) &ssfp) != SASL_OK || !ssfp) {
+               retn = -1;
+            } else if (*ssfp > 0) {
                if (sasl_decode (client->sasl_conn, buf, cnt, &outputbuf, &outputlen) != SASL_OK) {
-                  ArgusLog (LOG_WARNING, "ArgusCheckClientMessage(0x%x, %d) sasl_decode (0x%x, 0x%x, %d, 0x%x, %d) failed",
-                             client, fd, client->sasl_conn, buf, cnt, &outputbuf, outputlen);
+                  ArgusLog(LOG_WARNING, "Could not decode output client SASL command");
                   retn = -1;
 
                } else {
 #ifdef ARGUSDEBUG
                   ArgusDebug (3, "ArgusCheckClientMessage (0x%x, %d) sasl_decode() returned %d bytes\n", client, fd, outputlen);
 #endif
+                  cnt = 0;
                   if (outputlen > 0) {
-                     if (outputlen < MAXSTRLEN) {
+                     if (outputlen <= MAXSTRLEN) {
                         memcpy (buf, outputbuf, outputlen);
-                        memset (&buf[outputlen], 0, MAXSTRLEN - outputlen);
+                        buf[outputlen] = '\0';
                         cnt = outputlen;
                      } else {
-                        ArgusLog (LOG_ERR, "ArgusCheckClientMessage(0x%x, %d) sasl_decode returned %d bytes\n", client, fd, outputlen);
+                        ArgusLog (LOG_WARNING, "Oversized SASL output client command");
                         retn = -1;
                      }
                   }
@@ -1539,10 +1441,10 @@ ArgusCheckClientMessage (struct ArgusOutputStruct *output, struct ArgusClientDat
          }
 #endif /* ARGUS_SASL */
 
-         if (retn == 0) {
+         if (retn == 0 && cnt > 0) {
             int isprintable = 1;
             for (i = 0; i < cnt; i++) {
-               int c = ptr[i];
+               int c = (unsigned char)ptr[i];
                if (isprint(c) == 0) {
                   isprintable = 0;
                   break;
@@ -1573,48 +1475,14 @@ ArgusCheckClientMessage (struct ArgusOutputStruct *output, struct ArgusClientDat
                            break; 
                         }
                         case RADIUM_FILTER: {
-                           char *reply = NULL;
-                           if ((reply = ArgusFilterCompile (&client->ArgusNFFcode, &ptr[7], 1)) == NULL) {
-                              retn = -2;
-                              if ((cnt = send (fd, "ER", 2, 0)) != 2) {
+                           char *reply = ArgusSetClientFilter(client, &ptr[7]);
+                           if (send(fd, reply ? reply : "ER", 2, 0) != 2)
+                              retn = -3;
+                           else if (!client->ArgusFilterInitialized)
+                              retn = reply ? -3 : -2; /* No previous filter: fail closed. */
 #ifdef ARGUSDEBUG
-                                 ArgusDebug (4, "ArgusCheckClientMessage: send error %s\n", strerror(errno));
+                           ArgusDebug(3, "ArgusCheckClientMessage: FILTER reply %s\n", reply ? reply : "ER");
 #endif
-                              } 
-#ifdef ARGUSDEBUG
-                              ArgusDebug (3, "ArgusCheckClientMessage: ArgusFilter filter error: %s\n", &ptr[7]);
-#endif
-                           } else {
-                              if (strcmp(reply, "OK")) {
-                                 retn = -3;
-                                 if ((cnt = send (fd, reply, 2, 0)) != 2)  {
-#ifdef ARGUSDEBUG
-                                    ArgusDebug (4, "ArgusCheckClientMessage: send error %s\n", strerror(errno));
-#endif
-                                 }
-                              } else {
-#ifdef ARGUSDEBUG
-                                 char *code = NULL;
-                                 if ((code = ArgusCalloc (1, MAXSTRLEN)) == NULL)
-                                    ArgusLog (LOG_ERR, "ArgusInitOutput:ArgusCalloc error %s\n", strerror(errno));
-                                 nff_dump(&client->ArgusNFFcode, code, MAXSTRLEN, 1);
-                                 ArgusDebug (5, "ArgusInitOutput: ArgusFilterCompile returned: \n%s\n", code);
-                                 ArgusFree (code);
-#endif
-                                 client->ArgusFilterInitialized++;
-                                 if ((cnt = send (fd, "OK", 2, 0)) != 2) {
-                                    retn = -3;
-#ifdef ARGUSDEBUG
-                                    ArgusDebug (4, "ArgusCheckClientMessage: send error %s\n", strerror(errno));
-#endif
-                                 } else {
-                                    retn = 0;
-#ifdef ARGUSDEBUG
-                                    ArgusDebug (4, "ArgusCheckClientMessage: ArgusFilter %s initialized.\n", &ptr[7]);
-#endif
-                                 }
-                              }
-                           }
                            break;
                         }
 
@@ -1763,6 +1631,9 @@ ArgusGenerateInitialMar (struct ArgusOutputStruct *output)
    retn->argus_mar.argusMrInterval = getArgusMarReportInterval(output)->tv_sec;
 
    if ((ArgusSrc = output->ArgusSrc) != NULL) {
+#if defined(ARGUS_THREADS)
+      pthread_mutex_lock(&ArgusSrc->lock);
+#endif
       for (x = 0, done = 0; x < ARGUS_MAXINTERFACE && !done; x++) {
          if ((aSrc = ArgusSrc->srcs[x]) != NULL) {
             if (aSrc->ArgusInterface[0].ArgusLocalNet != 0) {
@@ -1772,6 +1643,9 @@ ArgusGenerateInitialMar (struct ArgusOutputStruct *output)
             }
          }
       }
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&ArgusSrc->lock);
+#endif
    }
   
    retn->argus_mar.nextMrSequenceNum = output->ArgusOutputSequence + 1;
@@ -1915,8 +1789,24 @@ ArgusGenerateMarInterfaceRecord (struct ArgusOutputStruct *output, unsigned char
 }
 
 
-struct ArgusRecordStruct *
-ArgusGenerateStatusMarRecord (struct ArgusOutputStruct *output, unsigned char status)
+static unsigned int
+ArgusMarQueueCount(struct ArgusQueueStruct *queue)
+{
+   unsigned int count = 0;
+   if (queue) {
+#if defined(ARGUS_THREADS)
+      pthread_mutex_lock(&queue->lock);
+#endif
+      count = queue->count;
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&queue->lock);
+#endif
+   }
+   return count;
+}
+
+static struct ArgusRecordStruct *
+ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *output, unsigned char status)
 {
    struct ArgusRecordStruct *retn = NULL;
    struct ArgusRecord *rec = NULL;
@@ -1932,8 +1822,7 @@ ArgusGenerateStatusMarRecord (struct ArgusOutputStruct *output, unsigned char st
    }
 
    if (retn) {
-      extern long long ArgusAllocTotal, ArgusFreeTotal;
-      extern long long ArgusAllocBytes;
+      unsigned int buffers, bytes;
       struct ArgusAddrStruct asbuf, *asptr = &asbuf;
       struct ArgusSourceStruct *aSrc = NULL;
       struct timeval now;
@@ -2005,79 +1894,64 @@ ArgusGenerateStatusMarRecord (struct ArgusOutputStruct *output, unsigned char st
       rec->argus_mar.record_len = -1;
 
       if (ArgusSourceTask != NULL) {
-         int x;
-
-         rec->argus_mar.pktsRcvd   = 0;
-         rec->argus_mar.bytesRcvd  = 0;
-         rec->argus_mar.dropped    = 0;
-         rec->argus_mar.interfaces = 0;
-         rec->argus_mar.flows      = 0;
-         rec->argus_mar.queue      = 0;
-
-         for (x = 0; x < ARGUS_MAXINTERFACE; x++) {
-            if ((aSrc = ArgusSourceTask->srcs[x]) != NULL) {
+         struct ArgusSourceCounters *totals = &ArgusSourceTask->pending;
+#if defined(ARGUS_THREADS)
+         /* A replay worker may finish as soon as it queues its records.
+          * Keep each source and its model alive during this snapshot. */
+         pthread_mutex_lock(&ArgusSourceTask->lock);
+         for (int x = 0; x < ARGUS_MAXINTERFACE; x++) {
+            aSrc = ArgusSourceTask->srcs[x];
+#else
+         {
+            aSrc = ArgusSourceTask;
+#endif
+            if (aSrc != NULL) {
                struct ArgusModelerStruct *model = aSrc->ArgusModel;
-
-               if (aSrc->ArgusInterface[0].ArgusPd != NULL) {
-                  int i;
-                  rec->argus_mar.interfaceType = pcap_datalink(aSrc->ArgusInterface[0].ArgusPd);
+               unsigned int interfaces = ArgusCollectSourceCounters(aSrc, totals);
+               rec->argus_mar.interfaces += interfaces;
+               if (interfaces) {
+                  rec->argus_mar.interfaceType = aSrc->ArgusInterface[0].ArgusPcap.linktype;
                   rec->argus_mar.interfaceStatus = getArgusInterfaceStatus(aSrc);
-
-                  for (i = 0; i < ARGUS_MAXINTERFACE; i++) {
-                     if (aSrc->ArgusInterface[i].ArgusPd != NULL) {
-
-                        rec->argus_mar.interfaces++;
-
-                        rec->argus_mar.pktsRcvd  += aSrc->ArgusInterface[i].ArgusTotalPkts - 
-                                                    aSrc->ArgusInterface[i].ArgusLastPkts;
-                        rec->argus_mar.bytesRcvd += aSrc->ArgusInterface[i].ArgusTotalBytes -
-                                                    aSrc->ArgusInterface[i].ArgusLastBytes;
-                        rec->argus_mar.dropped   += aSrc->ArgusInterface[i].ArgusStat.ps_drop - 
-                                                    aSrc->ArgusInterface[i].ArgusLastDrop;
-
-                        aSrc->ArgusInterface[i].ArgusLastPkts  = aSrc->ArgusInterface[i].ArgusTotalPkts;
-                        aSrc->ArgusInterface[i].ArgusLastDrop  = aSrc->ArgusInterface[i].ArgusStat.ps_drop;
-                        aSrc->ArgusInterface[i].ArgusLastBytes = aSrc->ArgusInterface[i].ArgusTotalBytes;
-                     } else 
-                        break;
-                  }
                }
-
                if (model != NULL) {
-                  rec->argus_mar.flows += model->ArgusTotalNewFlows - model->ArgusLastNewFlows;
-                  model->ArgusLastNewFlows = model->ArgusTotalNewFlows;
-
-                  if (model->ArgusStatusQueue)
-                     rec->argus_mar.queue += model->ArgusStatusQueue->count;
-
-                  if (model->ArgusFallowQueue)
-                     rec->argus_mar.fallow += model->ArgusFallowQueue->count;
+                  rec->argus_mar.queue += ArgusMarQueueCount(model->ArgusStatusQueue);
+                  rec->argus_mar.fallow += ArgusMarQueueCount(model->ArgusFallowQueue);
                }
             }
          }
+         rec->argus_mar.pktsRcvd = totals->packets;
+         rec->argus_mar.bytesRcvd = totals->bytes;
+         rec->argus_mar.dropped = totals->dropped;
+         rec->argus_mar.flows = totals->flows;
+         *totals = (struct ArgusSourceCounters){0};
+#if defined(ARGUS_THREADS)
+         pthread_mutex_unlock(&ArgusSourceTask->lock);
+#endif
       }
-
 
       rec->argus_mar.records = output->ArgusTotalRecords - output->ArgusLastRecords;
       output->ArgusLastRecords = output->ArgusTotalRecords;
 
 
-      if (output->ArgusOutputList)
-         rec->argus_mar.output  = output->ArgusOutputList->count;
-      else
-         rec->argus_mar.output  = 0;
+      /* The consumer takes its next batch after generating this MAR. */
+#if defined(ARGUS_THREADS)
+      pthread_mutex_lock(&output->ArgusInputList->lock);
+#endif
+      rec->argus_mar.output = output->ArgusInputList->count + output->ArgusOutputList->count;
+#if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&output->ArgusInputList->lock);
+#endif
 
       rec->argus_mar.clients = output->ArgusClients->count;
 
-      rec->argus_mar.bufs     = ArgusAllocTotal - ArgusFreeTotal;
-      rec->argus_mar.bytes    = ArgusAllocBytes;
+      ArgusGetAllocationStats(&buffers, &bytes);
+      rec->argus_mar.bufs = buffers;
+      rec->argus_mar.bytes = bytes;
 
       rec->argus_mar.suserlen = getArgusUserDataLen(ArgusModel);
       rec->argus_mar.duserlen = getArgusUserDataLen(ArgusModel);
 
-      gettimeofday (&now, 0L);
-      output->ArgusLastMarUpdateTime.tv_sec  = now.tv_sec;
-      output->ArgusLastMarUpdateTime.tv_usec = now.tv_usec;
+      output->ArgusLastMarUpdateTime = now;
    }
 
 #ifdef ARGUSDEBUG
@@ -2104,46 +1978,8 @@ getArgusMarInfReportInterval(struct ArgusOutputStruct *output) {
 void
 setArgusMarReportInterval(struct ArgusOutputStruct *output, char *value)
 {
-   struct timeval *tvp = getArgusMarReportInterval(output);
-
-   struct timeval ovalue, now;
-   double thisvalue = 0.0, iptr, fptr;
-   int ivalue = 0;
-   char *ptr = NULL;
-
-   if (tvp != NULL) {
-      ovalue = *tvp;
-      tvp->tv_sec  = 0;
-      tvp->tv_usec = 0;
-   } else {
-      ovalue.tv_sec  = 0;
-      ovalue.tv_usec = 0;
-   }
-
-   if (((ptr = strchr (value, '.')) != NULL) || isdigit((int)*value)) {
-      if (ptr != NULL) {
-         thisvalue = atof(value);
-      } else {
-         if (isdigit((int)*value)) {
-            ivalue = atoi(value);
-            thisvalue = ivalue * 1.0;
-         }
-      }
-
-      fptr =  modf(thisvalue, &iptr);
-
-      tvp->tv_sec = iptr;
-      tvp->tv_usec =  fptr * ARGUS_FRACTION_TIME;
-
-      gettimeofday(&now, 0L);
-      if (output->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) 
-         now.tv_usec *= 1000;
-
-      output->ArgusReportTime.tv_sec  = now.tv_sec + tvp->tv_sec;
-      output->ArgusReportTime.tv_usec = tvp->tv_usec;
-
-   } else
-      *tvp = ovalue;
+   ArgusParseInterval(&output->ArgusMarReportInterval, value, ARGUS_FRACTION_TIME);
+   output->ArgusReportTime = ArgusNextReport(ArgusReportClock(), output->ArgusMarReportInterval);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (4, "setArgusMarReportInterval(%s) returning\n", value);
@@ -2154,46 +1990,7 @@ setArgusMarReportInterval(struct ArgusOutputStruct *output, char *value)
 void
 setArgusMarInfReportInterval(struct ArgusOutputStruct *output, char *value)
 {
-   struct timeval *tvp = getArgusMarInfReportInterval(output);
-
-   struct timeval ovalue, now;
-   double thisvalue = 0.0, iptr, fptr;
-   int ivalue = 0;
-   char *ptr = NULL;
-
-   if (tvp != NULL) {
-      ovalue = *tvp;
-      tvp->tv_sec  = 0;
-      tvp->tv_usec = 0;
-   } else {
-      ovalue.tv_sec  = 0;
-      ovalue.tv_usec = 0;
-   }
-
-   if (((ptr = strchr (value, '.')) != NULL) || isdigit((int)*value)) {
-      if (ptr != NULL) {
-         thisvalue = atof(value);
-      } else {
-         if (isdigit((int)*value)) {
-            ivalue = atoi(value);
-            thisvalue = ivalue * 1.0;
-         }
-      }
-
-      fptr =  modf(thisvalue, &iptr);
-
-      tvp->tv_sec = iptr;
-      tvp->tv_usec =  fptr * ARGUS_FRACTION_TIME;
-
-      gettimeofday(&now, 0L);
-      if (output->ArgusSrc->timeStampType == ARGUS_TYPE_UTC_NANOSECONDS) 
-         now.tv_usec *= 1000;
-
-      output->ArgusMarInfTime.tv_sec  = now.tv_sec + tvp->tv_sec;
-      output->ArgusMarInfTime.tv_usec = tvp->tv_usec;
-
-   } else
-      *tvp = ovalue;
+   ArgusParseInterval(&output->ArgusMarInfReportInterval, value, ARGUS_FRACTION_TIME);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (4, "setArgusMarInfReportInterval(%s) returning\n", value);
@@ -2209,18 +2006,8 @@ setArgusMarInfReportInterval(struct ArgusOutputStruct *output, char *value)
 
 #include <tcpd.h>
 
-#if !defined(MAXPATHNAMELEN)
-#define MAXPATHNAMELEN   BUFSIZ
-#endif
-
-#define PARANOID		1
-#define KILL_IP_OPTIONS		1
-#define HOSTS_ACCESS		1
-
 int allow_severity = LOG_INFO;     /* run-time adjustable */
 int deny_severity  = LOG_WARNING;   /* ditto */
-
-void fix_options(struct request_info *);
 
 #endif
 
@@ -2228,62 +2015,21 @@ int
 ArgusTcpWrapper (int fd, struct sockaddr *from)
 {
 #if defined(HAVE_TCP_WRAPPER)
-   int retn = 0;
    struct request_info request;
 
-   /*
-    * Find out the endpoint addresses of this conversation. Host name
-    * lookups and double checks will be done on demand.
-    */
- 
-   request_init(&request, RQ_DAEMON, ArgusProgramName, RQ_FILE, STDIN_FILENO, 0);
-   request.fd = fd;
-   fromhost(&request);
+   if (from != NULL && from->sa_family == AF_UNIX)
+      return 0;
 
-   /*
-    * Optionally look up and double check the remote host name. Sites
-    * concerned with security may choose to refuse connections from hosts
-    * that pretend to have someone elses host name.
-    */
- 
-#ifdef PARANOID
-   if (STR_EQ(eval_hostname(request.client), paranoid)) {
-      ArgusLog (deny_severity, "refused connect from %s", eval_client(&request)); 
-      if (request.sink)
-         request.sink(request.fd);
+   /* Argus serves multiple clients in one process (it is not an inetd child). */
+   resident = 1;
+   request_init(&request, RQ_DAEMON, ArgusProgramName, RQ_FILE, fd, 0);
+   fromhost(&request);
+   if (STR_EQ(eval_hostname(request.client), paranoid) || !hosts_access(&request)) {
+      ArgusLog(deny_severity, "refused connect from %s", eval_client(&request));
       return -1;
    }
-#endif
-
-    /*
-     * The BSD rlogin and rsh daemons that came out after 4.3 BSD disallow
-     * socket options at the IP level. They do so for a good reason.
-     * Unfortunately, we cannot use this with SunOS 4.1.x because the
-     * getsockopt() system call can panic the system.
-     */  
-
-#if defined(KILL_IP_OPTIONS)
-   fix_options(&request);
-#endif /* KILL_IP_OPTIONS */
-
-    /*
-     * Find out and verify the remote host name. Sites concerned with
-     * security may choose to refuse connections from hosts that pretend to
-     * have someone elses host name.
-     */  
-
-#ifdef HOSTS_ACCESS
-   if (!hosts_access(&request)) {
-      ArgusLog  (deny_severity, "refused connect from %s", eval_client(&request));
-      if (request.sink)
-         request.sink(request.fd);
-      return -1;
-   } else
-#endif
-
-    /* Report remote client */
-   ArgusLog  (allow_severity, "connect from %s", eval_client(&request));
-   return (retn);
+   ArgusLog(allow_severity, "connect from %s", eval_client(&request));
+   return 0;
 
 #else
    return (1);

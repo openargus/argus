@@ -13,16 +13,10 @@
 #   mutual exclusion -- corrupting that list, and from there the heap
 #   allocator's own metadata, across concurrent per-source threads.
 #
-# All three bugs are concurrency-dependent: they require multiple SLL-
-# capturing source threads running at the same time to have any chance of
-# manifesting, and even then only did so intermittently during the
-# original investigation (the F-46 writeup reports roughly 1-in-3 failure
-# runs pre-fix, dropping to 1-in-100 post-fix for an unrelated residual
-# anomaly). This is fundamentally different from the other regression
-# tests in this directory, which reproduce a deterministic bug on every
-# run: a clean run here does NOT prove the underlying race is still fixed,
-# it only fails to demonstrate a regression on this run. Treat a pass here
-# as "no regression detected in N iterations", not as a guarantee.
+# F-37 concerns the bounds of each individual capture. These fixtures
+# exercise SLL dispatch without checking every boundary. F-43 and F-46
+# depend on thread scheduling. This test detects crashes and sanitizer
+# diagnostics; it cannot rule out races or establish record completeness.
 #
 # This script builds a scratch, ASan/UBSan-instrumented copy of the real
 # multi-threaded bin/argus (NOT the fuzz_process_packet harness, which has
@@ -61,7 +55,7 @@ for f in $SLL_FIXTURES; do
 done
 
 BUILD_DIR="$(mktemp -d -t argus_regress_stress_build.XXXXXX)"
-trap 'rm -rf "$BUILD_DIR"' EXIT
+trap 'rm -f "$REGRESSION_FAIL_MARKER"; rm -rf "$BUILD_DIR"' EXIT
 
 echo "Building scratch ASan/UBSan bin/argus in $BUILD_DIR (this takes a few seconds)..."
 cp -R "$REPO_ROOT/." "$BUILD_DIR/src" 2>/dev/null
@@ -72,12 +66,22 @@ if ! CC=clang \
    CFLAGS="-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=all -g -O1" \
    LDFLAGS="-fsanitize=address,undefined" \
    ./configure >"$BUILD_DIR/configure.log" 2>&1; then
-   echo "error: ASan configure failed -- see $BUILD_DIR/configure.log" >&2
+   echo "error: ASan configure failed" >&2
+   cat "$BUILD_DIR/configure.log" >&2
    exit 2
 fi
 
+for feature in ARGUS_THREADS ARGUSMEMDEBUG; do
+   if ! grep -Eq "^#define $feature([[:space:]]|$)" include/argus_config.h; then
+      echo "error: SLL stress test requires $feature" >&2
+      exit 2
+   fi
+done
+echo "Confirmed thread support and allocation tracking in the stress build."
+
 if ! make -j4 >"$BUILD_DIR/build.log" 2>&1; then
-   echo "error: ASan build failed -- see $BUILD_DIR/build.log" >&2
+   echo "error: ASan build failed" >&2
+   cat "$BUILD_DIR/build.log" >&2
    exit 2
 fi
 
@@ -110,12 +114,14 @@ fi
 
 echo "Running $ITERATIONS iterations of an $(echo $SLL_FIXTURES | wc -w | tr -d ' ')-source concurrent SLL playback..."
 
+# Exercise monitor ID expansion under LeakSanitizer without loading /etc/argus.conf.
+echo 'ARGUS_MONITOR_ID=`hostname`' >"$BUILD_DIR/stress.conf" || exit 2
 crash_count=0
 for i in $(seq 1 "$ITERATIONS"); do
    OUT="$(mktemp -t argus_regress_stress_out.XXXXXX)"
    LOG="$(mktemp -t argus_regress_stress_log.XXXXXX)"
 
-   HOME=/tmp "$ASAN_ARGUS" -r $SLL_FIXTURES -w "$OUT" -P 0 -D 0 >"$LOG" 2>&1
+   HOME=/tmp "$ASAN_ARGUS" -F "$BUILD_DIR/stress.conf" -r $SLL_FIXTURES -w "$OUT" -P 0 -D 0 >"$LOG" 2>&1
    RC=$?
 
    if [ "$RC" -ne 0 ] || grep -qE "ERROR: AddressSanitizer|ERROR: UndefinedBehaviorSanitizer|runtime error:|SUMMARY: (Address|Undefined)Sanitizer" "$LOG"; then

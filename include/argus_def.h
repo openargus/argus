@@ -77,7 +77,7 @@ extern "C" {
 #define MAJOR_VERSION_6    6
 
 #define VERSION_MAJOR      MAJOR_VERSION_5
-#define VERSION_MINOR      MINOR_VERSION_0
+#define VERSION_MINOR      MINOR_VERSION_2
 
 #ifndef MAXPATHNAMELEN
 #define MAXPATHNAMELEN          BUFSIZ
@@ -212,6 +212,7 @@ extern "C" {
 #define ARGUS_ERROR				0x80   /* Error - Major Problem */
 
 #define ARGUS_MAR_SUPPLEMENTAL			0x90   /* Argus Supplemental Record */
+#define ARGUS_MAR_FLOW_CACHE                    (ARGUS_MAR_SUPPLEMENTAL | 0x01) /* ARGUS_DATASUP */
 #define ARGUS_MAR_INTERFACE   			0xA0   /* Argus Interface Record */
 
 /*
@@ -319,7 +320,7 @@ extern "C" {
  
 /* Argus Record Data Specific Record (DSR) Types */
 
-#define ARGUSMAXDSRTYPE				25
+#define ARGUSMAXDSRTYPE				27
 
 /* Argus Data Specific Record (DSR) Formats
       There are two types of DSR, 1) a Type Value (TV) record
@@ -531,6 +532,7 @@ extern "C" {
 /* Argus Transport DSR SubType */
 #define ARGUS_SRCID				0x01
 #define ARGUS_SEQ				0x02
+#define ARGUS_SFLOW_SUBAGENT                    0x04  /* srcid.inf is a network-order uint32_t */
 
 /* Argus Transport DSR Qualifier */
 /*
@@ -1616,6 +1618,39 @@ extern "C" {
 #define ARGUS_TCP_PERF			0x05
 #define ARGUS_NETWORK_SUBTYPE_ARP	0x10
 #define ARGUS_NETWORK_SUBTYPE_FRAG	0x45
+/* Network DSR subtypes are complete octets.  ARGUS_REVERSE is a Flow DSR
+ * subtype flag only; do not apply its 0x40 mask to Network DSR subtypes. */
+#define ARGUS_NETWORK_SUBTYPE_PRP	0x46
+
+/* IEC 62439-3 PRP supervision Network DSR flags.  The MAC addresses in a
+ * supervision frame are unauthenticated observations, not authenticated node
+ * identities. */
+#define ARGUS_PRP_SUPERVISION_PRESENT        0x00000001
+#define ARGUS_PRP_SUPERVISION_VALID          0x00000002
+#define ARGUS_PRP_SUPERVISION_MALFORMED      0x00000004
+#define ARGUS_PRP_SUPERVISION_TRUNCATED      0x00000008
+#define ARGUS_PRP_SUPERVISION_HAS_SEQUENCE   0x00000010
+#define ARGUS_PRP_SUPERVISION_REPORTER       0x00000020
+#define ARGUS_PRP_SUPERVISION_NODE_A         0x00000040
+#define ARGUS_PRP_SUPERVISION_NODE_B         0x00000080
+#define ARGUS_PRP_SUPERVISION_REDBOX         0x00000100
+#define ARGUS_PRP_SUPERVISION_VDAN           0x00000200
+#define ARGUS_PRP_SUPERVISION_EOT            0x00000400
+#define ARGUS_PRP_SUPERVISION_PADDING        0x00000800
+#define ARGUS_PRP_SUPERVISION_CLAIM_CONFLICT 0x00001000
+
+/* The node mode is the raw supervision TLV type, retained separately from
+ * the node MAC claims. */
+#define ARGUS_PRP_SUPERVISION_NODE_DISCARD   20
+#define ARGUS_PRP_SUPERVISION_NODE_ACCEPT    21
+#define ARGUS_PRP_SUPERVISION_TLV_REDBOX     30
+#define ARGUS_PRP_SUPERVISION_TLV_VDAN       31
+#define ARGUS_PRP_SUPERVISION_TLV_EOT        0
+
+/* Per-packet parser state; these values are not serialized. */
+#define ARGUS_PRP_SUPERVISION_PARSE_NONE     0
+#define ARGUS_PRP_SUPERVISION_PARSE_VALID    1
+#define ARGUS_PRP_SUPERVISION_PARSE_INVALID  2
 
 /* Argus Transport DSR Qualifier */
 #define ARGUS_TCP_INIT_V2		0x02
@@ -1719,10 +1754,37 @@ extern "C" {
 #define ARGUS_MAC_DSR                    0x42
 #define ARGUS_MAC_INDEX                  13 
 
+/* MAC DSR subtypes.  The original five-word MAC DSR has subtype zero.
+ * MAC DSR v2 appends PRP-1 observations while retaining that prefix. */
+#define ARGUS_MAC_DSR_BASE                0x00
+#define ARGUS_MAC_DSR_V2                  0x02
+#define ARGUS_MAC_DSR_BASE_LEN            5
+
 /* Argus Mac Layer DSR Qualifier */
 #define ARGUS_MULTIPATH                  0x03
 #define ARGUS_SRC_MULTIPATH              0x01
 #define ARGUS_DST_MULTIPATH              0x02
+#define ARGUS_MAC_SRC_PRP                0x04
+#define ARGUS_MAC_DST_PRP                0x08
+
+/* MAC DSR v2 PRP direction flags. */
+#define ARGUS_MAC_PRP_LAN_A              0x00000001
+#define ARGUS_MAC_PRP_LAN_B              0x00000002
+#define ARGUS_MAC_PRP_MALFORMED_RCT      0x00000004
+
+/* IEC 62439-3 PRP-1 redundancy control trailer constants. */
+#define ARGUS_PRP_VERSION_1              1
+#define ARGUS_PRP_RCT_LEN                6
+#define ARGUS_PRP_FCS_LEN                4
+#define ARGUS_PRP_LAN_A_ID               0x0A
+#define ARGUS_PRP_LAN_B_ID               0x0B
+#define ARGUS_PRP_LAN_ID_MASK            0xF000
+#define ARGUS_PRP_LSDU_SIZE_MASK         0x0FFF
+
+/* Per-packet PRP trailer classification. */
+#define ARGUS_PRP_RCT_NONE               0
+#define ARGUS_PRP_RCT_VALID              1
+#define ARGUS_PRP_RCT_INVALID            2
 
 /* Jitter Transport DSR Type */
 #define ARGUS_JITTER_DSR                 0x46
@@ -1764,6 +1826,8 @@ extern "C" {
 #define ARGUS_IPATTR_DST_OPTIONS         0x08
 #define ARGUS_IPATTR_SRC_FRAGMENTS       0x10 
 #define ARGUS_IPATTR_DST_FRAGMENTS       0x20
+#define ARGUS_IPATTR_FRAG_OVERLAP        0x40
+#define ARGUS_IPATTR_FRAG_INVALID        0x80  /* trailing IPv4 ID + flags/offset word */
 
 /* Argus Data DSR Type */
 #define ARGUS_DATA_DSR			0x50
@@ -1842,6 +1906,17 @@ extern "C" {
 
 #define ARGUS_SRC_GENEVE		0x01
 #define ARGUS_DST_GENEVE		0x02
+
+
+/* Argus Context DSR Type */
+#define ARGUS_CONTEXT_DSR               0x52
+#define ARGUS_CONTEXT_INDEX             25
+
+/* Netspatial locality: wire type shared with the labeler; slot is sensor-private. */
+#define ARGUS_LOCAL_DSR                 0x6A
+#define ARGUS_LOCAL_INDEX               26
+#define ARGUS_SRC_LOCAL                 0x01
+#define ARGUS_DST_LOCAL                 0x02
 
 /*
     0                   1                   2                   3
@@ -2562,4 +2637,3 @@ extern "C" {
 }
 #endif
 #endif/*Argus_def_h*/
-

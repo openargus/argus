@@ -105,7 +105,6 @@ static void SFDecodeIPLayer4(SFSample *, u_char *);
 
 int ArgusProcessSflowDatagram (struct ArgusSourceStruct *, struct ArgusInterfaceStruct *, int);
 
-static void ArgusParseSFFlowSample(struct ArgusSourceStruct *, SFSample *, int);
 static void ArgusParseSFCountersSample(struct ArgusSourceStruct *, SFSample *, int);
 
 void ArgusParseSflowRecord (struct ArgusModelerStruct *, void *);

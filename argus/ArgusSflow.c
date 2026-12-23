@@ -47,6 +47,7 @@
 #include <ArgusModeler.h>
 #include <ArgusUtil.h>
 #include <ArgusSflow.h>
+#include "ArgusGetTimeOfDay.h"
 
 
 void ArgusParseSFlowRecord (struct ArgusModelerStruct *, void *);
@@ -117,15 +118,11 @@ static void SFDecodeIPLayer4(SFSample *, u_char *);
 
 int ArgusProcessSflowDatagram (struct ArgusSourceStruct *, struct ArgusInterfaceStruct *, int);
 
-static void ArgusParseSFFlowSample(struct ArgusSourceStruct *, SFSample *, int);
 static void ArgusParseSFCountersSample(struct ArgusSourceStruct *, SFSample *, int);
 
 static void 
-ArgusParseSFFlowSample(struct ArgusSourceStruct *src, SFSample *sptr, int state)
+ArgusParseSFFlowSample(struct ArgusSourceStruct *src, SFSample *sptr, int state, struct timeval *tvp)
 {
-   struct timeval tvbuf, *tvp = &tvbuf;
-   gettimeofday(tvp, 0L);
-
    if (sptr->datagramVersion >= 5) {
       u_char *start, *outer_end, *sample_end;
       uint32_t i, len, num;
@@ -305,24 +302,23 @@ ArgusSflowAddressPointer(const SFLAddress *address)
 
 static void
 ArgusSetSflowExporterID(struct ArgusSourceStruct *src, const SFLAddress *address,
-                        size_t address_len)
+                        size_t address_len, uint32_t sub_agent_id)
 {
-   unsigned char source_id[sizeof(struct ArgusAddrStruct)];
-   const void *address_ptr = ArgusSflowAddressPointer(address);
+   uint32_t source_id[5];  /* Up to four address words followed by the interface word. */
 
-   bzero(source_id, sizeof(source_id));
-   bcopy(address_ptr, source_id, address_len);
-   bcopy("sfl0", source_id + address_len, 4);
-   setArgusID(src, source_id, address_len + 4,
+   memcpy(source_id, ArgusSflowAddressPointer(address), address_len);
+   source_id[address_len / sizeof(*source_id)] = htonl(sub_agent_id);
+   setArgusID(src, source_id, address_len + sizeof(sub_agent_id),
               address->type == SFLADDRESSTYPE_IP_V4 ?
               ARGUS_TYPE_IPV4 | ARGUS_TYPE_INTERFACE :
               ARGUS_TYPE_IPV6 | ARGUS_TYPE_INTERFACE);
+   src->trans.hdr.subtype |= ARGUS_SFLOW_SUBAGENT;
 }
 
 static struct ArgusSourceStruct *
 ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
                          unsigned int input_index,
-                         const SFLAddress *address, size_t address_len)
+                         const SFLAddress *address, size_t address_len, uint32_t sub_agent_id)
 {
    struct ArgusSourceStruct *src;
    struct ArgusDeviceStruct *input_device, *device;
@@ -332,7 +328,7 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
       ArgusLog(LOG_WARNING, "%s: sFlow input has no source device\n", __func__);
       return NULL;
    }
-   if (ArgusSflowModelTemplate == NULL) {
+   if (ArgusModelTemplate == NULL) {
       ArgusLog(LOG_WARNING, "%s: sFlow model template is unavailable\n", __func__);
       return NULL;
    }
@@ -352,13 +348,24 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
    src->ArgusInterface[0].ArgusDevice = ArgusCloneDevice(input_device);
    device = src->ArgusInterface[0].ArgusDevice;
    device->src = src;
+   /* Samples describe a remote observation point. Only an explicit
+    * assignment on this input may contribute to the exporter's locality. */
+   if (src->ArgusGenerateLocality)
+      ArgusRefreshLocalAddresses(src, NULL);
+   /*
+    * Keep src->mode cleared so sampled inner UDP packets are modeled normally
+    * rather than re-entering ArgusParseSflowRecord() via ArgusApp.c.
+    */
+   src->mode = 0;
+   /* Only the enclosing capture drives playback, once per datagram. */
+   setArgusRealTime(src, 0);
 
-   ArgusSetSflowExporterID(src, address, address_len);
+   ArgusSetSflowExporterID(src, address, address_len, sub_agent_id);
    device->trans = src->trans;
    device->idtype = src->type;
 
    /* This template is frozen before worker threads can update ArgusModel. */
-   src->ArgusModel = ArgusCloneModeler(ArgusSflowModelTemplate);
+   src->ArgusModel = ArgusCloneModeler(ArgusModelTemplate);
    src->ArgusModel->ArgusSrc = src;
    ArgusInitModeler(src->ArgusModel);
 
@@ -367,23 +374,20 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
 
 static struct ArgusSourceStruct *
 ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
-                      struct ArgusModelerStruct *model,
-                      const SFLAddress *address)
+                      unsigned int input_index,
+                      const SFLAddress *address, uint32_t sub_agent_id)
 {
    struct ArgusSourceStruct *src = NULL;
    struct ArgusSflowExporterStruct *exporter;
    const void *address_ptr;
    size_t address_len;
-   unsigned int i, input_index, limit;
+   unsigned int i, limit;
    struct ArgusSflowExporterRegistry *registry;
 
-   if (stask == NULL || model == NULL || address == NULL ||
+   if (stask == NULL || address == NULL ||
+       input_index >= stask->ArgusInterfaces ||
        (address_len = ArgusSflowAddressLength(address)) == 0 ||
        (address_ptr = ArgusSflowAddressPointer(address)) == NULL)
-      return NULL;
-
-   input_index = model->ArgusThisInterface;
-   if (input_index >= stask->ArgusInterfaces)
       return NULL;
 
 #if defined(ARGUS_THREADS)
@@ -400,6 +404,7 @@ ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
       for (i = 0; i < registry->count; i++) {
          exporter = &registry->exporters[i];
          if (exporter->source != NULL && exporter->type == address->type &&
+             exporter->sub_agent_id == sub_agent_id &&
              !memcmp(exporter->address, address_ptr, address_len)) {
             src = exporter->source;
             break;
@@ -414,14 +419,15 @@ ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
          if (registry->count >= limit) {
             if (!registry->limitLogged) {
                ArgusLog(LOG_WARNING,
-                        "ArgusParseSflowRecord: sFlow exporter limit %u reached; dropping unregistered exporter\n",
-                        limit);
+                        "%s: sFlow exporter limit %u reached; dropping unregistered exporter\n",
+                        __func__, limit);
                registry->limitLogged = 1;
             }
          } else if ((src = ArgusCreateSflowExporter(stask, input_index, address,
-                                                      address_len)) != NULL) {
+                                                   address_len, sub_agent_id)) != NULL) {
             exporter = &registry->exporters[registry->count++];
             exporter->type = address->type;
+            exporter->sub_agent_id = sub_agent_id;
             bzero(exporter->address, sizeof(exporter->address));
             bcopy(address_ptr, exporter->address, address_len);
             exporter->source = src;
@@ -465,9 +471,14 @@ ArgusFreeSflowExporter(struct ArgusSourceStruct *src)
 
    if (src->ArgusInputFilter != NULL)
       free(src->ArgusInputFilter);
+   ArgusFreeLocalAddresses(&src->ArgusLocalAddresses);
    if (src->ArgusDeviceList != NULL)
       ArgusDeleteList(src->ArgusDeviceList, ARGUS_DEVICE_LIST);
 
+#if defined(ARGUS_THREADS)
+   pthread_cond_destroy(&src->cond);
+   pthread_mutex_destroy(&src->lock);
+#endif
    ArgusFree(src);
 }
 
@@ -514,6 +525,8 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
       return;
 
    stask = model->ArgusSrc;
+   /* All samples inherit the enclosing packet's normalized capture time. */
+   struct timeval captured = model->ArgusGlobalTime;
    cnt = model->ArgusThisSnapEnd - (u_char *)ptr;
 
    bzero(sptr, sizeof (sample));
@@ -535,7 +548,7 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
          break;
       default: {
 #ifdef ARGUSDEBUG
-         ArgusDebug (5, "ArgusParseSflowRecord (%p, %p) bad version  %d\n", model, ptr);
+         ArgusDebug (5, "ArgusParseSflowRecord (%p, %p) bad version %u\n", model, ptr, sptr->datagramVersion);
 #endif
 
          return;
@@ -547,13 +560,13 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
       sptr->agentSubId = SFGetData32 (sptr);
    }
 
-   src = ArgusGetSflowExporter(stask, model, &sptr->agent_addr);
-   if (src == NULL)
-      return;
-
    sptr->sequenceNo = SFGetData32 (sptr);
    sptr->sysUpTime = SFGetData32 (sptr);
    count = SFGetData32 (sptr);
+
+   src = ArgusGetSflowExporter(stask, model->ArgusThisInterface, &sptr->agent_addr, sptr->agentSubId);
+   if (src == NULL)
+      return;
 
    for (i = 0; i < count; i++) {
       if ((u_char *)sptr->datap < sptr->endp) {
@@ -561,13 +574,13 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
          if (sptr->datagramVersion >= 5) {
             switch (sptr->sampleType) {
                case SFLFLOW_SAMPLE:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE, &captured);
                   break;
                case SFLCOUNTERS_SAMPLE:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_FALSE);
                   break;
                case SFLFLOW_SAMPLE_EXPANDED:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_TRUE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_TRUE, &captured);
                   break;
                case SFLCOUNTERS_SAMPLE_EXPANDED:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_TRUE);
@@ -579,7 +592,7 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
          } else {
             switch (sptr->sampleType) {
                case FLOWSAMPLE:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE, &captured);
                   break;
                case COUNTERSSAMPLE:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_FALSE);
@@ -592,21 +605,30 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
    }
 
 #ifdef ARGUSDEBUG
-   ArgusDebug (5, "ArgusProcessSflowDatagram (%p, %p) returning\n", model, ptr);
+   ArgusDebug (5, "ArgusParseSflowRecord (%p, %p) returning\n", model, ptr);
 #endif
 
    return;
 }
 
 int
-ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceStruct *inf, int cnt)
+ArgusProcessSflowDatagram (struct ArgusSourceStruct *stask, struct ArgusInterfaceStruct *inf, int cnt)
 {
+   struct ArgusSourceStruct *src = NULL;
+   struct timeval received;
    SFSample sample, *sptr = &sample;
+   unsigned int input_index;
    uint32_t count;
    int retn = 0, i;
 
-   if ((inf == NULL) || (inf->ArgusReadPtr == NULL) || (cnt <= 0))
+   if ((stask == NULL) || (inf == NULL) || (inf->ArgusReadPtr == NULL) || (cnt <= 0) ||
+       (inf < stask->ArgusInterface) ||
+       (inf >= &stask->ArgusInterface[stask->ArgusInterfaces]))
       return (retn);
+
+   if (ArgusGetTimeOfDay(stask, &received) < 0)
+      return (retn);
+   input_index = (unsigned int)(inf - stask->ArgusInterface);
 
    bzero(sptr, sizeof (sample));
    sptr->rawSample = inf->ArgusReadPtr;
@@ -628,7 +650,7 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceS
          break;
       default: {
 #ifdef ARGUSDEBUG
-         ArgusDebug (5, "ArgusReadSflowStreamSocket (%p, %p) bad version  %d\n", src, inf, sptr->datagramVersion);
+         ArgusDebug (5, "ArgusProcessSflowDatagram (%p, %p, %d) bad version %u\n", stask, inf, cnt, sptr->datagramVersion);
 #endif
 
          return (1);
@@ -644,19 +666,23 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceS
    sptr->sysUpTime = SFGetData32 (sptr);
    count = SFGetData32 (sptr);
 
+   src = ArgusGetSflowExporter(stask, input_index, &sptr->agent_addr, sptr->agentSubId);
+   if (src == NULL)
+      return (retn);
+
    for (i = 0; i < count; i++) {
       if ((u_char *)sptr->datap < sptr->endp) {
          sptr->sampleType = SFGetData32 (sptr);
          if (sptr->datagramVersion >= 5) {
             switch (sptr->sampleType) {
                case SFLFLOW_SAMPLE:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE, &received);
                   break;
                case SFLCOUNTERS_SAMPLE:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_FALSE);
                   break;
                case SFLFLOW_SAMPLE_EXPANDED:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_TRUE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_TRUE, &received);
                   break;
                case SFLCOUNTERS_SAMPLE_EXPANDED:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_TRUE);
@@ -668,7 +694,7 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceS
          } else {
             switch (sptr->sampleType) {
                case FLOWSAMPLE:
-                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE);
+                  ArgusParseSFFlowSample(src, sptr, ARGUS_FALSE, &received);
                   break;
                case COUNTERSSAMPLE:
                   ArgusParseSFCountersSample(src, sptr, ARGUS_FALSE);
@@ -681,7 +707,7 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *src, struct ArgusInterfaceS
    }
 
 #ifdef ARGUSDEBUG
-   ArgusDebug (5, "ArgusProcessSflowDatagram (%p, %p, %d) returning %d\n", src, inf, cnt, retn);
+   ArgusDebug (5, "ArgusProcessSflowDatagram (%p, %p, %d) returning %d\n", stask, inf, cnt, retn);
 #endif
 
    return (retn);
@@ -714,6 +740,7 @@ ArgusReadSflowDatagramSocket (struct ArgusSourceStruct *src, struct ArgusInterfa
 #endif
 
    if ((cnt = recvfrom (inf->fd, inf->ArgusReadPtr, inf->ArgusReadSocketSize, 0L, &from, &fromlen)) > 0) {
+      ArgusCountPacket(inf, cnt);
       inf->ArgusReadSocketCnt = cnt;
 
       if (from.sa_family == AF_INET)
@@ -723,7 +750,7 @@ ArgusReadSflowDatagramSocket (struct ArgusSourceStruct *src, struct ArgusInterfa
 
 #ifdef ARGUSDEBUG
       ArgusDebug (8, "ArgusReadSflowDatagramSocket (%p) read %d bytes, capacity %d\n",
-                      inf, cnt, inf->ArgusReadSocketCnt, inf->ArgusReadSocketSize);
+                      inf, cnt, inf->ArgusReadSocketSize);
 #endif
 
       if (ArgusProcessSflowDatagram(src, inf, cnt))

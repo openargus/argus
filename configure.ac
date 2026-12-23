@@ -1,5 +1,5 @@
 # 
-#  Argus-5.0 Software. Tools to read, analyze and manage Argus data.
+#  Argus-5.2 Software. Tools to read, analyze and manage Argus data.
 #  Copyright (c) 2000-2024 QoSient, LLC
 #  All rights reserved.
 # 
@@ -22,7 +22,7 @@
 # Process this file with autoconf to produce a configure script.
 
 AC_PREREQ([2.69])
-AC_INIT([Argus-5.0 Server Programs],[5.0.4],[bug-report@qosient.com],[argus],[http://qosient.com/argus])
+AC_INIT([Argus-5.2 Server Programs],[5.2.0],[bug-report@qosient.com],[argus],[http://qosient.com/argus])
 PACKAGE_RELEASE='3.8'
 ARGUSPRO_VERSION='1.0'
 AC_DEFINE([ARGUSPRO_VERSION_STRING], ["1.0"], [Product version number string])
@@ -168,11 +168,13 @@ AC_CHECK_HEADERS([rpc/xdr.h], ,
 
 LIBS="$LIB_XDR $LIBS"
 
-AC_CHECK_FUNCS(xdrmem_create,
-   AC_DEFINE([HAVE_XDR], [], [Using system XDR library]),
-   LIB_XDR=""
-   XDR_INCLS=""
-   )
+if test "$ac_cv_header_rpc_xdr_h" = yes; then
+   AC_CHECK_FUNCS(xdrmem_create,
+      AC_DEFINE([HAVE_XDR], [], [Using system XDR library]),
+      LIB_XDR=""
+      XDR_INCLS=""
+      )
+fi
 
 CPPFLAGS=${saved_CPPFLAGS}
 LIBS=${saved_LIBS}
@@ -311,29 +313,7 @@ AC_QOSIENT_MEMORY
 AC_QOSIENT_HASHDEBUG()
 AC_QOSIENT_NANOSECONDS()
 AC_QOSIENT_THREADS(V_THREADS)
-AC_QOSIENT_TCPWRAP(V_WRAPDEP, V_INCLS)
-if test ! -z "$V_WRAPDEP"; then
-   if test -f "$V_WRAPDEP"; then
-      if test -f lib/libwrap.a; then
-         rm -rf lib/libwrap.a
-      fi
-      wrapdir=`echo $V_WRAPDEP | sed -e 's/^\.\./..\/../'`
-      ln -s $wrapdir lib/libwrap.a
-      V_WRAPDEP="../lib/libwrap.a"
-   else
-      if test "$V_WRAPDEP" = "-lwrap" ; then
-         if test -f lib/libwrap.a; then
-            rm -rf lib/libwrap.a
-         fi
-         case "$target_os" in
-         linux*)
-            V_WRAPDEP="$V_WRAPDEP -lnsl";;
-         esac
-      fi
-   fi
-   AC_DEFINE([HAVE_TCP_WRAPPER], [], [Using Tcp wrappers])
-   WRAPLIBS="$V_WRAPDEP"
-fi
+AC_QOSIENT_TCPWRAP
 
 case "$target_cpu" in
 *86)
@@ -459,7 +439,6 @@ AC_SUBST(V_YACC)
 AC_SUBST(V_LEX)
 AC_SUBST(V_PERL)
 AC_SUBST(V_THREADS)
-AC_SUBST(WRAPLIBS)
 AC_SUBST(COMPATLIB)
 AC_SUBST(LIB_SASL)
 AC_SUBST(LIB_XDR)

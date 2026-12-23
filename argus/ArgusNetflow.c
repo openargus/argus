@@ -69,13 +69,22 @@ struct ArgusCiscoTemplateStruct {
    CiscoFlowTemplateHeaderV9_t *tHdr;
 };
 
+struct ArgusCiscoEndpoint {
+   unsigned char address[16];
+   uint16_t port;
+};
+
+struct ArgusCiscoExporterKey {
+   uint32_t source_id;
+   unsigned char address_type;
+   struct ArgusCiscoEndpoint sender, collector;
+};
+
 struct ArgusCiscoSourceStruct {
    struct ArgusQueueHeader qhdr;
-   uint32_t srcid;
-   unsigned char address_type;
-   unsigned char saddr[16];
-    struct timeval startime, lasttime;
-    struct ArgusCiscoTemplateStruct *templates;
+   struct ArgusCiscoExporterKey exporter;
+   struct timeval startime, lasttime;
+   struct ArgusCiscoTemplateStruct *templates;
    struct ArgusCiscoTemplateStruct *template_hash[ARGUS_CISCO_TEMPLATE_HASH_SIZE];
 };
 
@@ -93,18 +102,13 @@ struct ArgusCiscoHeaderContext {
    unsigned int data_records;
    unsigned int template_updates;
    uint32_t flow_sequence;
-   uint32_t source_id;
    uint32_t sys_uptime;
-   unsigned char source_address_type;
-   unsigned char source_address[16];
+   struct ArgusCiscoExporterKey exporter;
    struct ArgusCiscoSourceStruct *source;
    struct timeval export_time;
 };
 
 #define ARGUS_TEMPLATE_TIMEOUT 1800
-#ifndef ARGUS_CISCO_TEMPLATE_SOURCE_MAX
-#define ARGUS_CISCO_TEMPLATE_SOURCE_MAX 256
-#endif
 #ifndef ARGUS_CISCO_TEMPLATE_MAX
 #define ARGUS_CISCO_TEMPLATE_MAX 1024
 #endif
@@ -163,89 +167,65 @@ ArgusNetflowGet64(const u_char *ptr)
            ArgusNetflowGet32(ptr + sizeof(uint32_t));
 }
 
-static size_t
-ArgusCiscoAddressLength(unsigned char address_type)
+static int
+ArgusSetCiscoExporter(struct ArgusCiscoExporterKey *key, const struct ArgusSystemFlow *flow,
+                      uint32_t source_id)
 {
-   switch (address_type) {
+   if (flow == NULL || (flow->hdr.subtype & ~ARGUS_REVERSE) != ARGUS_FLOW_CLASSIC5TUPLE)
+      return 0;
+
+   /* ArgusThisFlow is the current packet's sorted tuple. Undo its reversal
+    * so sender and collector always identify the endpoints in wire order. */
+   int reverse = (flow->hdr.subtype & ARGUS_REVERSE) != 0;
+   struct ArgusCiscoEndpoint *src = reverse ? &key->collector : &key->sender;
+   struct ArgusCiscoEndpoint *dst = reverse ? &key->sender : &key->collector;
+
+   key->source_id = source_id;
+   key->address_type = flow->hdr.argus_dsrvl8.qual;
+   switch (key->address_type) {
       case ARGUS_TYPE_IPV4:
-         return sizeof(uint32_t);
+         memcpy(src->address, &flow->ip_flow.ip_src, sizeof(flow->ip_flow.ip_src));
+         memcpy(dst->address, &flow->ip_flow.ip_dst, sizeof(flow->ip_flow.ip_dst));
+         src->port = flow->ip_flow.sport;
+         dst->port = flow->ip_flow.dport;
+         return flow->ip_flow.ip_p == IPPROTO_UDP;
       case ARGUS_TYPE_IPV6:
-         return 16;
+         memcpy(src->address, flow->ipv6_flow.ip_src, sizeof(flow->ipv6_flow.ip_src));
+         memcpy(dst->address, flow->ipv6_flow.ip_dst, sizeof(flow->ipv6_flow.ip_dst));
+         src->port = flow->ipv6_flow.sport;
+         dst->port = flow->ipv6_flow.dport;
+         return flow->ipv6_flow.ip_p == IPPROTO_UDP;
       default:
          return 0;
    }
 }
 
-static void
-ArgusSetCiscoExporter(struct ArgusCiscoHeaderContext *context,
-                      const struct ArgusModelerStruct *model)
-{
-   const struct ArgusSystemFlow *flow;
-   int reverse;
-
-   if (context == NULL)
-      return;
-
-   context->source_address_type = 0;
-   bzero(context->source_address, sizeof(context->source_address));
-   if (model == NULL || (flow = model->ArgusThisFlow) == NULL)
-      return;
-
-   reverse = (flow->hdr.subtype & ARGUS_REVERSE) != 0;
-   switch (flow->hdr.argus_dsrvl8.qual) {
-      case ARGUS_TYPE_IPV4:
-         context->source_address_type = ARGUS_TYPE_IPV4;
-         bcopy(reverse ? &flow->ip_flow.ip_dst : &flow->ip_flow.ip_src,
-               context->source_address, sizeof(flow->ip_flow.ip_src));
-         break;
-      case ARGUS_TYPE_IPV6:
-         context->source_address_type = ARGUS_TYPE_IPV6;
-         bcopy(reverse ? flow->ipv6_flow.ip_dst : flow->ipv6_flow.ip_src,
-               context->source_address, sizeof(flow->ipv6_flow.ip_src));
-         break;
-   }
-}
-
-static int
-ArgusCiscoSourceMatches(const struct ArgusCiscoSourceStruct *src,
-                        const struct ArgusCiscoHeaderContext *context)
-{
-   size_t address_length;
-
-   if (src == NULL || context == NULL || src->srcid != context->source_id ||
-       src->address_type != context->source_address_type)
-      return 0;
-
-   address_length = ArgusCiscoAddressLength(src->address_type);
-   return address_length == 0 ||
-          memcmp(src->saddr, context->source_address, address_length) == 0;
-}
-
+/* Each input model owns its cache. On a lookup miss, admission also needs
+ * the number of live sessions for this sender IP, independent of UDP ports,
+ * collector and v9 source ID. Count them without a second index or scan. */
 static struct ArgusCiscoSourceStruct *
-ArgusFindCiscoSource(struct ArgusQueueStruct *tqueue,
-                     const struct ArgusCiscoHeaderContext *context)
+ArgusFindCiscoSource(const struct ArgusQueueStruct *tqueue,
+                     const struct ArgusCiscoExporterKey *packet, unsigned int *sender_count)
 {
-   struct ArgusCiscoSourceStruct *retn = NULL;
-   int i, count;
+   struct ArgusQueueHeader *entry = tqueue->start;
 
-   if (tqueue == NULL || context == NULL)
-      return(retn);
+   if (sender_count != NULL)
+      *sender_count = 0;
+   for (int i = 0; i < tqueue->count; i++, entry = entry->nxt) {
+      struct ArgusCiscoSourceStruct *src = (struct ArgusCiscoSourceStruct *)entry;
+      const struct ArgusCiscoExporterKey *cached = &src->exporter;
 
-   count = tqueue->count;
-   for (i = 0; i < count; i++) {
-      struct ArgusCiscoSourceStruct *src =
-         (struct ArgusCiscoSourceStruct *)ArgusPopQueue(tqueue, ARGUS_LOCK);
-
-      if (src == NULL)
-         break;
-       if (ArgusCiscoSourceMatches(src, context))
-          retn = src;
-      ArgusAddToQueue(tqueue, &src->qhdr, ARGUS_LOCK);
-      if (retn != NULL)
-         break;
+      if (cached->address_type != packet->address_type ||
+          memcmp(cached->sender.address, packet->sender.address, sizeof(cached->sender.address)))
+         continue;
+      if (cached->source_id == packet->source_id && cached->sender.port == packet->sender.port &&
+          cached->collector.port == packet->collector.port &&
+          !memcmp(cached->collector.address, packet->collector.address, sizeof(cached->collector.address)))
+         return src;
+      if (sender_count != NULL)
+         (*sender_count)++;
    }
-
-   return(retn);
+   return NULL;
 }
 
 static struct ArgusCiscoTemplateStruct *
@@ -415,12 +395,32 @@ ArgusCiscoTemplateUpdateHasLater(const struct ArgusCiscoTemplateUpdate *update)
 }
 
 static void
+ArgusLogCiscoAdmissionDenial(const struct ArgusCiscoExporterKey *key, const char *quota,
+                             unsigned int limit, uint64_t *denials)
+{
+   /* Log totals at powers of two; keep counting between warnings. */
+   (*denials)++;
+   if ((*denials & (*denials - 1)) == 0) {
+      char sender[INET6_ADDRSTRLEN];
+      const char *address;
+      if (key->address_type == ARGUS_TYPE_IPV4) {
+         uint32_t ip;
+         memcpy(&ip, key->sender.address, sizeof(ip));
+         ip = htonl(ip);
+         address = inet_ntop(AF_INET, &ip, sender, sizeof(sender));
+      } else
+         address = inet_ntop(AF_INET6, key->sender.address, sender, sizeof(sender));
+      ArgusLog(LOG_WARNING, "NetFlow v9 exporter admission denied: %s limit=%u sender=%s denials=%llu",
+               quota, limit, address ? address : "unknown", (unsigned long long)*denials);
+   }
+}
+
+static void
 ArgusLogCiscoTemplateCacheLimit(struct ArgusQueueStruct *tqueue)
 {
    if (tqueue != NULL && !(tqueue->status & ARGUS_CISCO_TEMPLATE_CACHE_LIMIT_LOGGED)) {
       ArgusLog(LOG_WARNING,
-         "Argus NetFlow v9 template cache limit reached (sources=%u templates=%u bytes=%zu); rejecting new templates\n",
-         (unsigned int)ARGUS_CISCO_TEMPLATE_SOURCE_MAX,
+         "Argus NetFlow v9 template cache limit reached (templates=%u bytes=%zu); rejecting new templates\n",
          (unsigned int)ARGUS_CISCO_TEMPLATE_MAX,
          (size_t)ARGUS_CISCO_TEMPLATE_CACHE_BYTES_MAX);
       tqueue->status |= ARGUS_CISCO_TEMPLATE_CACHE_LIMIT_LOGGED;
@@ -471,6 +471,11 @@ ArgusDeleteCiscoTemplateCache(struct ArgusModelerStruct *model)
 
    if (model == NULL || (tqueue = model->ArgusCiscoTemplateQueue) == NULL)
       return;
+
+   if (model->ArgusCiscoSenderDenials || model->ArgusCiscoPoolDenials)
+      ArgusLog(LOG_WARNING, "NetFlow v9 exporter admission totals: sender_denials=%llu pool_denials=%llu",
+               (unsigned long long)model->ArgusCiscoSenderDenials,
+               (unsigned long long)model->ArgusCiscoPoolDenials);
 
    while ((src = (struct ArgusCiscoSourceStruct *)ArgusPopQueue(tqueue, ARGUS_LOCK)) != NULL)
       ArgusFreeCiscoSource(src);
@@ -632,12 +637,13 @@ ArgusParseCiscoRecord (struct ArgusModelerStruct *model, void *input)
                    context.export_time.tv_usec = 0;
                    context.flow_sequence       = ntohl(ArgusNetFlow->package_sequence);
                    context.counter             = ntohs(ArgusNetFlow->count);
-                   context.source_id           = ntohl(ArgusNetFlow->source_id);
                    context.data_flowsets       = 0;
                    context.data_records        = 0;
                    context.template_updates    = 0;
                    context.source              = NULL;
-                   ArgusSetCiscoExporter(&context, model);
+                   if (!ArgusSetCiscoExporter(&context.exporter, model->ArgusThisFlow,
+                                              ntohl(ArgusNetFlow->source_id)))
+                      return;
 
                   break;
                }
@@ -1440,6 +1446,9 @@ ArgusParseCiscoRecord (struct ArgusModelerStruct *model, void *input)
                default:
                   return;
             }
+            /* The fixed-version temporary flow is never put on a timeout queue. */
+            if (flow != NULL)
+               ArgusDeleteObject(flow);
             break;
          }
       }
@@ -1511,8 +1520,8 @@ ArgusParseCiscoRecordV9Data (struct ArgusParserStruct *parser, struct ArgusModel
    context->data_flowsets++;
 
    src = context->source;
-   if (src == NULL || !ArgusCiscoSourceMatches(src, context)) {
-      src = ArgusFindCiscoSource(tqueue, context);
+   if (src == NULL) {
+      src = ArgusFindCiscoSource(tqueue, &context->exporter, NULL);
       context->source = src;
    }
    if (src == NULL)
@@ -2228,6 +2237,7 @@ ArgusParseCiscoRecordV9Template (struct ArgusModelerStruct *model, struct ArgusQ
    const u_char *end;
    size_t cache_bytes, projected_bytes;
    unsigned int cache_templates, projected_templates;
+   unsigned int sender_count;
    unsigned int update_count = 0;
    int retn = 0;
 
@@ -2303,13 +2313,21 @@ ArgusParseCiscoRecordV9Template (struct ArgusModelerStruct *model, struct ArgusQ
       goto done;
    }
 
-   src = ArgusFindCiscoSource(tqueue, context);
-   ArgusCiscoTemplateCacheUsage(tqueue, &cache_bytes, &cache_templates);
-   if (src == NULL && tqueue->count >= ARGUS_CISCO_TEMPLATE_SOURCE_MAX) {
-      ArgusLogCiscoTemplateCacheLimit(tqueue);
-      goto done;
+   src = ArgusFindCiscoSource(tqueue, &context->exporter, &sender_count);
+   if (src == NULL) {
+      if (tqueue->count >= ARGUS_CISCO_TEMPLATE_SOURCE_MAX) {
+         ArgusLogCiscoAdmissionDenial(&context->exporter, "input pool", ARGUS_CISCO_TEMPLATE_SOURCE_MAX,
+                                      &model->ArgusCiscoPoolDenials);
+         goto done;
+      }
+      if (sender_count >= model->ArgusCiscoSenderLimit) {
+         ArgusLogCiscoAdmissionDenial(&context->exporter, "sender", model->ArgusCiscoSenderLimit,
+                                      &model->ArgusCiscoSenderDenials);
+         goto done;
+      }
    }
 
+   ArgusCiscoTemplateCacheUsage(tqueue, &cache_bytes, &cache_templates);
    projected_bytes = cache_bytes;
    projected_templates = cache_templates;
    for (last = updates; last != NULL; last = last->next) {
@@ -2346,9 +2364,7 @@ ArgusParseCiscoRecordV9Template (struct ArgusModelerStruct *model, struct ArgusQ
           ArgusLog(LOG_ERR, "ArgusParseCiscoRecordV9Template: ArgusCalloc(%d, %zu) error %s\n", 1, sizeof(*src), strerror(errno));
           goto done;
        }
-       src->srcid = context->source_id;
-       src->address_type = context->source_address_type;
-       bcopy(context->source_address, src->saddr, sizeof(src->saddr));
+       src->exporter = context->exporter;
        src->startime = model->ArgusGlobalTime;
       src->lasttime = model->ArgusGlobalTime;
       if (!ArgusAddToQueue(tqueue, &src->qhdr, ARGUS_LOCK)) {

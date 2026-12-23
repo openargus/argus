@@ -1,7 +1,7 @@
 # Argus - Network Flow Monitoring System
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Version](https://img.shields.io/badge/version-5.0.4-green.svg)](https://github.com/openargus/argus/releases)
+[![Version](https://img.shields.io/badge/version-5.2.0-green.svg)](https://github.com/openargus/argus/releases)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20BSD%20%7C%20Solaris-lightgrey.svg)](https://openargus.com)
 
 **Argus** (Audit Record Generation and Utilization System) is the original network flow monitoring technology, developed since 1984. It generates comprehensive network flow data from raw packet captures for network operations, security analysis, performance monitoring, and forensics.
@@ -85,16 +85,18 @@ ARGUS_INTERFACE="eth0"
 ARGUS_INTERFACE="eth1"
 
 # Output configuration
-ARGUS_OUTPUT="/var/log/argus/data.argus"
+ARGUS_OUTPUT_FILE="/var/log/argus/data.argus"
 ```
 
 See [argus.conf.5](man/man5/argus.conf.5) for complete configuration options.
 
 ## Documentation
 
+- [Release Notes](RELEASE_NOTES.md) - What's new and upgrade notes for Argus 5.2.0
 - [Getting Started Guide](docs/getting-started.md) - First-time setup and basic usage
-- [Installation Guide](docs/installation.md) - Detailed build and deployment instructions
+- [Installation Instructions](INSTALL) - Detailed build and platform dependency notes
 - [Architecture Overview](docs/architecture.md) - System design and components
+- [Data Model & DSR Reference](docs/data-model.md) - Wire format and DSR reference
 - [Configuration Reference](docs/configuration.md) - Complete configuration guide
 - [Troubleshooting](docs/troubleshooting.md) - Common issues and solutions
 - [Man Pages](man/) - Detailed command reference

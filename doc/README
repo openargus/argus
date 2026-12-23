@@ -1,5 +1,5 @@
 /*
- * Argus-5.0 Software.  Common include files. namedb
+ * Argus-5.2 Software.  Common include files. namedb
  * Copyright (c) 2000-2024 QoSient, LLC
  * All rights reserved.
  *
@@ -24,7 +24,7 @@
  *
  */
 
-All documenation for argus-5.0 can be found on the argus home website:
+All documenation for argus-5.2 can be found on the argus home website:
    http://qosient.com/argus/
 
 If you find that any documentation is either not current, or incorrect,

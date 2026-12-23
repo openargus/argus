@@ -134,9 +134,8 @@ ARGUS_DAEMON=yes    # correct
 ARGUS_DAEMON = yes  # wrong
 ```
 
-**Check variable names against the reference list** in `docs/configuration.md` §3 — a typo'd or
-non-existent variable name is silently ignored by the config parser, not flagged as an error you'd
-necessarily notice.
+Check startup warnings for `filename:line: unknown directive`. The sensor continues without
+applying that directive. An explicit `-F` file that cannot be opened is a startup error.
 
 ### Problem: Interface not found
 
@@ -150,9 +149,10 @@ ifconfig -a
 argus -i all
 ```
 
-`-i all` is a minimal way to reference every interface; see the richer syntax in
-`docs/configuration.md` §4 (e.g. `-i ind:all` for independent per-interface tracking) if you need
-explicit control over how multiple interfaces are combined.
+`ind:all` includes loopback and interfaces without IP addresses. Name `lo0` (macOS)
+or `lo` (Linux) to capture only on that device. The listener's bind address (`-B`) is independent of
+capture selection. To establish whether a particular exchange reached the sensor, compare the
+time, endpoints, ports and source identifier in its flow output.
 
 ### Problem: Output file not created
 
@@ -177,6 +177,18 @@ argus -i eth0 -w -
 
 ### Problem: High CPU usage
 
+First check whether output is advancing. Compare the latest flow records and management
+status records (MARs) with the configured `-M` interval. If only the collector archive
+has stopped, check any existing local sensor output and the collector's connection before
+attributing the gap to the sensor.
+
+If CPU remains high while output stops, capture a thread sample **before restarting**, if
+service requirements permit. On macOS, `sample <pid> 5 -file argus.sample.txt` captures all
+threads without stopping the service. Save the executable version or checksum, PID, local
+time with timezone, and last record timestamp. After recovery, check for a new START and
+advancing status and flow records; record the audit gap. Cumulative CPU time and the time
+someone noticed the stall do not establish when it began.
+
 **Simplify the capture filter** to reduce per-packet processing:
 ```bash
 argus -i eth0 'tcp or udp'
@@ -188,23 +200,24 @@ ARGUS_FLOW_KEY=CLASSIC_5_TUPLE
 ```
 
 **Tune the MAR/status-report intervals** if reporting overhead matters at scale:
-- `-M <secs>` sets the MAR (management/status record) report interval (default 300s). MAR records
+- `-M <secs>` sets the MAR (management/status record) report interval (default 60s). MAR records
   contain sensor health/performance data (packet counts, drops, queue depth — see `docs/data-model.md`
   §6); `-M` controls how often that data is emitted.
-- `-S <secs>` sets the flow-status report interval (default 60s), independent of `-M`.
+- `-S <secs>` sets the flow-status report interval (default 5s), independent of `-M`.
 
 ### Problem: Memory exhaustion
 
 ```conf
-# Reduce how long idle flows are retained in the flow cache
-ARGUS_TCP_TIMEOUT=60
-ARGUS_IP_TIMEOUT=30
+# Example for a small working set; size these for your simultaneous flow count.
+ARGUS_FLOW_CACHE_MAX_FLOWS=50000
+ARGUS_HASHTABLE_SIZE=65536
 ```
 
-There is no direct flow-count cap variable. Memory pressure from flow-table growth is controlled
-indirectly via the per-protocol timeout variables (`ARGUS_IP_TIMEOUT`, `ARGUS_TCP_TIMEOUT`, etc. — full
-list in `docs/configuration.md` §3) and `ARGUS_HASHTABLE_SIZE`, which affects lookup performance rather
-than imposing a hard memory ceiling.
+`ARGUS_FLOW_CACHE_MAX_FLOWS` limits live flows across all sources (default 1,000,000).
+Reaching the limit can leave gaps in coverage; flow-cache refusals are not reported in the MAR stream.
+Allow additional memory for output queues, captured data and each source model's bucket
+array, including each sFlow exporter. The default array reserves 128 MiB per model on
+64-bit systems. See [table sizing](configuration.md#flow-model) before reducing it.
 
 ```bash
 # Check for actual memory leaks (generic tool, not Argus-specific)
@@ -324,12 +337,8 @@ cat /etc/os-release
 cat /etc/argus.conf
 ```
 
-To check whether a config file will be accepted without actually running a full capture, run in the
-foreground with a high debug level:
-```bash
-argus -F /etc/argus.conf -D 3 -d
-```
-and observe the startup log output.
+To check a configuration without opening live capture interfaces, use the
+[offline replay procedure](configuration.md#6-validating-configuration) and retain the startup diagnostics.
 
 ```bash
 ./bin/argusbug

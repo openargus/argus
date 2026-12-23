@@ -238,6 +238,28 @@ struct ArgusARPObject {
    unsigned char respaddr[6];    
    unsigned short pad; 
 };  
+
+/*
+ * Bounded per-flow PRP supervision summary.  The reporter is the Ethernet
+ * source that emitted the supervision frame; node_a/node_b, redbox, and vdan
+ * are distinct claims carried by its TLVs.  They deliberately remain separate
+ * even when their byte values are equal.
+ */
+struct ArgusPrpSupervisionObject {
+   unsigned int flags;
+   unsigned short version;
+   unsigned short sequence;
+   unsigned char path;
+   unsigned char node_mode;
+   unsigned char reporter[6];
+   unsigned char node_a[6];
+   unsigned char node_b[6];
+   unsigned char redbox[6];
+   unsigned char vdan[6];
+};
+
+/* Four-byte DSR header plus the fixed 40-byte object above. */
+#define ARGUS_PRP_SUPERVISION_DSR_LEN 11
  
 struct ArgusDHCPObject {     
    unsigned int respaddr;   
@@ -569,7 +591,7 @@ struct ArgusAddrStruct {
       unsigned char uuid[16];
       unsigned int ipv6[4];
    } a_un;
-   unsigned char inf[4];
+   unsigned char inf[4];  /* Interface name, or a big-endian ID with ARGUS_SFLOW_SUBAGENT. */
 };
 
 struct ArgusV3AddrStruct {
@@ -699,10 +721,29 @@ struct ArgusJitterStruct {
    struct ArgusJitterObject src, dst;
 };
 
+/*
+ * MAC DSR v2 PRP extension.  It records whether each flow direction used
+ * LAN A or LAN B (or contained a malformed RCT), plus the observed packet
+ * totals for each LAN and cross-LAN pair statistics.
+ */
+struct ArgusMacPrpLan {
+   unsigned int packets;
+};
+
+struct ArgusMacPrpDirection {
+   unsigned int flags;
+   struct ArgusMacPrpLan lan_a, lan_b;
+   unsigned int matched_pairs;
+   long long skew_sum_us;  /* sum of B timestamp minus A timestamp */
+};
+
 struct ArgusMacStruct {
    struct ArgusDSRHeader hdr;
    struct ArgusMacFlow mac;
+   struct ArgusMacPrpDirection src_prp, dst_prp;
 };
+
+#define ARGUS_MAC_DSR_V2_LEN (sizeof(struct ArgusMacStruct) / 4)
 
 struct ArgusVxLanStruct {
    struct ArgusDSRHeader hdr;
@@ -738,6 +779,7 @@ struct ArgusGeneveStruct {
 struct ArgusIPAttrStruct {
    struct ArgusDSRHeader hdr;
    struct ArgusIPAttrObject src, dst;
+   uint32_t invalid_fragment; /* observed IPv4 ID (high 16), flags/offset (low 16) */
 };
 
 struct ArgusMetricStruct {
@@ -745,10 +787,23 @@ struct ArgusMetricStruct {
    struct ArgusUniStats src, dst;
 };
    
+struct ArgusContextStruct {
+   struct ArgusDSRHeader hdr;
+   struct ArgusTime ctime;
+};
+
+struct ArgusNetspatialStruct {
+   struct ArgusDSRHeader hdr;
+   uint16_t status;
+   int8_t sloc, dloc;
+   uint16_t sorg, dorg;
+};
+
 struct ArgusServiceStruct {
    struct ArgusDSRHeader hdr;
    char name[16];
 };
+
 
 struct ArgusDataStruct {
    struct ArgusDSRHeader hdr;
@@ -978,6 +1033,19 @@ struct ArgusRecordHeader {
    u_int16_t len;
 };
 
+/* Process-wide flow cache counters. */
+struct ArgusFlowCacheStats {
+   uint32_t active, limit;
+   uint64_t refused;
+};
+
+/* Legacy ARGUS_DATASUP wire layout; no longer emitted by the sensor. */
+struct ArgusFlowCacheRecord {
+   struct ArgusRecordHeader hdr;
+   struct ArgusTime now;
+   struct ArgusFlowCacheStats flowCache;
+};
+
 struct ArgusRecord {
    struct ArgusRecordHeader hdr;
    union {
@@ -1014,10 +1082,11 @@ struct ArgusNetworkStruct {
       struct ArgusRTPObject    rtp;
       struct ArgusRTCPObject   rtcp;
       struct ArgusIGMPObject   igmp;
-      struct ArgusDHCPObject   dhcp;
-      struct ArgusESPObject    esp;
-      struct ArgusARPObject    arp;
-      struct ArgusAHObject     ah;
+       struct ArgusDHCPObject   dhcp;
+       struct ArgusESPObject    esp;
+       struct ArgusARPObject    arp;
+       struct ArgusPrpSupervisionObject prp;
+       struct ArgusAHObject     ah;
       struct ArgusFragObject   frag;
       struct ArgusLCPObject    lcp;
       struct ArgusIsisObject   isis;
@@ -1050,6 +1119,7 @@ struct ArgusCanonRecord {
    struct ArgusBehaviorStruct    actor;
    struct ArgusCountryCodeStruct cocode;
    struct ArgusLabelStruct       label;
+   struct ArgusContextStruct     context;
    struct ArgusDataStruct        data;
 };
 
@@ -1069,12 +1139,14 @@ struct ArgusRecordStruct {
    struct ArgusHashTableHdr *hinthdr;
    struct ArgusQueueStruct *nsq;
    struct ArgusRecordHeader hdr;
-   struct ArgusCanonRecord canon;
 
    struct ArgusCorStruct *correlates;
    float srate, drate, sload, dload, dur, mean;
    float pcr, sploss, dploss;
    long long offset;
+
+   struct ArgusNetspatialStruct local; /* calculated at report time */
+   struct ArgusCanonRecord canon;
 };
 
 

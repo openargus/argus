@@ -29,6 +29,12 @@ if [ ! -x "$ARGUS_BIN" ]; then
    exit 2
 fi
 
+# Exercise the smallest histogram bucket with the valid short PPP and CHDLC frames.
+cat > "$WORKDIR/packet-size.conf" <<'EOF'
+ARGUS_GENERATE_PACKET_SIZE=yes
+ARGUS_PACKET_SIZE_HISTOGRAM=yes
+EOF
+
 python3 - "$WORKDIR" <<'PY'
 import struct
 import sys
@@ -150,7 +156,7 @@ run_case() {
    output_path="$WORKDIR/$case_name.argus"
    log_path="$WORKDIR/$case_name.log"
 
-   HOME=/tmp "$ARGUS_BIN" -r "$erf_path" -w "$output_path" -P 0 -D 0 >"$log_path" 2>&1 &
+   HOME=/tmp "$ARGUS_BIN" -F "$WORKDIR/packet-size.conf" -r "$erf_path" -w "$output_path" -P 0 -D 0 >"$log_path" 2>&1 &
    PID=$!
 
    if wait_for_exit "$PID" 50; then

@@ -74,7 +74,7 @@
 #define MAJOR_VERSION_6    6
 
 #define VERSION_MAJOR      MAJOR_VERSION_5
-#define VERSION_MINOR      MINOR_VERSION_0
+#define VERSION_MINOR      MINOR_VERSION_2
 
 
 #if defined(Argus)
@@ -113,10 +113,8 @@ int ArgusPortNum = 0;
 void ArgusUsr1Sig (int);
 void ArgusUsr2Sig (int);
 
-#if defined(ARGUS_SASL)
 int ArgusMaxSsf = 0;
 int ArgusMinSsf = 0;
-#endif
 
 char *ArgusProgramName = NULL;
 void ArgusLoop (void);
@@ -169,10 +167,8 @@ extern void ArgusUsr2Sig (int);
 
 extern struct ArgusListStruct *ArgusWfileList;
 
-#if defined(ARGUS_SASL)
 extern int ArgusMaxSsf;
 extern int ArgusMinSsf;
-#endif
 
 extern void usage(void);
 extern void ArgusLog (int, char *, ...);

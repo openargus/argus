@@ -81,6 +81,7 @@
 
 
 #include <stdlib.h>
+#include <stddef.h>
 #include <unistd.h>
 
 #if defined(ARGUS_PLURIBUS)
@@ -242,21 +243,52 @@ floatisgreaterthanequal(double F, double f)
    return (!(floatislessthan(F, f)));
 }
 
+static int
+ArgusFilterOffsetFits(nff_int64 offset, int length, int width)
+{
+   return offset >= 0 && length >= width && offset <= length - width;
+}
+
+static int
+ArgusFilterIndirectOffset(nff_int64 base, nff_int64 displacement, int length, int width)
+{
+   if (!ArgusFilterOffsetFits(base, length, width) ||
+       !ArgusFilterOffsetFits(displacement, length - (int)base, width))
+      return -1;
+   return (int)(base + displacement);
+}
+
 int
 ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirelen, int buflen)
 {
    nff_int64 A = 0, X = 0;
-   nff_int64 mem [NFF_MEMWORDS];
-   int k, retn;
+   nff_int64 mem[NFF_MEMWORDS] = {0}, k;
+   int retn;
    u_char *p = (u_char *)argus;
    float F;
+   const int header_offset = offsetof(struct ArgusRecordStruct, hdr);
+   int header_bytes;
+
+   if (pc == NULL || argus == NULL || buflen < 0)
+      return 0;
+   if ((size_t)buflen > sizeof(*argus))
+      buflen = sizeof(*argus);
+   header_bytes = buflen - header_offset;
 
    --pc;
    while (1) {
       ++pc;
+      if (NFF_CLASS(pc->code) == NFF_LD && NFF_MODE(pc->code) == NFF_DSR) {
+         if (pc->dsr < 0 && header_bytes < 0)
+            return 0;
+         if (pc->dsr >= ARGUSMAXDSRTYPE ||
+             (pc->dsr >= 0 && (size_t)buflen < offsetof(struct ArgusRecordStruct, dsrs) +
+                                                (pc->dsr + 1) * sizeof(argus->dsrs[0])))
+            return 0;
+      }
       switch (pc->code) {
          default:
-            abort();
+            return 0;
 
          case NFF_RET|NFF_K: {
             retn = pc->data.k;
@@ -272,7 +304,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if ((dsr = argus->dsrs[pc->dsr]) != NULL) {
                   u_char *ptr = (u_char *)dsr;
                   k = pc->data.k;
-                  if (k + sizeof(double) > (dsr->argus_dsrvl8.len * 4)) 
+                  if (!ArgusFilterOffsetFits(k, dsr->argus_dsrvl8.len * 4, sizeof(double)))
                      A = -1;
                   else
                      A = EXTRACT_DOUBLE(&ptr[k]);
@@ -282,7 +314,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if (argus != NULL) {
                   u_char *ptr = (u_char *)&argus->hdr;
                   k = pc->data.k;
-                  if ((k + sizeof(double)) > sizeof(struct ArgusRecordStruct))
+                  if (!ArgusFilterOffsetFits(k, header_bytes, sizeof(double)))
                      A = -1;
                   else
                      A = EXTRACT_DOUBLE(&ptr[k]);
@@ -294,7 +326,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
 
          case NFF_LD|NFF_D|NFF_ABS: {
             k = pc->data.k;
-            if (k + sizeof(double) > buflen) {
+            if (!ArgusFilterOffsetFits(k, buflen, sizeof(double))) {
                A = -1;
             } else
                A = EXTRACT_DOUBLE(&p[k]);
@@ -307,7 +339,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if ((dsr = argus->dsrs[pc->dsr]) != NULL) {
                   u_char *ptr = (u_char *)dsr;
                   k = pc->data.k;
-                  if ((k + sizeof(float)) > (dsr->argus_dsrvl8.len * 4))
+                  if (!ArgusFilterOffsetFits(k, dsr->argus_dsrvl8.len * 4, sizeof(float)))
                      F = -10000000;
                   else
                      F = EXTRACT_FLOAT(&ptr[k]);
@@ -317,7 +349,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if (argus != NULL) {
                   u_char *ptr = (u_char *)&argus->hdr;
                   k = pc->data.k;
-                  if ((k + sizeof(float)) > sizeof(struct ArgusRecordStruct))
+                  if (!ArgusFilterOffsetFits(k, header_bytes, sizeof(float)))
                      F = -10000000;
                   else
                      F = EXTRACT_FLOAT(&ptr[k]);
@@ -329,7 +361,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
 
          case NFF_LD|NFF_F|NFF_ABS: {
             k = pc->data.k;
-            if (k + sizeof(float) > buflen) {
+            if (!ArgusFilterOffsetFits(k, buflen, sizeof(float))) {
                F = -10000000;
             } else
                F = EXTRACT_FLOAT(&p[k]);
@@ -342,7 +374,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if ((dsr = argus->dsrs[pc->dsr]) != NULL) {
                   u_char *ptr = (u_char *)dsr;
                   k = pc->data.k;
-                  if (k + sizeof(long long) > (dsr->argus_dsrvl8.len * 4)) 
+                  if (!ArgusFilterOffsetFits(k, dsr->argus_dsrvl8.len * 4, sizeof(long long)))
                      A = -1;
                   else
                      A = EXTRACT_LONGLONG(&ptr[k]);
@@ -352,7 +384,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if (argus != NULL) {
                   u_char *ptr = (u_char *)&argus->hdr;
                   k = pc->data.k;
-                  if ((k + sizeof(long long)) > sizeof(struct ArgusRecordStruct))
+                  if (!ArgusFilterOffsetFits(k, header_bytes, sizeof(long long)))
                      A = -1;
                   else
                      A = EXTRACT_LONGLONG(&ptr[k]);
@@ -364,7 +396,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
 
          case NFF_LD|NFF_L|NFF_ABS: {
             k = pc->data.k;
-            if ((k + sizeof(long long)) > buflen) {
+            if (!ArgusFilterOffsetFits(k, buflen, sizeof(long long))) {
                A = -1;
             } else
                A = EXTRACT_LONGLONG(&p[k]);
@@ -377,7 +409,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if ((dsr = argus->dsrs[pc->dsr]) != NULL) {
                   u_char *ptr = (u_char *)dsr;
                   k = pc->data.k;
-                  if ((k + sizeof(int)) > (dsr->argus_dsrvl8.len * 4))
+                  if (!ArgusFilterOffsetFits(k, dsr->argus_dsrvl8.len * 4, sizeof(int)))
                      A = -1;
                   else
                      A = EXTRACT_LONG(&ptr[k]);
@@ -388,7 +420,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if (argus != NULL) {
                   u_char *ptr = (u_char *)&argus->hdr;
                   k = pc->data.k;
-                  if ((k + sizeof(int)) > sizeof(struct ArgusRecordStruct))
+                  if (!ArgusFilterOffsetFits(k, header_bytes, sizeof(int)))
                      A = -1;
                   else
                      A = EXTRACT_LONG(&ptr[k]);
@@ -400,7 +432,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
 
          case NFF_LD|NFF_W|NFF_ABS: {
             k = pc->data.k;
-            if ((k + sizeof(int)) > buflen) {
+            if (!ArgusFilterOffsetFits(k, buflen, sizeof(int))) {
                A = -1;
             } else
                A = EXTRACT_LONG(&p[k]);
@@ -413,7 +445,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if ((dsr = argus->dsrs[pc->dsr]) != NULL) {
                   u_char *ptr = (u_char *)dsr;
                   k = pc->data.k;
-                  if ((k + sizeof(short)) > (dsr->argus_dsrvl8.len * 4))
+                  if (!ArgusFilterOffsetFits(k, dsr->argus_dsrvl8.len * 4, sizeof(short)))
                      A = -1;
                   else
                      A = EXTRACT_SHORT(&ptr[k]);
@@ -423,7 +455,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if (argus != NULL) {
                   u_char *ptr = (u_char *)&argus->hdr;
                   k = pc->data.k;
-                  if ((k + sizeof(short)) > sizeof(struct ArgusRecordStruct))
+                  if (!ArgusFilterOffsetFits(k, header_bytes, sizeof(short)))
                      A = -1;
                   else
                      A = EXTRACT_SHORT(&ptr[k]);
@@ -435,7 +467,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
 
          case NFF_LD|NFF_H|NFF_ABS: {
             k = pc->data.k;
-            if ((k + sizeof(short)) > buflen)
+            if (!ArgusFilterOffsetFits(k, buflen, sizeof(short)))
                A = -1;
             else
                A = EXTRACT_SHORT(&p[k]);
@@ -448,7 +480,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if ((dsr = argus->dsrs[pc->dsr]) != NULL) {
                   u_char *ptr = (u_char *)dsr;
                   k = pc->data.k;
-                  if (k > (dsr->argus_dsrvl8.len * 4))
+                  if (!ArgusFilterOffsetFits(k, dsr->argus_dsrvl8.len * 4, 1))
                      A = -1;
                   else
                      A = ptr[k];
@@ -458,7 +490,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
                if (argus != NULL) {
                   u_char *ptr = (u_char *)&argus->hdr;
                   k = pc->data.k;
-                  if (k > sizeof(struct ArgusRecordStruct))
+                  if (!ArgusFilterOffsetFits(k, header_bytes, 1))
                      A = -1;
                   else
                      A = ptr[k];
@@ -470,7 +502,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
 
          case NFF_LD|NFF_B|NFF_ABS: {
             k = pc->data.k;
-            if (k >= buflen) {
+            if (!ArgusFilterOffsetFits(k, buflen, 1)) {
                A = -1;
             } else
                A = p[k];
@@ -487,9 +519,18 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
             continue;
          }
 
+         case NFF_LD|NFF_L|NFF_IND: {
+            k = ArgusFilterIndirectOffset(X, pc->data.k, buflen, sizeof(A));
+            if (k < 0)
+               A = -1;
+            else
+               memcpy(&A, &p[k], sizeof(A));
+            continue;
+         }
+
          case NFF_LD|NFF_W|NFF_IND: {
-            k = X + pc->data.k;
-            if ((k + sizeof(int)) > buflen) {
+            k = ArgusFilterIndirectOffset(X, pc->data.k, buflen, sizeof(int));
+            if (k < 0) {
                A = -1;
             } else
                A = EXTRACT_LONG(&p[k]);
@@ -497,8 +538,8 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
          }
 
          case NFF_LD|NFF_H|NFF_IND: {
-            k = X + pc->data.k;
-            if ((k + sizeof(short)) > buflen) {
+            k = ArgusFilterIndirectOffset(X, pc->data.k, buflen, sizeof(short));
+            if (k < 0) {
                A = -1;
             } else
                A = EXTRACT_SHORT(&p[k]);
@@ -506,8 +547,8 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
          }
 
          case NFF_LD|NFF_B|NFF_IND: {
-            k = X + pc->data.k;
-            if (k >= buflen) {
+            k = ArgusFilterIndirectOffset(X, pc->data.k, buflen, 1);
+            if (k < 0) {
                A = -1;
             } else
                A = p[k];
@@ -516,7 +557,7 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
 
          case NFF_LDX|NFF_MSH|NFF_B: {
             k = pc->data.k;
-            if (k >= buflen) {
+            if (!ArgusFilterOffsetFits(k, buflen, 1)) {
                X = -1;
             } else
                X = (p[k] & 0xf) << 2;
@@ -535,24 +576,28 @@ ArgusFilterOrig (struct nff_insn *pc, struct ArgusRecordStruct *argus, int wirel
 
          case NFF_LD|NFF_MEM: {
             k = pc->data.k;
+            if (!ArgusFilterOffsetFits(k, NFF_MEMWORDS, 1)) return 0;
             A = mem[k];
             continue;
          }
             
          case NFF_LDX|NFF_MEM: {
             k = pc->data.k;
+            if (!ArgusFilterOffsetFits(k, NFF_MEMWORDS, 1)) return 0;
             X = mem[k];
             continue;
          }
 
          case NFF_ST: {
             k = pc->data.k;
+            if (!ArgusFilterOffsetFits(k, NFF_MEMWORDS, 1)) return 0;
             mem[k] = A;
             continue;
          }
 
          case NFF_STX: {
             k = pc->data.k;
+            if (!ArgusFilterOffsetFits(k, NFF_MEMWORDS, 1)) return 0;
             mem[k] = X;
             continue;
          }

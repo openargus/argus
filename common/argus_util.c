@@ -335,6 +335,26 @@ void ArgusHtoN (struct ArgusRecord *);
 
 #include <argus_def.h>
 
+static void
+ArgusHtoNMacPrpDirection(struct ArgusMacPrpDirection *direction)
+{
+   direction->flags = htonl(direction->flags);
+   direction->lan_a.packets = htonl(direction->lan_a.packets);
+   direction->lan_b.packets = htonl(direction->lan_b.packets);
+   direction->matched_pairs = htonl(direction->matched_pairs);
+   direction->skew_sum_us = htonll(direction->skew_sum_us);
+}
+
+
+static void
+ArgusHtoNPrpSupervision(struct ArgusPrpSupervisionObject *prp)
+{
+   prp->flags = htonl(prp->flags);
+   prp->version = htons(prp->version);
+   prp->sequence = htons(prp->sequence);
+}
+
+
 void
 ArgusHtoN (struct ArgusRecord *argus)
 {
@@ -390,6 +410,18 @@ ArgusHtoN (struct ArgusRecord *argus)
          break;
       }
 
+      case ARGUS_DATASUP: {
+         if (hdr->cause == ARGUS_MAR_FLOW_CACHE && hdr->len == sizeof(struct ArgusFlowCacheRecord) / 4) {
+            struct ArgusFlowCacheRecord *cache = (struct ArgusFlowCacheRecord *)argus;
+            cache->now.tv_sec = htonl(cache->now.tv_sec);
+            cache->now.tv_usec = htonl(cache->now.tv_usec);
+            cache->flowCache.active = htonl(cache->flowCache.active);
+            cache->flowCache.limit = htonl(cache->flowCache.limit);
+            cache->flowCache.refused = htonll(cache->flowCache.refused);
+         }
+         break;
+      }
+
       case ARGUS_EVENT:
       case ARGUS_NETFLOW:
       case ARGUS_FAR: {
@@ -431,6 +463,13 @@ ArgusHtoN (struct ArgusRecord *argus)
                                        case IPPROTO_UDP:
                                           flow->ipv6_flow.sport = htons(flow->ipv6_flow.sport);
                                           flow->ipv6_flow.dport = htons(flow->ipv6_flow.dport);
+                                          break;
+                                       case IPPROTO_ICMPV6:
+                                          /* NetFlow v9 can store L4_DST_PORT in the same bytes. */
+                                          if ((hdr->type & 0xF0) == ARGUS_FAR &&
+                                              (flow->icmpv6_flow.type == ICMP6_ECHO_REQUEST ||
+                                               flow->icmpv6_flow.type == ICMP6_ECHO_REPLY))
+                                             flow->icmpv6_flow.id = htons(flow->icmpv6_flow.id);
                                           break;
                                        case IPPROTO_ESP:
                                           flow->esp6_flow.spi = htonl(flow->esp6_flow.spi);
@@ -558,6 +597,8 @@ ArgusHtoN (struct ArgusRecord *argus)
                         *dsrptr = htonl(*dsrptr);
                         dsrptr++;
                      }
+                     if (attr->hdr.argus_dsrvl8.qual & ARGUS_IPATTR_FRAG_INVALID)
+                        *dsrptr = htonl(*dsrptr);
                      break;
                   }
 
@@ -754,6 +795,11 @@ ArgusHtoN (struct ArgusRecord *argus)
                   case ARGUS_NETWORK_DSR: {
                      struct ArgusNetworkStruct *net = (struct ArgusNetworkStruct *)dsr;
                      switch (net->hdr.subtype) {
+                        case ARGUS_NETWORK_SUBTYPE_PRP:
+                           if (net->hdr.argus_dsrvl8.len == ARGUS_PRP_SUPERVISION_DSR_LEN)
+                              ArgusHtoNPrpSupervision(&net->net_union.prp);
+                           break;
+
                         case ARGUS_TCP_INIT: {
                            struct ArgusTCPInitStatus *tcp = (void *)&net->net_union.tcpinit;
                            tcp->status       = htonl(tcp->status);
@@ -850,11 +896,24 @@ ArgusHtoN (struct ArgusRecord *argus)
                   }
 
                   case ARGUS_VLAN_DSR: {
-                     struct ArgusVlanStruct *vlan = (struct ArgusVlanStruct *) dsr;
-                     vlan->sid = htons(vlan->sid);
-                     vlan->did = htons(vlan->did);
-                     break;
-                  }
+                      struct ArgusVlanStruct *vlan = (struct ArgusVlanStruct *) dsr;
+                      vlan->sid = htons(vlan->sid);
+                      vlan->did = htons(vlan->did);
+                      break;
+                   }
+
+                  case ARGUS_MAC_DSR: {
+                      struct ArgusMacStruct *mac = (struct ArgusMacStruct *) dsr;
+
+                      /* MAC DSR v0 has no converted fields here.  Its bytes
+                       * are retained unchanged for wire compatibility. */
+                      if ((mac->hdr.subtype == ARGUS_MAC_DSR_V2) &&
+                          (mac->hdr.argus_dsrvl8.len == ARGUS_MAC_DSR_V2_LEN)) {
+                         ArgusHtoNMacPrpDirection(&mac->src_prp);
+                         ArgusHtoNMacPrpDirection(&mac->dst_prp);
+                      }
+                      break;
+                   }
 
                   case ARGUS_GRE_DSR: {
                      struct ArgusGreStruct *gre = (struct ArgusGreStruct *) dsr;
@@ -933,6 +992,19 @@ ArgusHtoN (struct ArgusRecord *argus)
                      struct ArgusBehaviorStruct *actor = (struct ArgusBehaviorStruct *) dsr;
                      actor->keyStroke.src.n_strokes  = htonl(actor->keyStroke.src.n_strokes);
                      actor->keyStroke.dst.n_strokes  = htonl(actor->keyStroke.dst.n_strokes);
+                     break;
+                  }
+                  case ARGUS_LOCAL_DSR: {
+                     struct ArgusNetspatialStruct *local = (void *)dsr;
+                     local->status = htons(local->status);
+                     local->sorg = htons(local->sorg);
+                     local->dorg = htons(local->dorg);
+                     break;
+                  }
+                  case ARGUS_CONTEXT_DSR: {
+                     struct ArgusContextStruct *context = (struct ArgusContextStruct *) dsr;
+                     context->ctime.tv_sec  = htonl(context->ctime.tv_sec);
+                     context->ctime.tv_usec = htonl(context->ctime.tv_usec);
                      break;
                   }
                }
@@ -1143,6 +1215,21 @@ ArgusMemoryLockInit(void)
 #endif
 
 #define ARGUS_ALLOC	0x45672381
+
+void
+ArgusGetAllocationStats(unsigned int *buffers, unsigned int *bytes)
+{
+#if defined(ARGUS_THREADS)
+   pthread_once(&ArgusMemoryLockOnce, ArgusMemoryLockInit);
+   pthread_mutex_lock(&memory.lock);
+#endif
+   *buffers = ArgusAllocTotal - ArgusFreeTotal;
+   *bytes = ArgusAllocBytes;
+#if defined(ARGUS_THREADS)
+   pthread_mutex_unlock(&memory.lock);
+#endif
+}
+
 /*
 #define ARGUS_ALIGN	128
 */
@@ -1160,14 +1247,6 @@ __argus_malloc (int bytes, allocator_func alloc, void *aux)
       pthread_once(&ArgusMemoryLockOnce, ArgusMemoryLockInit);
       pthread_mutex_lock(&memory.lock);
 #endif
-      ArgusAllocTotal++;
-      ArgusAllocBytes += bytes;
-
-#if defined(ARGUSMEMDEBUG)
-      if (ArgusAllocMax < ArgusAllocBytes)
-         ArgusAllocMax = ArgusAllocBytes;
-#endif
-
 #if defined(ARGUS_ALIGN)
       offset = ARGUS_ALIGN;
 #else
@@ -1181,13 +1260,8 @@ __argus_malloc (int bytes, allocator_func alloc, void *aux)
          struct ArgusMemoryHeader *mem = (struct ArgusMemoryHeader *)retn;
          mem->tag = ARGUS_ALLOC;
          mem->len = bytes;
-         mem->offset = offset;
 #if defined(__GNUC__)
          mem->frame[0] = __builtin_return_address(0);
-/*
-         mem->frame[1] = __builtin_return_address(1);
-         mem->frame[2] = __builtin_return_address(2);
-*/
 #endif
          if (memory.start) {
             mem->nxt = memory.start;
@@ -1206,6 +1280,14 @@ __argus_malloc (int bytes, allocator_func alloc, void *aux)
          retn = (void *)(mem + 1);
       }
 #endif
+      if (retn != NULL) {
+         ArgusAllocTotal++;
+         ArgusAllocBytes += bytes;
+#if defined(ARGUSMEMDEBUG)
+         if (ArgusAllocMax < ArgusAllocBytes)
+            ArgusAllocMax = ArgusAllocBytes;
+#endif
+      }
 
 #if defined(ARGUS_ALIGN)
       if (retn != NULL) {
@@ -1300,8 +1382,15 @@ ArgusFree (void *buf)
          mem = (void *)((char *)mem - offset);
 #endif
          mem--;
-         if (mem->tag != ARGUS_ALLOC)
-            ArgusLog (LOG_ERR, "ArgusFree: buffer error 0x%x", ptr);
+         if (mem->tag != ARGUS_ALLOC) {
+            /* Never hold the allocator lock across error reporting or exit. */
+#if defined(ARGUS_THREADS)
+            pthread_mutex_unlock(&memory.lock);
+#endif
+            ArgusLog(LOG_ERR, "ArgusFree: buffer error %p", ptr);
+            return;
+         }
+         mem->tag = 0;
 
          if (memory.count == 1) {
             memory.start = NULL;
@@ -1328,11 +1417,11 @@ ArgusFree (void *buf)
       }
 #endif
 #endif
-      free (ptr);
-   }
 #if defined(ARGUS_THREADS)
       pthread_mutex_unlock(&memory.lock);
 #endif
+      free (ptr);
+   }
 }
 
 /* 
@@ -1340,7 +1429,7 @@ ArgusFree (void *buf)
    these are blocks that are used to convey flow data from the modeler
    to the output processor.  They are fixed length blocks, and so no need
    to malloc and free, so just keep them in a list when they aren't being
-   used.  we keep 2000 in the list when demand goes below this, and we
+   used.  we keep up to 20000 in the list when demand goes below this, and we
    start with 20, when we initialize the modeler.  no more than 1M records.
 
    so, when something asks for one, we take it off the list if there is
@@ -1353,7 +1442,7 @@ ArgusFree (void *buf)
 
 
 #define ARGUS_MEMORY_MAX	1000000
-#define ARGUS_MEMORY_HI_THRESH	2000
+#define ARGUS_MEMORY_HI_THRESH	20000
 #define ARGUS_MEMORY_LOW_THRESH	20
 
 struct ArgusMemoryList *ArgusMallocList = NULL;
@@ -1364,17 +1453,14 @@ ArgusInitMallocList (int length)
    struct ArgusMemoryList *retn = NULL;
    int memlen = length + sizeof(struct ArgusMemoryHeader);
 
+   /* The sensor initializes this pool before starting workers. Model clones
+    * only check the size; the standalone packet harness also calls this. */
    if (ArgusMallocList != NULL) {
       if (length == ArgusMallocList->size)
          return;
       else
          ArgusLog(LOG_ERR, "ArgusInitMallocList called with multiple sizes");
    }
-
-#if defined(ARGUS_THREADS)
-   if (ArgusModel)
-      pthread_mutex_lock(&ArgusModel->lock);
-#endif
 
    if ((retn = (struct ArgusMemoryList *) ArgusCalloc(1, sizeof(*ArgusMallocList))) == NULL)
          ArgusLog(LOG_ERR, "ArgusInitMallocList ArgusCalloc %s", strerror(errno));
@@ -1383,7 +1469,6 @@ ArgusInitMallocList (int length)
 
 #if defined(ARGUS_THREADS)
    pthread_mutex_init(&retn->lock, NULL);
-   pthread_mutex_lock(&retn->lock);
 #endif
 
    ArgusMallocList = retn;
@@ -1391,6 +1476,7 @@ ArgusInitMallocList (int length)
    while (ArgusMallocList->count < ARGUS_MEMORY_LOW_THRESH) {
       struct ArgusMemoryHeader *mem;
       if ((mem = (struct ArgusMemoryHeader *) ArgusCalloc (1, memlen)) != NULL) {
+         mem->len = length;
          if (ArgusMallocList->end) {
             ArgusMallocList->end->nxt = mem;
          } else {
@@ -1402,12 +1488,6 @@ ArgusInitMallocList (int length)
          ArgusMallocList->total++;
       }
    }
-
-#if defined(ARGUS_THREADS)
-   pthread_mutex_unlock(&ArgusMallocList->lock);
-   if (ArgusModel)
-      pthread_mutex_unlock(&ArgusModel->lock);
-#endif
 
    return;
 }
@@ -1434,6 +1514,7 @@ ArgusDeleteMallocList (void)
       }
  
 #if defined(ARGUS_THREADS)
+      pthread_mutex_unlock(&retn->lock);
       pthread_mutex_destroy(&retn->lock);
 #endif
       ArgusFree(retn);
@@ -1629,7 +1710,8 @@ ArgusLog (int priority, char *fmt, ...)
 {
    struct timeval now;
    extern int Argusdflag, daemonflag;
-   char *buf = NULL, *ptr;
+   /* The allocator calls this function to report damaged allocation metadata. */
+   char buf[MAXSTRLEN] = "", *ptr;
    int len = 0;
    va_list ap;
 
@@ -1637,29 +1719,21 @@ ArgusLog (int priority, char *fmt, ...)
       return;
 
    gettimeofday (&now, 0L);
-   if ((buf = ArgusCalloc (1, MAXSTRLEN)) == NULL)
-      exit(-1);
-   ptr = buf;
 
    if (!daemonflag) {
 #if defined(ARGUS_THREADS)
       pthread_t ptid;
-      char *pbuf = NULL;
+      char pbuf[2 * sizeof(ptid) + 1];
       int i;
-
-      if ((pbuf = ArgusCalloc(1, 128)) == NULL)
-         exit(-1);
 
       ptid = pthread_self();
       for (i = 0; i < sizeof(ptid); i++) {
          snprintf (&pbuf[i*2], 3, "%02hhx", ((char *)&ptid)[i]);
       }
       (void) snprintf (buf, ARGUSLOGBUFLEN, "%s[%d.%s]: %s ", ArgusProgramName, (int)getpid(), pbuf, print_time(&now));
-      ArgusFree(pbuf);
 #else
       (void) snprintf (buf, ARGUSLOGBUFLEN, "%s[%d]: %s ", ArgusProgramName, (int)getpid(), print_time(&now));
 #endif
-      ptr = &buf[strlen(buf)];
    }
 
    va_start (ap, fmt);
@@ -1697,9 +1771,6 @@ ArgusLog (int priority, char *fmt, ...)
    }
    
    va_end (ap);
-
-   if (buf != NULL)
-      ArgusFree(buf);
 
    switch (priority) {
       case LOG_ERR:
@@ -2929,6 +3000,4 @@ strlcpy(char *dst, const char *src, size_t dsize)
 
 	return(src - osrc - 1);	/* count does not include NUL */
 }
-DEF_WEAK(strlcpy);
-
 #endif

@@ -1,19 +1,17 @@
 name: CI
 
-# Runs on GitHub-hosted runners (not the local machine) on every push and
-# pull request against main. See security-review/fuzz/README.md for
+# Runs on pushes and pull requests targeting main or the 5.2.0 release
+# candidate branch. See security-review/fuzz/README.md for
 # background on the corpus used by the fuzz-regression job below, and
 # security-review/regression-tests/README.md for the security-regression-tests
 # job below that.
 on:
   push:
-    branches: [main]
+    branches: [main, argus-5.2.0.rc]
   pull_request:
-    branches: [main]
+    branches: [main, argus-5.2.0.rc]
 
-# Neither job needs to write anything (no releases, no PR comments, no
-# pushing tags) -- explicitly restrict the GITHUB_TOKEN to read-only
-# rather than relying on the repository's default token permissions.
+# All jobs need read-only repository access.
 permissions:
   contents: read
 
@@ -26,11 +24,17 @@ concurrency:
 
 jobs:
   build:
-    name: Build (${{ matrix.os }})
+    name: Build (${{ matrix.platform }})
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+      matrix: &platforms
+        include:
+          - platform: ubuntu-latest
+            os: ubuntu-latest
+          # Keep the required check name stable. Restore macos-latest here
+          # when hosted arm64 capacity recovers, including the corpus job.
+          - platform: macOS
+            os: &macos-runner macos-26-intel
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -39,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpcap-dev zlib1g-dev bison flex
+          sudo apt-get install -y libpcap-dev zlib1g-dev bison flex libsasl2-dev libsasl2-modules libwrap0-dev
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
@@ -47,13 +51,30 @@ jobs:
           brew install libpcap zlib bison flex
 
       - name: Configure
-        run: ./configure
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            ./configure --with-sasl
+            grep -q '^#define ARGUS_SASL' include/argus_config.h
+            grep -q '^#define HAVE_TCP_WRAPPER' include/argus_config.h
+          else
+            ./configure
+          fi
 
       - name: Build
         run: make -j4
 
+      - name: Check SASL admission and configuration
+        run: sh security-review/regression-tests/test_sasl_authentication.sh
+
+      - name: Check TCP-wrapper listener admission
+        run: sh security-review/regression-tests/test_tcp_wrappers.sh
+
   sflow-no-threads-regression:
-    name: sFlow registry without threads
+    name: Sensor regressions without threads (${{ matrix.precision }})
+    strategy:
+      fail-fast: false
+      matrix:
+        precision: [nanoseconds, microseconds]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -64,14 +85,26 @@ jobs:
           sudo apt-get install -y libpcap-dev zlib1g-dev bison flex
 
       - name: Configure without threads
-        run: ./configure --without-threads
+        run: |
+          if [ "${{ matrix.precision }}" = microseconds ]; then
+            ./configure --without-threads --without-nanoseconds
+          else
+            # Exercise optimized Transport DSR serialization (ARGUS-520-009).
+            CC=gcc CFLAGS="-O2 -g" ./configure --without-threads
+          fi
 
-      - name: Build and test exporter registry
-        run: make -j4 && sh security-review/regression-tests/test_sflow_exporter_registry.sh
+      - name: Build and test exporter registry, replay and configuration
+        run: |
+          make -j4
+          sh security-review/regression-tests/test_sflow_exporter_registry.sh
+          sh security-review/regression-tests/test_replay_batches.sh
+          sh security-review/regression-tests/test_sensor_configuration.sh
+          sh security-review/regression-tests/test_flow_cache_limit.sh
+          sh security-review/regression-tests/test_locality.sh
 
   fuzz-regression:
     name: Fuzz corpus regression
-    runs-on: macos-latest
+    runs-on: *macos-runner
     steps:
       - uses: actions/checkout@v7
 
@@ -84,19 +117,27 @@ jobs:
       - name: Build ASan/UBSan instrumented sensor + harness
         run: make -j4 && sh security-review/fuzz/build.sh plain
 
-      - name: Run malformed-capture regression tests
+      - name: Run sensor regressions under ASan and UBSan
         run: |
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 sh security-review/regression-tests/test_protocol_read_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_gre_capture_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_enc_null_capture_bounds.sh
-           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_fddi_capture_bounds.sh
-           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_erf_dag_bounds.sh
-           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_sflow_datagram_bounds.sh
-           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_sflow_exporter_registry.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_encaps_capture.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_flow_cache_limit.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_replay_batches.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_event_output.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_sensor_configuration.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_fddi_capture_bounds.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_erf_dag_bounds.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_sflow_datagram_bounds.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_sflow_exporter_registry.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_netflow_datagram_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_ppp_hdlc_capture_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_ppp_slip_capture_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_radiotap_capture_bounds.sh
           ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_dhcp_time_overflow.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_prp_mac_v2.sh
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 sh security-review/regression-tests/test_prp_supervision.sh
 
       - name: Replay corpus and crash regression set
         run: |
@@ -121,12 +162,22 @@ jobs:
           echo "All inputs replayed cleanly."
 
   security-regression-tests:
-    name: Security-review regression tests
-    runs-on: macos-latest
+    name: Sensor regression tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix: *platforms
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install dependencies
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcap-dev zlib1g-dev bison flex clang
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
         run: brew install libpcap zlib bison flex
 
       - name: Configure

@@ -1,5 +1,5 @@
 /*
- * Argus-5.0 Software. Argus flow data generation
+ * Argus-5.2 Software. Argus flow data generation
  * Copyright (c) 2000-2024 QoSient, LLC
  * All rights reserved.
  *
@@ -103,20 +103,10 @@ Argus supports block compression for some of its functions.  To support
 this, argus will look for a usable zlib.  If not found, it will not
 use the functions.
 
-Argus can link to the public domain package tcp_wrappers to
-provide remote access control.  At this time, the lastest version
-is tcp_wrappers-7.6.  If tcp_wrappers in not installed on your
-system, then installing this package in the same directory as
-libpcap and argus is recommended.
-
-tcp_wrappers.7.6
-Wietse Venema (wietse@wzv.win.tue.nl)
-Department of Mathematics and Computing Science
-Eindhoven University of Technology
-P.O. Box 513
-5600 MB Eindhoven
-The Netherlands
-ftp://ftp.porcupine.org/pub/security
+TCP wrappers are optional.  If configure can compile with tcpd.h and link
+against libwrap, the TCP output listener uses the system hosts.allow and
+hosts.deny rules before sending the first record.  On Debian-based systems,
+the development package is libwrap0-dev.
 
 
 Argus can also link to the cryptographic package SASL, the Simple
@@ -155,25 +145,15 @@ much better for various reasons, and so providing the "--without-gcc"
 option may generate more efficient code, when a native compiler
 is available.
 
-Configure will create links for the libpcap.a and libwrap.a libraries
-in ./lib, and will create links to the distribution directories as
-./libpcap and ./wrapper.  Configure will attempt to find the libpcap
-and tcp_wrappers distribution directories, and their corresponding
-libraries.  The path used to find these dependancies is ./libpcap,
-./wrapper, /usr/lib, /usr/local/lib, ../libpcap, ../wrapper,
-../tcp_wrappers, ../libpcap-[0-9]*.[0-9ab]*, and
-../tcp_wrappers[-.][0-9]*.[0-9ab]*.
+To require TCP-wrapper support, use ./configure --with-wrappers.  Use
+--with-wrappers=DIR for a particular installation prefix or a built
+tcp_wrappers source directory.  Configure fails if an explicitly requested
+library cannot be used.  --without-wrappers disables the feature, even if
+the library is installed.  The spelling --with-tcpwrappers is also accepted.
 
-Because of major changes between tcp_wrappers-6 and tcp_wrappers-7,
-./configure needs to discover the tcp_wrappers version number.  It
-does this by scanning the patchlevel.h file in the tcp_wrapper
-distribution, as a result, ./configure will attempt to find and then
-establish a link to your tcp_wrappers distribution directory.
-
-Again, we recommend that you install your libpcap and tcp_wrappers
-distribution directories, or links to them, in either the same
-directory as the Argus distribution, or as the directories
-./libpcap and ./wrapper, in the Argus directory.
+With no option, configure probes ./wrapper and sibling tcp_wrappers source
+trees, then the compiler's library paths and common installation prefixes.
+If no usable libwrap is found, Argus builds without TCP wrappers.
 
 
 

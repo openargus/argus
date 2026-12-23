@@ -41,31 +41,11 @@ unsigned short
 ArgusParseGre (struct ArgusModelerStruct *model, struct ip *ip, int length)
 {
    struct argus_gre *gre = model->ArgusThisGre;
-   int retn = 0, grelen = 4, hlen = 0, pass = 0;
-
-   if (ip->ip_v == 4) {
-      model->ArgusThisNetworkFlowType = ETHERTYPE_IP;
-      pass = STRUCTCAPTURED(model,*ip);
-      hlen = ip->ip_hl << 2;
-   } else {
-      struct ip6_hdr *ipv6 = (struct ip6_hdr *) ip;
-      model->ArgusThisNetworkFlowType = ETHERTYPE_IPV6;
-      pass = STRUCTCAPTURED(model,*ipv6);
-      hlen += sizeof(*ipv6);
-   } 
-
-   if (!pass || !BYTESCAPTURED(model, *ip, hlen))
-      return (0);
+   int retn = 0;
 
    {
-      char *bp = ((char *)ip + hlen);
+      unsigned char *start = model->ArgusThisUpHdr, *bp = start;
       unsigned short flags;
-
-/*
-   model->ArgusThisLength -= hlen;
-   model->ArgusSnapLength -= hlen;
-*/
-      length -= hlen;
 
       /* flags + protocol-type fields are 4 bytes total; confirm they are captured
        * before reading, rather than trusting the caller's length accounting alone. */
@@ -83,7 +63,6 @@ ArgusParseGre (struct ArgusModelerStruct *model, struct ip *ip, int length)
             if (flags & (GRE_CP | GRE_RP)) {
                if (!BYTESCAPTURED(model, *bp, 4))
                   return (0);
-               grelen += 4;
                bp += 4;
             }
 
@@ -91,14 +70,12 @@ ArgusParseGre (struct ArgusModelerStruct *model, struct ip *ip, int length)
                if (!BYTESCAPTURED(model, *bp, 4))
                   return (0);
                bp += 4;
-               grelen -= 4;
             }
 
             if (flags & GRE_SP) {
                if (!BYTESCAPTURED(model, *bp, 4))
                   return (0);
                bp += 4;
-               grelen += 4;
             }
 
             if (flags & GRE_RP) {
@@ -110,7 +87,6 @@ ArgusParseGre (struct ArgusModelerStruct *model, struct ip *ip, int length)
                      af = EXTRACT_16BITS(bp);
                      srelen = *(bp + 3);
                      bp += 4;
-                     grelen -= 4;
 
                      if (af == 0 && srelen == 0)
                         break;
@@ -118,7 +94,6 @@ ArgusParseGre (struct ArgusModelerStruct *model, struct ip *ip, int length)
                      if (!BYTESCAPTURED(model, *bp, srelen))
                         return (0);
                      bp += srelen;
-                     grelen += srelen;
 
                   } else
                      return (0);
@@ -132,21 +107,18 @@ ArgusParseGre (struct ArgusModelerStruct *model, struct ip *ip, int length)
                if (!BYTESCAPTURED(model, *bp, 4))
                   return (0);
                bp += 4;
-               grelen -= 4;
             }
 
             if (flags & GRE_SP) {
                if (!BYTESCAPTURED(model, *bp, 4))
                   return (0);
                bp += 4;
-               grelen += 4;
             }
 
             if (flags & GRE_AP) {
                if (!BYTESCAPTURED(model, *bp, 4))
                   return (0);
                bp += 4;
-               grelen += 4;
             }
             break;
          }
@@ -156,8 +128,8 @@ ArgusParseGre (struct ArgusModelerStruct *model, struct ip *ip, int length)
 
       model->ArgusThisEncaps |= ARGUS_ENCAPS_GRE;
       model->ArgusThisUpHdr  = (unsigned char *) bp;
-      model->ArgusThisLength -= grelen;
-      model->ArgusSnapLength -= grelen;
+      model->ArgusThisLength -= bp - start;
+      model->ArgusSnapLength -= bp - start;
    }
 
 #ifdef ARGUSDEBUG

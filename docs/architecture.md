@@ -15,7 +15,8 @@ flow's state and aggregate metrics as packets arrive, and periodically emit flow
 whole scope. Everything else — correlation across records, enrichment from external data sources
 (GeoIP, DNS, ASN lookups), clustering/aggregation across many flows — is a client-side capability and is
 architecturally excluded from the sensor by design (it requires data the sensor doesn't have access to at
-packet-capture time).
+packet-capture time). Optional endpoint locality uses the capture source's own
+interface assignments and is computed when a flow report is queued.
 
 ## 2. Process Structure
 
@@ -138,13 +139,13 @@ optional deployment control for installations that require identity-based access
 
 Configuration order, from `main()`:
 
-1. `/etc/argus.conf` is loaded unconditionally, once, near the start of `main()`, *before* command-line
-   argument parsing begins — if the file exists. It is the only implicit config file; there is no list of
-   "default search paths."
+1. `/etc/argus.conf` is loaded once near the start of `main()` *before* command-line `getopt()` parsing
+   begins — if the file exists and neither `-F` nor `-X` appears on the command line. It is the only
+   implicit config file; there is no list of "default search paths."
 2. Command-line arguments are then parsed left-to-right in a single `getopt()` pass. `-F <file>` loads an
-   additional config file, at exactly the point it appears in the argument list — so `-F` ordering relative
-   to other flags matters, and a later flag on the command line can override a value set by an earlier `-F`
-   file or by `/etc/argus.conf`.
+   explicit config file at the exact point it appears in the argument list, and `-X` clears prior
+   configuration — so flag ordering matters, and a later flag on the command line overrides a value set by
+   an earlier `-F` file or by `/etc/argus.conf`.
 3. There is no environment-variable configuration layer. Variables named `ARGUS_*` in `argus.conf` are
    config-file keys, not environment variables the shell/OS needs to export.
 4. There is no `$ARGUSPATH`/`$ARGUSHOME`/`$HOME` auto-search for a config file in this version — the man

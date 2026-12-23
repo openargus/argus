@@ -4,7 +4,7 @@
 .\" All rights reserved.
 .\"
 .\"
-.TH ARGUS.CONF 5 "3 September 2026" "argus.conf 5.0.4"
+.TH ARGUS.CONF 5 "December 4, 2026" "argus.conf 5.2.0"
 .SH NAME
 \fBargus.conf\fP \- \fBargus\fP resource file.
 .SH SYNOPSIS
@@ -59,14 +59,18 @@ The Argus can be configured to support a large number of
 flow types.  The Argus can provide either type, i.e.
 uni-directional or bi-directional flow tracking and
 the flow can be further defined by specifying the key.
-The argus supports a set of well known key strategies,
-such as 'CLASSIC_5_TUPLE', 'LAYER_3_MATRIX', 'LAYER_2_MATRIX',
-'MPLS', and/or 'VLAN', or the argus can be configured to
-formulate key strategies from a list of the specific
-objects that the Argus understands.  See the man page for
-a complete description.
-
-The default is the classic 5-tuple IP flow, CLASSIC_5_TUPLE.
+Omitting ARGUS_FLOW_KEY selects CLASSIC_5_TUPLE.
+Each explicit definition requires exactly one base: CLASSIC_5_TUPLE,
+LAYER_2_MATRIX or LAYER_3_MATRIX.
+Any base can include VLAN and at most one of LOCAL_MPLS and COMPLETE_MPLS.
+Both MPLS names currently use only the first label stack entry.
+LAYER_2 can extend CLASSIC_5_TUPLE or LAYER_3_MATRIX.
+.PP
+Use complete, case-insensitive names in any order.
+Separate terms with whitespace or a plus sign.
+Missing, unknown, repeated or conflicting terms stop startup.
+For example, replace VLAN alone with CLASSIC_5_TUPLE+VLAN to track
+individual conversations by VLAN.
 
 There is no commandline equivalent.
 
@@ -136,6 +140,8 @@ With Argus V5 (gargoyle), the srcid formats are extended to include
 The actual interface name, reduced to a 4 byte string, can be added to the
 srcid, through static specification, or automatically, when the keyword "inf"
 is added to the ARGUS_MONITOR_ID specifier.
+For flows imported from sFlow, Argus fills those four bytes with the numeric
+sub-agent ID; see ARGUS_SFLOW_MAX_EXPORTERS below.
 
 For security, argus does not rely on system programs, like hostname.1.
 It implements the logic of hostname itself, so don't try to run
@@ -286,8 +292,11 @@ should be referenced only once (this is due to performance and OS
 limitations restricting how many readers can open an interface at one time,
 but if your OS has no problem with multiple readers of the same packet, go ahead).
 
-The lo (loopback) interface will be included only if it is specifically
-indicated in the option.
+With \fBind:all\fP (or \fBall\fP), Argus includes loopback and interfaces
+without assigned IP addresses. In threaded builds it starts a separate capture
+source for each interface. On macOS and Linux, kernel link and address
+notifications update the interface list while Argus is running. An address
+change or a loss of carrier does not remove the interface.
 
 .nf
 The syntax for specifying this either on the command line or in this file:
@@ -324,15 +333,31 @@ Commandline equivalent   -i
 \fBARGUS_INTERFACE\fP=ind:en0/192.168.0.68,en2/192.168.2.1
 \fBARGUS_INTERFACE\fP=ind:en0//en0,en2//en2
 \fBARGUS_INTERFACE\fP=ind:en0/"en0",en2/19234
+\fBARGUS_INTERFACE\fP=sflow://localhost:6343
+.fi
+
+.SH ARGUS_TIMESTAMP_TYPE
+
+Specify the libpcap packet timestamp source and precision preference when
+opening live capture interfaces (on platforms supporting
+\fBpcap_set_tstamp_type(3PCAP)\fP).  Values may be comma- or space-separated
+combinations of \fBhiprec\fP, \fBlowprec\fP, \fBadapter\fP, \fBhost\fP,
+\fBsync\fP, \fBunsync\fP, \fBany\fP, or \fBdefault\fP.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_TIMESTAMP_TYPE=\fPdefault
 .fi
 
 .SH ARGUS_INTERFACE_SCAN_INTERVAL
 
-This is the number of seconds between checks for changes in the
-available network interfaces and determines the upper bound on the
-time until a new interface is discovered by Argus.
-Must be a positive integer less than or equal to 60.
-The default value is 1.
+This is the number of seconds between interface scans for \fBind:all\fP
+when kernel notifications are unavailable. While notifications are active,
+Argus discovers changes without periodic interface scans.
+Argus limits the interval to 1 through 60 seconds. Decimal 10, octal 010
+and hexadecimal 0x10 select 10, 8 and 16 seconds respectively.
+The default value is 2 seconds.
 
 .nf
 \fBARGUS_INTERFACE_SCAN_INTERVAL=\fP1
@@ -425,7 +450,7 @@ Commandline equivalent   -u user
 
 .nf
 \fBARGUS_SETUSER_ID=\fPuser
-.ni
+.fi
 
 
 .SH ARGUS_SETGROUP_ID
@@ -516,39 +541,42 @@ No Commandline equivalent
 
 .SH ARGUS_FLOW_STATUS_INTERVAL
 
-Argus will periodically report on a flow's activity every
-ARGUS_FLOW_STATUS_INTERVAL seconds, as long as there is
-new activity on the flow.  This is so that you can get a
-view into the activity of very long lived flows.  The default
-is 60 seconds, but this number may be too low or too high
-depending on your uses.
-
-The default value is 60 seconds, but argus does support
-a minimum value of 1.  This is very useful for doing
-measurements in a controlled experimental environment
-where the number of flows is < 1000.
+Argus reports on each flow with new activity at this interval.
+The default is 5 seconds.  Fractional seconds are supported.
+Shorter intervals can increase record volume and output overhead.
 
 Commandline equivalent  -S
 
-\fBARGUS_FLOW_STATUS_INTERVAL=\fP60
+\fBARGUS_FLOW_STATUS_INTERVAL=\fP5
 
 
 .SH ARGUS_MAR_STATUS_INTERVAL
 
-Argus will periodically report on a its own health, providing
+Argus periodically reports on its own health, providing
 interface status, total packet and bytes counts, packet drop
 rates, and flow oriented statistics.
 
 These records can be used as "keep alives" for periods when
 there is no network traffic to be monitored.
 
-The default value is 300 seconds, but a value of 60 seconds is
-very common.
+The default is 60 seconds.
 
 Commandline equivalent  -M
 
 
-\fBARGUS_MAR_STATUS_INTERVAL=\fP300
+\fBARGUS_MAR_STATUS_INTERVAL=\fP60
+
+
+.SH ARGUS_MAR_INTERFACE_INTERVAL
+
+Specify the interval in seconds at which Argus emits per-interface status
+management (MAR) records.  The default value is 60 seconds.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_MAR_INTERFACE_INTERVAL=\fP60
+.fi
 
 
 .SH ARGUS_FLOW_TIMEOUTs
@@ -561,7 +589,7 @@ The default values have been chosen to aggresively timeout flow
 caches to conserve memory utilization.  Increasing values can have
 an impact on argus memory use, so take care when modifying values.
 
-The maxium value for any timeout is 65534 seconds.
+The maximum for the protocol timeouts below is 65534 seconds.
 
 If you think there is a flow type that doesn't have appropriate
 timeout support, send email to the developer's list, we'll add one
@@ -590,8 +618,7 @@ rather than deleting it immediately.  This is useful for long-lived,
 otherwise quiet, TCP sessions.
 
 This feature is disabled by default (a value of 0 turns it off).  When
-enabled, the value must be in the range 1 to 65533 seconds, consistent
-with the other flow timeout variables.
+enabled, the value must be in the range 1 to 65533 seconds.
 
 No commandline equivalent
 
@@ -690,10 +717,33 @@ and audit is not a requirement.
 
 The default value is to not generate this data.
 
+When enabled, a recognized PRP-0 or PRP-1 Ethernet redundancy-control trailer is reported in
+the version 2 MAC DSR extension, including per-flow, per-direction LAN A/B
+packet totals, matched sequence pairs, signed cross-LAN skew sum (B minus A,
+in microseconds), and PRP status flags.  Pairing retains one pending trailer
+per flow direction for up to one second. Non-PRP MAC records remain in the
+original MAC DSR format.  PRP trailer recognition runs for processed Ethernet
+frames whether or not this option is enabled; this option controls whether the
+MAC/PRP data is emitted.
+
 Commandline equivalent  -m
 
 .nf
 \fBARGUS_GENERATE_MAC_DATA=\fPno
+.fi
+
+.SH ARGUS_PRP0_HEURISTIC
+
+PRP-0 trailers have no signature. By default the sensor requires a known
+payload boundary (IPv4, IPv6, IEEE 802.3 length, or PRP-0 supervision),
+a valid LAN and matching size. Set \fBARGUS_PRP0_HEURISTIC=yes\fP to also
+accept tail-only matches on opaque Ethernet payloads; these can match ordinary
+traffic by coincidence. The default is no. Pairing never mixes PRP versions.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_PRP0_HEURISTIC=\fPno
 .fi
 
 
@@ -737,6 +787,55 @@ No commandline equivalent
 
 .nf
 \fBARGUS_GENERATE_BIDIRECTIONAL_TIMESTAMPS=\fPno
+.fi
+
+.SH ARGUS_GENERATE_CREATION_TIME
+
+Argus by default generates a persistent flow creation timestamp DSR
+(\fBARGUS_CONTEXT_DSR\fP) recording when the flow was first observed, and
+preserves it across periodic status reporting intervals.  Set to \fBno\fP to
+suppress this DSR.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_GENERATE_CREATION_TIME=\fPyes
+.fi
+
+.SH ARGUS_GENERATE_LOCALITY
+Set to \fByes\fP to emit numeric source and destination locality in the v5
+\fBARGUS_LOCAL_DSR\fP for IPv4, IPv6 and IPv4 ARP endpoints. Default: \fBno\fP.
+An interface address scores 0, another address on a directly assigned subnet
+scores 1, and all other addresses score 2. With no assignment for the address
+family both endpoints score 2. Independent inputs use their own assignments;
+bond and duplex inputs use the union of their members. Each report uses the
+current assignments. Older client symbolic locality names use a different scale.
+.PP
+Default direction correction in \fBralabel\fP 5.0.4 can swap IPv4 and IPv6
+endpoint scores even with \fBRALABEL_LOCALITY_OVERWRITE=no\fP.
+To preserve the scores, set \fBRA_RECORD_CORRECTION=no\fP in the client
+configuration passed to \fBralabel \-F\fP.
+.SH ARGUS_INTERFACE_ADDRESS
+Repeat this setting to supply fallback host addresses with CIDR prefix lengths.
+Live addresses take precedence separately for each interface and IP family.
+This setting does not change the OS network configuration. For capture files
+use the input pathname without a cisco: or sflow: prefix; for a live sFlow
+listener use the full input name. Replay and imported flows do not use the
+collector's addresses. The \fB-X\fP option clears assignments and disables labeling.
+.nf
+ARGUS_GENERATE_LOCALITY=yes
+ARGUS_INTERFACE_ADDRESS=en0,192.0.2.10/24
+ARGUS_INTERFACE_ADDRESS=en0,2001:db8:1::10/64
+.fi
+.SH ARGUS_GENERATE_START_RECORDS
+
+Emit an explicit flow record immediately upon flow creation (\fBARGUS_START\fP),
+in addition to periodic status and termination records.  The default is \fBno\fP.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_GENERATE_START_RECORDS=\fPno
 .fi
 
 .SH ARGUS_CAPTURE_DATA_LEN
@@ -955,6 +1054,18 @@ this feature is invaluable.
 \fBARGUS_TRACK_DUPLICATES=\fP"no"
 
 
+.SH ARGUS_DEDUP
+
+Enable source-level packet deduplication prior to flow modeling.
+The default is \fBno\fP.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_DEDUP=\fP"no"
+.fi
+
+
 .SH ARGUS_SELF_SYNCHRONIZE
 
 Argus can be configured to be self synchronizing with other
@@ -1068,35 +1179,75 @@ to fingerprint using pf.os or nmap like algorithms.
 
 .SH ARGUS_GENERATE_HASH_METRICS
 
-This version of Argus supports exporting hash values for each flow.
+Exports the legacy flow hash and index for each flow. Their values are independent
+of the sensor's private hash used for table lookup.
 
 \fBARGUS_GENERATE_HASH_METRICS=\fP"yes"
 
 
 .SH ARGUS_HASHTABLE_SIZE
 
-This version of Argus supports modifing the default flow classification
-hash table size using this configuration file.  Larger hash table sizes will
-improve sensor performance by reducing the 'big O' complexity of looking
-up cached flow records.  
+Number of flow classification buckets per source model, including each
+sFlow exporter.  Specify a positive decimal integer.  The compiled default
+is 16777216.  On a 64-bit sensor this reserves 128 MiB per table.  Pages
+can become resident as buckets are used.  Budget for the full array
+separately from the flow cache limit.
 
-The default value of 4096 is designed for endpoint sensing, where the number
-of flows should be < 1M per day.  For high performance sensors (40-100G) we
-recommend > 10M (0x1000000) for the hash table.
+Size the table for the number of concurrent flows.  The example below
+uses 4096 buckets (32 KiB on a 64-bit sensor) for a small working set.
+More flows per bucket can slow lookups.  The bucket count also affects
+the index in the optional flow hash record.
+
+Command line equivalent: \fB\-H\fP
 
 \fBARGUS_HASHTABLE_SIZE=\fP4096
 
-.RE
+.SH ARGUS_FLOW_CACHE_MAX_FLOWS
+
+Maximum number of live flow objects across all sources in the sensor process.
+The default is 1000000. Specify a decimal integer from 1 to 2147483647.
+Objects are allocated on demand, including fragment flows. At capacity Argus
+continues updating existing flows and declines new allocations until normal
+expiry or closure frees a slot. Hash bucket count and the pool
+of records waiting for output are independent of this limit.
+
+.nf
+\fBARGUS_FLOW_CACHE_MAX_FLOWS=\fP1000000
+.fi
+
 .SH ARGUS_SFLOW_MAX_EXPORTERS
 
-Limits the logical exporter sources created for each offline \fBsflow:<pcap>\fP
-input. Once the limit is reached, Argus continues to process exporters already
-registered for that input and drops datagrams from new exporter identities before
-allocating another source or model. The value must be between 1 and 128; the
-default is 8.
+Limits the logical exporter sources created for each \fBsflow:<pcap>\fP or
+\fBsflow://\fP input. Once the limit is reached, Argus continues to process
+exporters already registered for that input and drops datagrams from new
+exporter identities before allocating another source or model. The value must
+be between 1 and 128; the default is 8.
+
+Each distinct agent address and sub-agent ID uses one slot. The address in
+the exported source ID is the sFlow agent address. Its \fBinf\fP field is the
+unsigned 32-bit protocol sub-agent ID in network byte order, not an interface
+name or a slot number. sFlow v2/v4 datagrams have no sub-agent field and use
+zero. Older Argus records with the text \fBsfl0\fP did not preserve this ID.
 
 .nf
 \fBARGUS_SFLOW_MAX_EXPORTERS=\fP8
+.fi
+
+.SH ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER
+
+Limits the active NetFlow v9 exporter entries from one sender IP address on each
+\fBcisco:\fP input. The default is 32; the range is 1 to 256. Source IDs,
+UDP ports and collector addresses do not grant a sender additional slots.
+At the sender or input-wide limit, existing entries can still refresh their
+templates. A slot is reclaimed after all its templates expire (30 minutes
+since their last refresh). Template count and byte limits apply separately.
+Warnings report refused admissions by limit, with totals at input close.
+Restrict input to trusted exporters with capture filters and network source
+validation; UDP source addresses are not authenticated. Senders behind one NAT
+share the limit.
+
+.nf
+\fBARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER=\fP32
 .fi
 
 .SH SEE ALSO

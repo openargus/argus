@@ -15,9 +15,8 @@
 # verification notes: a resource file with several ARGUS_* lines, each
 # progressively more indented (so str is left further and further from
 # strbuf's start by the leading-whitespace skip, if the reset were
-# missing), and confirms argus still starts, parses every setting
-# correctly (confirmed indirectly via a successful, expected-record-count
-# run), and exits 0 -- rather than corrupting adjacent stack memory.
+# missing), and checks successful exit, nonempty output and crash diagnostics.
+# This test does not inspect the individual settings or count records.
 #
 # Input-filter ownership is covered separately by
 # test_input_filter_cleanup.sh.
@@ -50,7 +49,7 @@ ARGUS_FLOW_STATUS_INTERVAL=60
    ARGUS_MAR_STATUS_INTERVAL=300
       ARGUS_CAPTURE_DATA_LEN=96
          ARGUS_GENERATE_RESPONSE_TIME_DATA=yes
-            ARGUS_GENERATE_JITTER_DATA=yes
+            ARGUS_GENERATE_JITTER_DATA=no
                ARGUS_DEBUG_LEVEL=0
                   ARGUS_MIN_SSF=1
                      ARGUS_MAX_SSF=255
@@ -61,7 +60,8 @@ HOME=/tmp "$ARGUS_BIN" -F "$CONF" -r "$PCAP_FIXTURE" -w "$OUT" -P 0 -D 0 >"$LOG"
 RC=$?
 
 if [ "$RC" -ne 0 ]; then
-   fail "argus exited non-zero ($RC) parsing a multi-line indented resource file (see $LOG)"
+   fail "argus exited non-zero ($RC) parsing a multi-line indented resource file"
+   cat "$LOG" >&2
 else
    pass "argus exited 0 parsing a multi-line indented resource file"
 fi
