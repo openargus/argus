@@ -1636,6 +1636,88 @@ The revised batch test passed on the macOS debug build and all four V037
 macOS binaries, including the staged sensor. The Ubuntu guest was suspended
 before these additional assertions; the sensor code is unchanged.
 
+## V039
+
+**2026-12-22 to 2026-12-23 · Codex · P3b passed on Ubuntu at `5ad409e`**
+
+Clean Ubuntu 24.04 arm64 export of `5ad409e2332e12a11c4985b0cc3615401a832d64`.
+GCC 13.2, libpcap 1.10.4, threads, nanoseconds and allocation tracking.
+Binary SHA-256
+`22aefb91aaf43f85ae43227c5b9974f86a9e77207cbfb53a9e15c210d6bdb367`.
+The working tree at `d1f50c1` adds test and documentation changes since
+the sensor revision. The [Linux runner](../../../security-review/regression-tests/fixtures/p3b-linux.py)
+and [monitor](../../../security-review/regression-tests/fixtures/p3b-monitor.py)
+use the P3a helpers in the same directory. To reproduce with Python 3.12
+and iproute2, build in the clean sensor tree and point `fixtures` at the
+directory containing all four helpers.
+
+```sh
+touch .memory
+CC=gcc CFLAGS="-O2 -g" ./configure
+make -j4
+sensor="$PWD/bin/argus"
+cd "$(mktemp -d)"
+sudo unshare --net /usr/bin/python3 -I "$fixtures/p3b-linux.py" "$sensor"
+```
+
+Started at 06:42:56 UTC in an isolated network namespace under a transient
+systemd unit. Two veth pairs connect to an isolated UDP echo peer. Each
+second per family, 40 exchanges use a persistent tuple and 10 use fresh
+tuples. Ports recur after 60 seconds with a 10-second IP idle timeout.
+The threaded sensor captures `udp and port 32100` on `ind:all` with monitor
+99, locality and creation time enabled, five-second FAR and MAR intervals,
+8,192 buckets and an 8,192-flow limit. Each hour a loopback TCP reader
+stops reading for 90 seconds after startup and then disconnects. The
+runner samples the send backlog and checks file and socket delivery.
+
+| Elapsed | Echo pairs | Matched output lengths (bytes each) | Completed stalls | RSS (KiB) | CPU seconds | Drops / wire errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 h | 360,000 | 9,776,820 | 1 | 14,592 | 13.48 | 0 / 0 |
+| 6 h | 2,160,000 | 58,726,016 | 6 | 14,976 | 68.57 | 0 / 0 |
+| 12 h | 4,320,000 | 117,465,136 | 12 | 14,976 | 146.31 | 0 / 0 |
+| 24 h before shutdown | 8,640,000 | 234,943,508 | 24 | 14,976 | 303.52 | 0 / 0 |
+
+**Continuity and output.** Across 1,444 samples, the sensor held five
+threads and nine descriptors, rising to ten descriptors with the extra
+reader. RSS stayed at 14,976 KiB from hour six through hour 24. The
+longest MAR gap was 5.137 seconds. Both healthy outputs advanced between
+every pair of samples. In all 24 pauses the TCP send queue reached
+230,304–242,088 bytes and both healthy outputs grew by equal amounts
+(231,328–244,944 bytes per pause). The sensor log was empty.
+
+**Final accounting.** SIGTERM to the isolated sensor returned exit 0 at
+06:42:57 UTC on December 23. The file and drained socket each contained
+234,957,108 bytes with SHA-256
+`9d6ad12a67517c674f49e1a3a9f3116d87708715315544264b69c9182a3cc9a9`.
+The 17,121 status MARs and one terminal STOP reconciled 17,280,000
+packets, 1,728,000,000 Ethernet bytes, 1,728,002 flow creations and
+1,762,335 FARs with zero drops. STOP contributed 166 packets, 16,580
+bytes and three creations. Both queue depths were zero at STOP.
+
+| Interface | Family | FARs | Packets each way | Request bytes | Reply bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `ctl0` | IPv4 | 881,176 | 4,320,000 | 319,680,000 | 457,920,000 |
+| `dyn0` | IPv6 | 881,159 | 4,320,000 | 406,080,000 | 544,320,000 |
+
+An independent read of the entire v5 file matched all 1,202 sender
+tuples in `sender.json`, including port reuse, directional counts and
+locality `0,1`. Per-interface sequences started at one with no gaps.
+The continuous IPv4 and IPv6 flows each retained one creation time
+across 17,176 and 17,159 reports respectively, with no overlapping
+reporting windows. No records followed STOP.
+
+**Separate macOS observation.** The existing sensor was an unpinned
+build. A read-only subscription received 17,126 status MARs in 24 hours
+over one connection, with no monitoring errors and a maximum gap of
+5.147 seconds. Three intervals reported 15, 25 and 15 drops, totaling
+55. Aggregate MARs do not establish which interface dropped packets
+or why. The extra 15 minutes of observation showed no additional drops.
+Descriptor counts were unavailable. The installed sensor stayed running.
+Review those drops separately if qualifying that deployment.
+
+This run excludes physical adapter changes, throughput limits and a
+full regression rerun. It qualifies the controlled Ubuntu workload only.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

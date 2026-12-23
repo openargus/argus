@@ -283,3 +283,25 @@ records independent review and the added assertions in `3679eb6`.
 Follow up on the optional IPv6 UDP packet dump filter separately. Recheck
 hosted CI, physical interface changes and sustained live capture before
 final artifact approval.
+
+## 2026-12-22 — Codex — P3b live soak started
+
+[V039](releases/5.2.0/verification.md#v039) records the isolated Ubuntu
+run of `5ad409e` and parallel macOS observation. The first six hours
+completed 2,160,000 dual-stack UDP exchanges with six stalled-reader
+cycles, zero reported drops and no wire-check errors. Check the remaining
+milestones and resource trends, then reconcile both outputs through
+STOP before deciding P3b. Physical adapters and final artifact approval
+remain open.
+
+## 2026-12-23 — Codex — P3b passed on Ubuntu
+
+[V039](releases/5.2.0/verification.md#v039) completed 24 hours on
+`5ad409e`. All 8,640,000 UDP exchanges reconciled through one final
+STOP with zero drops. Both healthy outputs matched after 24 stalled-reader
+cycles. An independent read verified directional totals, flow identity,
+sequence continuity and reporting windows. The separate installed Mac
+sensor reported 55 drops across three intervals. Their cause is unknown.
+The soak did not exercise physical adapter changes or repeat the full
+suite. Resolve physical interface coverage, confirm hosted CI on the
+published candidate and verify the final artifact before sign-off.
