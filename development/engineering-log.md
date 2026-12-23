@@ -305,3 +305,12 @@ sensor reported 55 drops across three intervals. Their cause is unknown.
 The soak did not exercise physical adapter changes or repeat the full
 suite. Resolve physical interface coverage, confirm hosted CI on the
 published candidate and verify the final artifact before sign-off.
+
+## 2026-12-22 — Codex — Locality client qualification
+
+Documented the [locality implementation and acceptance checks](../docs/locality.md)
+against sensor `d1f50c1` and clients source `f5bfd3af`. Existing macOS arm64
+binaries passed the sensor fixture and client locality regression. Default
+ralabel correction reproduced reversed endpoint scores. Repeat with clean
+client builds and verify relay, aggregation and legacy policy migration.
+>>>>>>> Stashed changes

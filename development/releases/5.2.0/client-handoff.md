@@ -39,6 +39,8 @@ the stream and the new clients' decoding and aggregation.
 
 ### Endpoint locality: client release action
 
+Track the [locality implementation and client acceptance checks](../../../docs/locality.md) during client qualification.
+
 **Open before client release.** Adopt the lower-is-more-local default: `0` = assigned
 address, `1` = on-link, `2` = elsewhere or unassigned. Revise `ralocality.conf`,
 manuals, examples and symbolic display (including `lan`, `man`, `wan`). The current
