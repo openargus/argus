@@ -64,6 +64,10 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 - Linux cooked captures (`DLT_LINUX_SLL`) now report short IPv6 packets
   that previously appeared only in management totals. Flow bytes still
   exclude the cooked header; capture totals include it.
+- `ARGUS_PACKET_CAPTURE_ON_PROTO=udp` now saves IPv6 UDP as well as
+  IPv4 UDP on Ethernet and Linux cooked input. A match on one frame no
+  longer selects unrelated cooked frames that follow it. The filter
+  affects only the packet dump; flow and management records are unchanged.
 - Ordinary protocol timeouts accept the full 65,534 seconds. TCP fallow retains its separate 65,533-second limit. Interface scan intervals again recognize hexadecimal and leading-zero octal values.
 - When an output reaches the process file-size limit, Argus reports the write error, drains healthy outputs and returns failure. A partial write can leave the limited file with an incomplete final record.
 

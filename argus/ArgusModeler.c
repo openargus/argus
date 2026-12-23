@@ -833,6 +833,14 @@ int ArgusProcessUDToEHdr (struct ArgusModelerStruct *, char *, int);
 static void ArgusParsePrpSupervision(struct ArgusModelerStruct *, const unsigned char *);
 
 
+static inline void
+ArgusMatchIPv6NextHeader(struct ArgusModelerStruct *model, unsigned char nxt)
+{
+   /* Protocol slot zero selects IPv4; in IPv6 zero means Hop-by-Hop Options. */
+   if (ArgusDumpTask->ppc && nxt != IPPROTO_HOPOPTS && ArgusDumpTask->ppc[nxt])
+      model->ArgusMatchProtocol++;
+}
+
 int
 ArgusProcessPacketHdrs (struct ArgusModelerStruct *model, char *p, int length, int type)
 {
@@ -1010,6 +1018,8 @@ ArgusProcessPacketHdrs (struct ArgusModelerStruct *model, char *p, int length, i
 
          model->ArgusThisNetworkFlowType = type;
          model->ArgusThisIpHdr = (void *)p;
+
+         ArgusMatchIPv6NextHeader(model, ipv6->ip6_nxt);
 
          switch (ipv6->ip6_nxt) {
             case IPPROTO_IPIP: {                         // IPNIP
@@ -5680,6 +5690,8 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
          if (size > captured)
             return NULL;
          nxt = cursor[0];
+         /* The transport protocol may follow one or more extension headers. */
+         ArgusMatchIPv6NextHeader(model, nxt);
          cursor += size;
          wire -= size;
          captured -= size;

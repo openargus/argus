@@ -86,6 +86,9 @@ them.
   changes, both arrival orders, opposite initiators and unidirectional mode.
   Short Linux cooked IPv6 replays check UDP and ICMPv6 flow identity and
   count 48 payload bytes per flow packet and 64 captured bytes per packet.
+  Filtered and unfiltered packet dumps check original link headers, timestamps,
+  frame bytes and ordering for IPv4 and IPv6 UDP with ICMPv6 controls.
+  The same replays compare all flow records and management totals through STOP.
   NetFlow v9 imports retain the destination-port bytes that share the echo ID
   field in the Flow DSR. TCP and SSH
   tracking must preserve Behavior DSR counts. CI runs it under ASan/UBSan and without threads.

@@ -205,17 +205,20 @@ with tempfile.TemporaryDirectory() as tmp:
     routers = IPv6Address('ff02::2').packed
     mac = {local: ethernet[6:12], peer: ethernet[:6], routers: bytes.fromhex('333300000002')}
 
+    def frame6(src, dst, proto, body, cooked):
+        if cooked:
+            link = struct.pack('!HHH8sH', 2 if dst == routers else 0, 1, 6, mac[src], 0x86dd)
+        else:
+            link = mac[dst] + mac[src] + b'\x86\xdd'
+        return link + struct.pack('!IHBB', 6 << 28, len(body), proto, 255) + src + dst + body
+
     def replay6(proto, packets, locality='yes', options='', cooked=False, snaplen=None):
         linktype = 113 if cooked else 1
         frame_size = 64 if cooked else 62
         with capture.open('wb') as out:
             out.write(struct.pack('<IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, linktype))
             for i, (src, dst, body) in enumerate(packets):
-                if cooked:
-                    frame = struct.pack('!HHH8sH', 2 if dst == routers else 0, 1, 6, mac[src], 0x86dd)
-                else:
-                    frame = mac[dst] + mac[src] + b'\x86\xdd'
-                frame += struct.pack('!IHBB', 6 << 28, 8, proto, 255) + src + dst + bytes.fromhex(body)
+                frame = frame6(src, dst, proto, bytes.fromhex(body), cooked)
                 assert len(frame) == frame_size
                 captured = frame[:snaplen]
                 out.write(struct.pack('<4I', 1000, i * 100, len(captured), frame_size) + captured)
@@ -298,6 +301,59 @@ with tempfile.TemporaryDirectory() as tmp:
     assert replay6(58, [request], cooked=True, snaplen=63) == {}
     assert replay6(58, [request], cooked=True, snaplen=64) == {(peer, local, echo): cooked_single}
     print('PASS: Linux cooked IPv6 UDP, solicitations and echoes preserve payload and capture totals')
+
+    # ARGUS-520-011: match protocols within one packet and save the original
+    # link header, even when the modeler parses a synthetic Ethernet frame.
+    dump = Path(tmp) / 'saved.pcap.input.pcap'
+    args = [executable, '-X', '-F', conf.name, '-P', '0', '-H', '16', '-e', '99',
+            '-r', capture.name, '-w', '-']
+
+    def check_dump(linktype, frames, control):
+        def packet_records(filtered=False, scale=1):
+            return b''.join(struct.pack('=4I', 1000, i * 100 * scale, len(f), len(f)) + f
+                            for i, f in enumerate(frames) if not filtered or f != control)
+
+        capture.write_bytes(struct.pack('=IHHIIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, linktype)
+                            + packet_records())
+        reports = []
+        for filtered in (False, True):
+            conf.write_text('ARGUS_PACKET_CAPTURE_FILE=saved.pcap\n' +
+                            ('ARGUS_PACKET_CAPTURE_ON_PROTO=udp\n' if filtered else ''))
+            data = subprocess.check_output(args, cwd=tmp, timeout=5)
+            check_management(data, (len(frames), sum(map(len, frames)), len(frames)), linktype)
+            reports.append([r for k, _, r in records(data) if k == 0x15])
+            assert len(reports[-1]) == len(frames)
+            case = (linktype, filtered, [len(f) for f in frames])
+            if not packet_records(filtered):
+                assert not dump.exists(), ('unexpected dump for ICMPv6 alone', case)
+                continue
+            assert dump.exists(), ('missing dump', case)
+            raw = dump.read_bytes()
+            dump.unlink()
+            magic, saved_link = struct.unpack_from('=I16xI', raw)
+            assert saved_link == linktype
+            scale = {0xa1b2c3d4: 1, 0xa1b23c4d: 1000}[magic]
+            assert raw[24:] == packet_records(filtered, scale), ('wrong dump bytes or order', case)
+        assert reports[0] == reports[1], 'dump filter changed flow records'
+
+    for linktype in (1, 113):
+        cooked = linktype == 113
+        link = struct.pack('!HHH8sH', 0, 1, 6, mac[local], 0x0800) if cooked else ethernet
+        udp4 = link + ip[:12] + bytes.fromhex('c000020ac000024d2ee0232800080000')
+        udp = bytes.fromhex('2ee0232800089e1c')
+        udp6 = frame6(local, routers, 17, udp, cooked)
+        solicitation = frame6(local, routers, 58, bytes.fromhex('85006b0300000000'), cooked)
+        # Destination Options followed by UDP.
+        options6 = frame6(local, routers, 60, bytes([17]) + bytes(7) + udp, cooked)
+        mixed = [udp4, udp6, solicitation]
+        for frames in ([udp4], [udp6], [solicitation], mixed, mixed[::-1], [options6, solicitation]):
+            check_dump(linktype, frames, solicitation)
+        if not cooked:
+            # PPP serial and Cisco HDLC advance the parser beyond the link header.
+            for dlt, prefix in [(50, 'ff030057'), (104, '0f0086dd')]:
+                frames = [bytes.fromhex(prefix) + f[14:] for f in (udp6, solicitation)]
+                check_dump(dlt, frames, frames[1])
+    print('PASS: UDP dumps preserve IPv4/IPv6 frame bytes, order, flow records and final STOP')
 
     # NetFlow v9 fields 178/179 give type/code. Field 11 (L4_DST_PORT)
     # overlaps the captured echo ID slot, but has no echo ID semantics.

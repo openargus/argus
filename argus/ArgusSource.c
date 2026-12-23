@@ -2742,6 +2742,8 @@ ArgusPcapPacket(u_char *user, const struct pcap_pkthdr *header, const u_char *pa
 #else
    ArgusCountPacket(inf, header->len);
 #endif
+   /* Matches accumulate across encapsulated headers, but never across frames. */
+   src->ArgusModel->ArgusMatchProtocol = 0;
    inf->ArgusCallBack(user, header, packet);
    if (ArgusShutDownFlag)
       pcap_breakloop(inf->ArgusPd);
@@ -2776,8 +2778,6 @@ ArgusEtherPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
       ArgusModel->ArgusGlobalTime = *tvp;
       src->ArgusModel->ArgusGlobalTime  = *tvp;
       src->lasttime = *tvp;
-
-      src->ArgusModel->ArgusMatchProtocol = 0;
 
       if (p && (length >= sizeof(struct ether_header))) {
          struct ether_header *ep;
@@ -3066,9 +3066,8 @@ ArgusArcnetPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
    length -= archdrlen;
    caplen -= archdrlen;
-   p += archdrlen;
-   
-   bcopy (p, (char *)ep, caplen);
+
+   bcopy (p + archdrlen, (char *)ep, caplen);
 
    src->ArgusModel->ArgusThisLength  = length;
    src->ArgusModel->ArgusSnapLength  = caplen;
@@ -3109,6 +3108,7 @@ void
 ArgusHdlcPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
    struct ArgusSourceStruct *src = (struct ArgusSourceStruct *) user;
+   const u_char *frame = p;
    int ind = src->ArgusThisIndex;
 
    struct timeval tvpbuf, *tvp = &tvpbuf;
@@ -3187,10 +3187,10 @@ ArgusHdlcPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
       if (retn) {
          if (ArgusDumpTask->ArgusDumpPacketOnError)
-            ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
+            ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, frame);
       } else
          if (ArgusDumpTask->ArgusDumpPacketOnProtocol && src->ArgusModel->ArgusMatchProtocol)
-            ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
+            ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, frame);
    }
 
 #ifdef ARGUSDEBUG
@@ -3202,6 +3202,7 @@ void
 ArgusPppHdlcPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
    struct ArgusSourceStruct *src = (struct ArgusSourceStruct *) user;
+   const u_char *frame = p;
    int ind = src->ArgusThisIndex;
 
    struct timeval tvpbuf, *tvp = &tvpbuf;
@@ -3336,10 +3337,10 @@ ArgusPppHdlcPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
       if (retn) {
          if (ArgusDumpTask->ArgusDumpPacketOnError)
-            ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
+            ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, frame);
       } else
          if (ArgusDumpTask->ArgusDumpPacketOnProtocol && src->ArgusModel->ArgusMatchProtocol)
-            ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
+            ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, frame);
    }
 
 #ifdef ARGUSDEBUG
@@ -3500,9 +3501,7 @@ ArgusJuniperPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
       src->ArgusModel->ArgusThisEncaps = ARGUS_ENCAPS_JUNIPER;
 
-      p += l2info.header_len;
-
-      if (ArgusProcessPacket (src, (char *)p, length, tvp, ARGUS_ETHER_HDR)) {
+      if (ArgusProcessPacket (src, (char *)p + l2info.header_len, length, tvp, ARGUS_ETHER_HDR)) {
          if (ArgusDumpTask->ArgusDumpPacketOnError)
             ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p); 
       } else
@@ -4356,8 +4355,6 @@ ArgusFddiPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    src->ArgusModel->ArgusGlobalTime  = *tvp;
    src->ArgusModel->ArgusThisEncaps  = ARGUS_ENCAPS_FDDI;
 
-   src->ArgusModel->ArgusMatchProtocol = 0;
-
    converted_length = ArgusCreatePktFromFddi(fp, ep, caplen, length,
                                               sizeof(src->ArgusInterface[ind].ArgusPacketBufferBuffer));
    if (converted_length) {
@@ -4387,6 +4384,7 @@ void
 ArgusATMPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
    struct ArgusSourceStruct *src = (struct ArgusSourceStruct *) user;
+   const u_char *frame = p;
    struct timeval tvpbuf, *tvp = &tvpbuf;
    int ind = src->ArgusThisIndex;
    unsigned int caplen = h->caplen;
@@ -4433,10 +4431,10 @@ ArgusATMPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
    if (ArgusProcessPacket (src, (char *)ep, length, tvp, ARGUS_ETHER_HDR)) {
       if (ArgusDumpTask->ArgusDumpPacketOnError)
-         ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
+         ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, frame);
    } else
       if (ArgusDumpTask->ArgusDumpPacketOnProtocol && src->ArgusModel->ArgusMatchProtocol)
-         ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
+         ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, frame);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (8, "ArgusATMPacket (%p, %p, %p) returning\n", user, h, p);
@@ -4458,8 +4456,6 @@ ArgusPppPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
-
-   src->ArgusModel->ArgusMatchProtocol = 0;
 
    if (p && (length > PPP_HDRLEN) && (caplen >= PPP_HDRLEN)) {
       ip = (struct ip *) (p + PPP_HDRLEN);
@@ -4538,7 +4534,6 @@ ArgusPppBsdosPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    src->ArgusModel->ArgusSnapLength  = snaplen;
    src->ArgusModel->ArgusThisSnapEnd = (u_char *) p + caplen;
    src->ArgusModel->ArgusThisEncaps  = ARGUS_ENCAPS_PPP;
-   src->ArgusModel->ArgusMatchProtocol = 0;
 
    if (ptype == PPP_IP)
       if (p && (length > 0)) {
@@ -4594,7 +4589,6 @@ ArgusSlipPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
       src->ArgusModel->ArgusSnapLength  = caplen;
       src->ArgusModel->ArgusThisSnapEnd = ((u_char *)ip) + (caplen - SLIP_HDRLEN);
       src->ArgusModel->ArgusThisEncaps  = ARGUS_ENCAPS_SLIP;
-      src->ArgusModel->ArgusMatchProtocol = 0;
 
       length -= SLIP_HDRLEN;
 
