@@ -24,11 +24,17 @@ concurrency:
 
 jobs:
   build:
-    name: Build (${{ matrix.os }})
+    name: Build (${{ matrix.platform }})
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+      matrix: &platforms
+        include:
+          - platform: ubuntu-latest
+            os: ubuntu-latest
+          # Keep the required check name stable. Restore macos-latest here
+          # when hosted arm64 capacity recovers, including the corpus job.
+          - platform: macOS
+            os: &macos-runner macos-26-intel
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -98,7 +104,7 @@ jobs:
 
   fuzz-regression:
     name: Fuzz corpus regression
-    runs-on: macos-latest
+    runs-on: *macos-runner
     steps:
       - uses: actions/checkout@v7
 
@@ -159,8 +165,7 @@ jobs:
     name: Sensor regression tests (${{ matrix.os }})
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+      matrix: *platforms
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

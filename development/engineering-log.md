@@ -345,3 +345,20 @@ preserved the original flow records. Both threaded suites passed.
 Ubuntu skipped Clang-only stress locally. Check the hosted RC run,
 verify the final distribution and obtain maintainer approval before
 release. Client locality remains a separate follow-up.
+
+## 2026-12-23 — Codex — Hosted macOS coverage for 5.2.0
+
+GitHub reported hosted arm64 capacity limits before the macOS jobs
+started on `57d79c8` ([PR run](https://github.com/openargus/argus/actions/runs/51359078048/attempts/1)).
+Keep local Apple Silicon evidence in [V042](releases/5.2.0/verification.md#v042)
+and [V043](releases/5.2.0/verification.md#v043). Moved the three hosted
+macOS jobs to `macos-26-intel` for [PR #61](https://github.com/openargus/argus/pull/61).
+Compared the parsed workflow with `57d79c8`. All job steps, triggers,
+permissions, concurrency settings and Ubuntu coverage match. No local
+sensor rerun for this workflow change.
+
+Verify the new `Build (macOS)` result before switching the required
+check in the [main ruleset](https://github.com/openargus/argus/rules/22147642).
+Review all seven jobs on the candidate. When hosted arm64 capacity
+recovers, restore `macos-latest` at the shared `macos-runner` anchor
+and verify all three macOS jobs again.
