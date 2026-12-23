@@ -294,6 +294,14 @@ milestones and resource trends, then reconcile both outputs through
 STOP before deciding P3b. Physical adapters and final artifact approval
 remain open.
 
+## 2026-12-22 — Codex — Locality client qualification
+
+Documented the [locality implementation and acceptance checks](../docs/locality.md)
+against sensor `d1f50c1` and clients source `f5bfd3af`. Existing macOS arm64
+binaries passed the sensor fixture and client locality regression. Default
+ralabel correction reproduced reversed endpoint scores. Repeat with clean
+client builds and verify relay, aggregation and legacy policy migration.
+
 ## 2026-12-23 — Codex — P3b passed on Ubuntu
 
 [V039](releases/5.2.0/verification.md#v039) completed 24 hours on
@@ -306,11 +314,34 @@ The soak did not exercise physical adapter changes or repeat the full
 suite. Resolve physical interface coverage, confirm hosted CI on the
 published candidate and verify the final artifact before sign-off.
 
-## 2026-12-22 — Codex — Locality client qualification
+## 2026-12-23 — Codex — P3c and published RC review
 
-Documented the [locality implementation and acceptance checks](../docs/locality.md)
-against sensor `d1f50c1` and clients source `f5bfd3af`. Existing macOS arm64
-binaries passed the sensor fixture and client locality regression. Default
-ralabel correction reproduced reversed endpoint scores. Repeat with clean
-client builds and verify relay, aggregation and legacy policy migration.
->>>>>>> Stashed changes
+[V040](releases/5.2.0/verification.md#v040) accepts the virtual-interface
+coverage for 5.2.0 per the maintainer's decision. Rechecked the archived
+V036 run, tested both clean `239d2db` builds and verified live macOS
+loopback accounting. All seven hosted jobs passed. No physical hot-plug
+test or new 24-hour run was performed. The optional UDP packet dump
+issue reproduced on both platforms in [V041](releases/5.2.0/verification.md#v041).
+Resolve [011](releases/5.2.0/findings.md#argus-520-011) before final
+artifact approval. Client locality remains a separate follow-up.
+
+## 2026-12-23 — OpenCode — Protocol-filtered packet dumps
+
+Fixed [011](releases/5.2.0/findings.md#argus-520-011) in the working tree
+on `239d2db`. [V042](releases/5.2.0/verification.md#v042) records the
+original failure, exact UDP selection and unchanged flow records through
+STOP on macOS and Ubuntu. Both threading modes and both staged RC
+installs passed. Stress and sanitizer checks ran on macOS only. Next:
+independent review and hosted CI on the updated candidate, then final
+artifact verification and maintainer approval. No new live soak.
+
+## 2026-12-23 — Codex — Independent packet dump verification
+
+[V043](releases/5.2.0/verification.md#v043) verifies
+[011](releases/5.2.0/findings.md#argus-520-011) in `dff2c89` against
+`239d2db`. All six baseline configurations reproduced the failure.
+All 480 independent patched replays selected the expected frames and
+preserved the original flow records. Both threaded suites passed.
+Ubuntu skipped Clang-only stress locally. Check the hosted RC run,
+verify the final distribution and obtain maintainer approval before
+release. Client locality remains a separate follow-up.

@@ -1718,6 +1718,210 @@ Review those drops separately if qualifying that deployment.
 This run excludes physical adapter changes, throughput limits and a
 full regression rerun. It qualifies the controlled Ubuntu workload only.
 
+## V040
+
+**2026-12-23 · Codex · P3c passed for the agreed virtual-interface scope**
+
+The maintainer accepts virtual interface changes for 5.2.0 because a
+spare physical adapter is unavailable. The release check covers removal
+and restoration, loss and return of carrier, IPv4 and IPv6 renumbering,
+control-flow continuity, locality, capture accounting and shutdown.
+It does not establish behavior for hot-plug hardware, drivers or firmware.
+
+**Revision review.** The published RC is
+`239d2dbebbd0a4d01b29687594a7236f1d6e6ed4`. Since [V036](#v036) at
+`b9eaa13`, the production diff changes Linux cooked input length handling
+and its PRP trailer adjustment. Neither change affects the Ethernet veth
+path. Since [V039](#v039) at `5ad409e`, only documentation and tests
+changed. The 24-hour result carries forward without a new soak.
+
+**Virtual interface evidence.** [V034](#v034) and [V036](#v036) exercised
+100 veth cycles each. Reran the published
+[decoder](../../../security-review/regression-tests/fixtures/p3a-check.py)
+with `python3 -I p3a-check.py DIRECTORY` against the saved V036 sender
+log and stream after matching its SHA-256. All 100 cycles, 207 creations,
+328 FARs, 5,944 packets and 548,160 bytes reconciled through one STOP,
+with no drops. Control traffic progressed and every retirement returned
+to four threads and seven descriptors. This was a recheck of V036,
+not a new capture on `239d2db`.
+
+**Fresh builds and live control.** On macOS arm64 (Apple Clang 21)
+and Ubuntu arm64 (GCC 13.3), used clean `git archive 239d2db` exports,
+`touch .memory`, `CFLAGS="-O2 -g" ./configure` and `make -j4` with the
+respective compiler. Threads, nanoseconds and allocation tracking were on.
+Ran the following from each build root. All four sensor checks passed.
+The macOS inventory test required access to the native event socket.
+Its synthetic notifications cover detach, attach, carrier and address
+events without modifying host interfaces.
+
+```sh
+sh security-review/regression-tests/test_interface_status.sh
+sh security-review/regression-tests/test_locality.sh
+sh security-review/regression-tests/test_replay_batches.sh
+sh security-review/regression-tests/test_sensor_configuration.sh
+```
+
+Repeated the [V027](#v027) IPv6 loopback control on macOS for 30 seconds,
+one 32-byte request and one 64-byte reply every 20 ms. Used `-X -F control.conf
+-p -i ind:all -H 1024 -e 99 -S 2 -M 3 -w output.argus -P 0` followed by
+the V027 two-port loopback filter. Enabled locality and creation time,
+with a one-second fallback scan interval. All 15 FARs retained `lo0`,
+locality `0,0`, consecutive sequences and a single creation time. Each
+direction counted 1,500 packets, 120,000 request bytes and 168,000 reply
+bytes. MARs including the final STOP totaled 3,000 packets, 300,000 bytes
+including loopback framing, one creation and zero drops. Exit status 0.
+
+**Hosted CI and project review.** [Run 51333622457](https://github.com/openargus/argus/actions/runs/51333622457)
+passed seven of seven jobs for this SHA. Both sensor suites passed 35/35
+scripts and 20/20 stress iterations. The macOS sanitizer job replayed
+735 inputs. Both build jobs and both non-threaded precision jobs passed.
+The project had no open GitHub issues or pull requests at review time.
+Findings 001–010 were verified or closed. See [V041](#v041) for the
+remaining packet dump discrepancy.
+
+**Client boundary.** On macOS the optional locality round trip passed with
+both 5.0.4 and 5.2.0 binaries when correction was disabled. Default
+correction in the local 5.2.0 `ralabel` reversed scores on IPv4 UDP rows.
+The Ubuntu distribution's 3.0.8.2 client stopped before rewriting because
+`/usr/argus/local.addrs` was missing. See the [client handoff](client-handoff.md#endpoint-locality-client-release-action).
+No clean client build or final distribution approval was performed.
+
+## V041
+
+**2026-12-23 · Codex · [011](findings.md#argus-520-011) confirmed on `239d2db`**
+
+Rechecked the [V037](#v037) optional raw dump discrepancy with both
+[V040](#v040) builds. Used synthetic Ethernet and Linux cooked v1
+captures. For each link type, use an IPv4 UDP packet, the IPv6 UDP
+packet and the ICMPv6 router solicitation from the first sender in
+the [batch fixture](../../../security-review/regression-tests/test_replay_batches.sh).
+The IPv4 control is an empty UDP datagram from 192.0.2.10 port 12000
+to 192.0.2.77 port 9000. Replay each UDP family alone and the three
+packets in forward and reverse order. Use fresh directories with
+`input.pcap` passed by basename.
+
+```sh
+printf '%s\n' ARGUS_PACKET_CAPTURE_FILE=saved.pcap ARGUS_PACKET_CAPTURE_ON_PROTO=udp > dump.conf
+"$sensor" -X -F dump.conf -H 16 -e 99 -r input.pcap -w - > output.argus
+```
+
+Compare `saved.pcap.input.pcap` by frame bytes and order, repeating with
+the second configuration line omitted. All unfiltered dumps preserved
+the original frames. With UDP selection, both link types saved IPv4 UDP
+alone and omitted IPv6 UDP alone. Mixed Ethernet dumps saved only IPv4
+UDP. Mixed cooked dumps contained either all three frames or only IPv4
+UDP depending on order. Both platforms agreed. Every mixed replay
+produced three FARs and three packets through STOP, with 166 capture
+bytes on Ethernet and 172 on cooked input. Review the per-packet match
+state in `ArgusSllPacket()` and the IPv6 branch in `ArgusProcessPacketHdrs()`.
+No sensor change was made in this review.
+
+## V042
+
+**2026-12-23 · OpenCode · [011](findings.md#argus-520-011) local fix and trial RC on `239d2db`**
+
+Used clean `git archive 239d2db` exports with the working copies of
+`argus/ArgusModeler.c` (`552814a`), `argus/ArgusSource.c` (`35abd4a`)
+and the [batch regression](../../../security-review/regression-tests/test_replay_batches.sh)
+(`ed11c8a`). These are `git hash-object` file IDs. On both platforms,
+setting `ARGUS_BIN` to the unmodified threaded binary failed the new test
+on the single 62-byte Ethernet IPv6 UDP frame: no dump was created.
+
+Repeated [V041](#v041) in both orders. The baseline kept only IPv4 UDP
+on Ethernet and either all three frames or only IPv4 UDP on Linux cooked
+input. With the fix, `ARGUS_PACKET_CAPTURE_ON_PROTO=udp` saved exactly
+the two UDP frames in input order. Omitting the directive saved all three.
+Compared the original link headers, captured and wire lengths, timestamps
+at the dump's precision and every packet byte. All three FARs matched
+the baseline byte for byte. Each stream ended with one STOP and totaled
+three creations, three packets, zero drops and 166 Ethernet or 172 cooked
+bytes.
+
+The regression also checks each family alone, ICMPv6 alone (no UDP dump),
+UDP after IPv6 Destination Options and the original PPP serial and Cisco
+HDLC headers. A separate replay inserted an eight-byte Hop-by-Hop header
+before Destination Options. With the IPv4 and ICMPv6 controls, `ip` kept
+only IPv4, `udp` kept both datagrams and `tcp` kept none on both platforms.
+
+**Builds.** Used `touch .memory`, `CFLAGS="-O2 -g" ./configure` with the
+options below and `make -j4` on macOS arm64 (Apple Clang 21) or `make -j2`
+on Ubuntu 24.04.5 arm64 (GCC 13.3, libpcap 1.10.4). Ran
+`sh security-review/regression-tests/run_all.sh` for nanosecond builds
+and `sh security-review/regression-tests/test_replay_batches.sh` for
+microsecond builds.
+
+| Platform | Threaded | `--without-threads` | `--without-threads --without-nanoseconds` |
+| --- | --- | --- | --- |
+| macOS | 35/35 including 20/20 multi-source SLL stress iterations | 34/34 | Batch passed |
+| Ubuntu | 34/34 | 34/34 | Batch passed |
+
+Used `SKIP_STRESS_TEST=1` except on threaded macOS. The Ubuntu guest
+lacked Clang for the stress build. The macOS [CI sanitizer flags](../../../.github/workflows/ci.yml)
+passed batch, protocol, GRE, PPP/HDLC, PPP/SLIP, ENC/NULL, FDDI, ERF/DAG,
+radiotap, encapsulation and both PRP tests, plus all 735 saved inputs.
+Alignment instrumentation was off and the sensor scripts used
+`ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`.
+
+**Trial packaging.** Repeated the [V009](#v009) distribution procedure
+with the updated release notes (`f5a7b4f`). The same `argus-5.2.0.rc.tar.gz`
+from macOS (SHA-256 `427e5f6c0c90b461ce0999a59b5368949493591f037a829e378f49f824e51d3f`)
+built and installed into fresh staging directories on both platforms.
+Checked both C files, the installed notes and manuals. Each staged sensor
+passed the batch test and produced 1,840 bytes for `babel.pcap`.
+No new live soak, hosted run, independent verification or final artifact
+approval in this check.
+
+## V043
+
+**2026-12-23 · Codex · Independent verification of [011](findings.md#argus-520-011) in `dff2c89`**
+
+Compared clean exports of `239d2db` with copies containing the five
+implementation, regression and release note files committed in
+`dff2c890ff8d643869f032f6a6ad680869d0533d`. Compared the tested files
+against the commit inputs with `cmp`. The source and regression blob
+IDs match [V042](#v042). Reviewed the common libpcap dispatch reset
+and matching at the IPv6 base and extension headers.
+
+Built all six baseline and six patched binaries from scratch on macOS
+arm64 with Apple Clang 21 and Ubuntu arm64 with GCC 13.3. Used
+`touch .memory`, `CFLAGS="-O2 -g" ./configure` and `make` with three
+configurations on each host. Tested threaded nanoseconds, then
+`--without-threads` with and without `--without-nanoseconds`.
+From each patched tree, the first command below failed on the missing
+62-byte Ethernet IPv6 UDP dump in every baseline. The second passed
+on every patched binary.
+
+```sh
+ARGUS_BIN="$baseline/bin/argus" sh security-review/regression-tests/test_replay_batches.sh
+sh security-review/regression-tests/test_replay_batches.sh
+```
+
+**Independent capture comparison.** Generated ten packet sequences
+for each of Ethernet and Linux cooked v1. Use one IPv4 UDP packet
+(`4`), IPv6 UDP directly (`6`), after Destination Options (`d`),
+after Hop-by-Hop and Destination Options (`h`) and an ICMPv6 echo
+control (`i`). Give each UDP variant a separate port. Test each alone,
+then `46i`, `i64`, `4i6idihi4`, `ihidi6i4i` and `h6id46h`, reusing
+the same tuples on repeats. Advance packet timestamps by 6,711 µs.
+
+Replay by basename with `-X -F sensor.conf -e 99 -P 0 -S 60 -M 0 -H 16
+-r source.pcap -w -`. Set `ARGUS_PACKET_CAPTURE_FILE=keep.pcap` and
+repeat with `ARGUS_PACKET_CAPTURE_ON_PROTO` absent, `udp`, `ip` and
+`tcp`. Expect all frames, UDP frames only, IPv4 only and no frames
+respectively. Compare the original link type, timestamps normalized
+to nanoseconds, captured and wire lengths, order and all frame bytes.
+Compare complete serialized FARs to the original binary on the same
+input and sum status and STOP deltas.
+
+Each baseline missed the UDP selection expectation on 16 of 20 inputs.
+All 480 patched replays passed. All 1,248 FAR comparisons matched byte
+for byte. Packet, byte and creation totals reconciled with zero drops
+and one terminal STOP per replay. The threaded macOS suite passed
+35/35 with 20/20 concurrent SLL stress iterations. Threaded Ubuntu
+passed 34/34 with `SKIP_STRESS_TEST=1` because Clang was unavailable.
+This independent check did not repeat the staged installation, the
+full sanitizer corpus or the 24-hour soak.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

@@ -134,6 +134,7 @@ portion of 005.
 seven hosted jobs, including both full suites and the macOS sanitizer
 and corpus job, on the same sensor revision.
 For the earlier `412415a` result and runner retries see [V026](verification.md#v026).
+The published RC `239d2db` passed all seven jobs again in [V040](verification.md#v040).
 
 ## ARGUS-520-006
 
@@ -263,3 +264,34 @@ Flow accounting still uses the SLL payload length. [V037](verification.md#v037)
 verified the original capture, both threading modes, directional counters,
 management totals through STOP and PRP accounting. [V038](verification.md#v038)
 independently confirmed both corrections.
+
+## ARGUS-520-011
+
+**Verified · Optional UDP packet dumps select the wrong frames**
+
+[V037](verification.md#v037) observed missing IPv6 UDP packets in a
+protocol-filtered Linux cooked dump. [V041](verification.md#v041)
+reproduced it on `239d2db` with Ethernet and Linux cooked input on both
+primary platforms. On mixed cooked input the dump could also contain
+a packet outside the requested protocol. Operators using
+`ARGUS_PACKET_CAPTURE_ON_PROTO=udp` cannot rely on these dumps to contain
+all and only the selected packets. The tested flow and management totals
+were unaffected.
+
+**Acceptance** Compare raw packet bytes and order with UDP selection
+enabled and disabled. Exercise IPv4 and IPv6, both mixed orders and a
+non-UDP control on Ethernet and Linux cooked input. Require exactly the
+selected original frames, unchanged flow accounting and one final STOP.
+Repeat on both primary platforms and check threaded and non-threaded
+builds.
+
+**Working tree on `239d2db`** · [V042](verification.md#v042) identifies the
+tested files and local results. `ArgusPcapPacket()` clears the match before
+each link decoder runs. IPv6 matching uses the Next Header fields read
+from the base header and parsed extensions. The [batch regression](../../../security-review/regression-tests/test_replay_batches.sh)
+passed on macOS and Ubuntu in both threading modes.
+
+**Fixed in `dff2c89`** · [V043](verification.md#v043) independently
+reproduced the baseline failure and verified all six patched builds.
+Dump selection preserved the original frame bytes and order, and all
+compared flow records were byte-identical to the baseline.

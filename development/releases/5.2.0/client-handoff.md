@@ -55,6 +55,15 @@ swap IPv4 and IPv6 scores even with `RALABEL_LOCALITY_OVERWRITE=no`.
 With `RA_RECORD_CORRECTION=no` the round trip passes. Reproduce on both
 `ralabel` and `radium` during qualification.
 
+[V040](verification.md#v040) repeated the commands below with the
+published `239d2db` sensor and existing macOS 5.2.0 client binaries
+(SHA-256 prefixes `ef88f3e0670be93b` for `ra`, `849bc11b7d044883` for
+`ralabel`). With default correction, IPv4 UDP from 192.0.2.10 to
+192.0.2.77 changed from `0,1` to `1,0`. The IPv6 row retained `1,0`
+for the on-link sender and assigned receiver in this build. Disabling
+correction preserved the scores. Compare by address and record the
+binary revision when repeating the [locality checks](../../../docs/locality.md).
+
 In [V020](verification.md#v020), numeric `ra` 5.0.4 displayed `4,4` when the
 sensor omitted locality. Check the presence of DSR `0x6a` before treating
 displayed values as sensor measurements.
