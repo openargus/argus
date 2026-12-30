@@ -471,7 +471,7 @@ ArgusFreeSflowExporter(struct ArgusSourceStruct *src)
 
    if (src->ArgusInputFilter != NULL)
       free(src->ArgusInputFilter);
-   ArgusFreeLocalAddresses(&src->ArgusLocalAddresses);
+   ArgusReleaseLocalInventory(&src->ArgusLocalInventory);
    if (src->ArgusDeviceList != NULL)
       ArgusDeleteList(src->ArgusDeviceList, ARGUS_DEVICE_LIST);
 

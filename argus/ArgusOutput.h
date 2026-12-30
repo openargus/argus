@@ -151,6 +151,7 @@ struct ArgusOutputStruct {
    struct timeval ArgusMarInfTime;
    struct timeval ArgusLastMarInfUpdateTime;
    struct timeval ArgusMarInfReportInterval;
+   int ArgusMarInfTransitions;
 };
 
 struct ArgusWfileStruct {
@@ -184,7 +185,6 @@ void ArgusInitClientProcess(struct ArgusClientData *, struct ArgusWfileStruct *)
 
 struct ArgusRecordStruct *ArgusGenerateSupplementalMarRecord (struct ArgusOutputStruct *, unsigned char);
 
-int ArgusOutputMarInfTime(struct ArgusOutputStruct *);
 
 struct timeval *getArgusMarReportInterval(struct ArgusOutputStruct *);
 void setArgusMarReportInterval(struct ArgusOutputStruct *, char *);

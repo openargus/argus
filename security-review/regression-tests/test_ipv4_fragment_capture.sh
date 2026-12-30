@@ -59,6 +59,9 @@ def replay(packets, limit=128, extra=(), timestamps=None, raw=False):
                         record['invalid'] = struct.unpack_from('!HH', p.stdout, at + 4 * size - 4)
                 elif dsr == 0x10 and qual == 6:
                     record['pkts'] = struct.unpack_from('!H', p.stdout, at + 4)[0]
+                elif dsr == 0x6a:
+                    assert qual == 3 and size == 3
+                    record['locality'] = tuple(p.stdout[at+6:at+8])
                 at += 4 * size
             records.append(record)
         pos = end
@@ -79,6 +82,16 @@ for packets in ([first, last], [last, first]):
     assert one(packets, limit=41)['src'] == data[:41]
     assert one(packets, limit=0)['src'] == b''
     assert one(packets, raw=True)['src'] == data
+
+# Packet/fragment tracking stays on without locality and without payload capture.
+with tempfile.NamedTemporaryFile(mode='w') as config:
+    config.write('ARGUS_GENERATE_LOCALITY=yes\nARGUS_INTERFACE_ADDRESS=-,192.0.2.1/32\n')
+    config.flush()
+    for packets in ([first, last], [last, first]):
+        off = one(packets, limit=0)
+        on = one(packets, limit=0, extra=('-F', config.name))
+        assert on.pop('locality') == (0, 2) and on == off
+        assert off['pkts'] == 2 and off['attr'] & 0x10
 
 # A hole on the wire and a snaplen hole both leave only a captured prefix.
 for packets, prefix in (([first, frame(48, data[40:])], 32),

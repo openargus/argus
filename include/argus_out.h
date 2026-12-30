@@ -1003,6 +1003,8 @@ struct ArgusMarInterfaceStruct {
    struct ArgusAddressStruct *addr;
 };
 
+/* Legacy in-memory declaration. For the v5 interface MAR wire body,
+ * see argus_interface_mar.h. */
 struct ArgusMarInfStruct {
    unsigned int status;
    struct ArgusAddrStruct srcid;
@@ -1145,7 +1147,7 @@ struct ArgusRecordStruct {
    float pcr, sploss, dploss;
    long long offset;
 
-   struct ArgusNetspatialStruct local; /* calculated at report time */
+   struct ArgusNetspatialStruct local; /* interval scores in reported direction */
    struct ArgusCanonRecord canon;
 };
 

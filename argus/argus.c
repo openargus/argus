@@ -1194,7 +1194,7 @@ getArguspidflag ()
    return (pidflag);
 }
 
-#define ARGUS_RCITEMS				75
+#define ARGUS_RCITEMS				76
 
 #define ARGUS_MONITOR_ID			0
 #define ARGUS_MONITOR_ID_INCLUDE_INF		1
@@ -1271,6 +1271,7 @@ getArguspidflag ()
 #define ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER  72
 #define ARGUS_GENERATE_LOCALITY                 73
 #define ARGUS_INTERFACE_ADDRESS                 74
+#define ARGUS_MAR_INTERFACE_REPORTING           75
 
 char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_MONITOR_ID=",
@@ -1347,7 +1348,8 @@ char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_FLOW_CACHE_MAX_FLOWS=",
    "ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER=",
    "ARGUS_GENERATE_LOCALITY=",
-   "ARGUS_INTERFACE_ADDRESS="
+   "ARGUS_INTERFACE_ADDRESS=",
+   "ARGUS_MAR_INTERFACE_REPORTING="
 };
 
 
@@ -1700,6 +1702,12 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
 
                         case ARGUS_MAR_INTERFACE_INTERVAL:
                            setArgusMarInfReportInterval (ArgusOutputTask, optarg);
+                           break;
+
+                        case ARGUS_MAR_INTERFACE_REPORTING:
+                           if (strcasecmp(optarg, "yes") && strcasecmp(optarg, "no"))
+                              ArgusLog(LOG_ERR, "%s:%d: ARGUS_MAR_INTERFACE_REPORTING requires yes or no", file, linenum);
+                           ArgusOutputTask->ArgusMarInfTransitions = !strcasecmp(optarg, "yes");
                            break;
 
                         case ARGUS_CAPTURE_DATA_LEN:
@@ -2271,6 +2279,7 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
    setArgusFarReportInterval (model, ARGUS_FARSTATUSTIMER);
    setArgusMarReportInterval (ArgusOutputTask, ARGUS_MARSTATUSTIMER);
    setArgusMarInfReportInterval(ArgusOutputTask, ARGUS_MARINTERFACETIMER);
+   ArgusOutputTask->ArgusMarInfTransitions = 0;
    setArgusUserDataLen (model, 0);
    setArgusSnapLen (ArgusSourceTask, ARGUS_MINSNAPLEN);
    setArgusResponseStatus (model, 0);

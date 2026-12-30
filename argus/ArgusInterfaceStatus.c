@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "ArgusInterfaceStatus.h"
+#include "../include/argus_interface_mar.h"
 
 #if defined(__APPLE__)
 #include <sys/sys_domain.h>
@@ -34,6 +35,7 @@
 struct ArgusHostInterface {
    pcap_if_t device;
    unsigned int index;
+   unsigned int mtu;
 };
 
 void
@@ -68,6 +70,16 @@ argus_interface_index(const pcap_if_t *device)
 #endif
 }
 
+unsigned int
+argus_interface_mtu(const pcap_if_t *device)
+{
+#ifdef CYGWIN
+   return 0;
+#else
+   return ((const struct ArgusHostInterface *)device)->mtu;
+#endif
+}
+
 int
 argus_findalldevs(struct ArgusInterfaceList *list, char *errbuf)
 {
@@ -84,15 +96,11 @@ argus_findalldevs(struct ArgusInterfaceList *list, char *errbuf)
    return -1;
 #else
    pcap_if_t **tail = &list->devices;
-#if defined(__APPLE__) && defined(PCAP_IF_CONNECTION_STATUS)
    int mediafd = -1;
-#endif
    if (!(list->names = if_nameindex()) || getifaddrs(&list->addresses) < 0)
       goto fail;
 
-#if defined(__APPLE__) && defined(PCAP_IF_CONNECTION_STATUS)
    mediafd = socket(AF_INET, SOCK_DGRAM, 0);
-#endif
    for (struct if_nameindex *n = list->names; n->if_name; n++) {
       struct ArgusHostInterface *entry = calloc(1, sizeof(*entry));
       unsigned int flags = 0;
@@ -102,6 +110,12 @@ argus_findalldevs(struct ArgusInterfaceList *list, char *errbuf)
       *tail = dev;
       tail = &dev->next;
       dev->name = n->if_name;
+#ifdef SIOCGIFMTU
+      struct ifreq mtu = {0};
+      snprintf(mtu.ifr_name, sizeof(mtu.ifr_name), "%s", dev->name);
+      if (mediafd >= 0 && ioctl(mediafd, SIOCGIFMTU, &mtu) == 0)
+         entry->mtu = mtu.ifr_mtu;
+#endif
       pcap_addr_t **addr_tail = &dev->addresses;
       for (struct ifaddrs *a = list->addresses; a; a = a->ifa_next) {
          if (!a->ifa_name) continue;
@@ -143,15 +157,11 @@ argus_findalldevs(struct ArgusInterfaceList *list, char *errbuf)
 #endif
 #endif
    }
-#if defined(__APPLE__) && defined(PCAP_IF_CONNECTION_STATUS)
    if (mediafd >= 0) close(mediafd);
-#endif
    return 0;
 fail:
    snprintf(errbuf, PCAP_ERRBUF_SIZE, "interface inventory: %s", strerror(errno));
-#if defined(__APPLE__) && defined(PCAP_IF_CONNECTION_STATUS)
    if (mediafd >= 0) close(mediafd);
-#endif
    argus_freealldevs(list);
    return -1;
 #endif
@@ -189,7 +199,7 @@ fail: {
 }
 
 int
-ArgusReadInterfaceChanges(int fd, void (*removed)(void *, unsigned int, const char *), void *context)
+ArgusReadInterfaceChanges(int fd, void (*edge)(void *, unsigned int, const char *, int), void *context)
 {
 #if defined(__APPLE__) || defined(__linux__)
    int changed = 0;
@@ -206,17 +216,17 @@ ArgusReadInterfaceChanges(int fd, void (*removed)(void *, unsigned int, const ch
       ssize_t len = recvmsg(fd, &msg, 0);
       if (len < 0) {
          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-         if (errno == ENOBUFS) return 1;
+         if (errno == ENOBUFS) return 2;
          return -1;
       }
       if (!len) { errno = EIO; return -1; }
 #if defined(__linux__)
       if (sender.nl_pid != 0) continue;
 #endif
-      if (msg.msg_flags & MSG_TRUNC) { changed = 1; continue; }
+      if (msg.msg_flags & MSG_TRUNC) return 2;
 #if defined(__APPLE__)
       struct kern_event_msg *event = (void *)buffer;
-      if ((size_t)len < KEV_MSG_HEADER_SIZE || event->total_size != (size_t)len) return 1;
+      if ((size_t)len < KEV_MSG_HEADER_SIZE || event->total_size != (size_t)len) return 2;
       if (event->kev_subclass == KEV_INET_SUBCLASS) {
          switch (event->event_code) {
          case KEV_INET_NEW_ADDR: case KEV_INET_CHANGED_ADDR: case KEV_INET_ADDR_DELETED:
@@ -231,16 +241,17 @@ ArgusReadInterfaceChanges(int fd, void (*removed)(void *, unsigned int, const ch
          }
       } else if (event->kev_subclass == KEV_DL_SUBCLASS) {
          switch (event->event_code) {
-          case KEV_DL_IF_DETACHING:
+         case KEV_DL_IF_DETACHING:
+         case KEV_DL_LINK_ON: case KEV_DL_LINK_OFF:
             if ((size_t)len >= KEV_MSG_HEADER_SIZE + sizeof(struct net_event_data)) {
                struct net_event_data *d = (void *)event->event_data;
                char name[IFNAMSIZ];
                if (snprintf(name, sizeof(name), "%.*s%u", IFNAMSIZ, d->if_name, d->if_unit) < (int)sizeof(name))
-                  removed(context, 0, name);
+                  edge(context, 0, name, event->event_code == KEV_DL_IF_DETACHING ? -1 :
+                       event->event_code == KEV_DL_LINK_ON ? ARGUS_IF_LINK_UP : ARGUS_IF_LINK_DOWN);
             }
             /* fall through */
-          case KEV_DL_IF_ATTACHED: case KEV_DL_IF_DETACHED:
-         case KEV_DL_LINK_ON: case KEV_DL_LINK_OFF: case KEV_DL_SIFFLAGS:
+         case KEV_DL_IF_ATTACHED: case KEV_DL_IF_DETACHED: case KEV_DL_SIFFLAGS:
          case KEV_DL_SIFMTU: case KEV_DL_SIFMEDIA: case KEV_DL_LINK_ADDRESS_CHANGED:
             changed = 1;
          }
@@ -253,15 +264,31 @@ ArgusReadInterfaceChanges(int fd, void (*removed)(void *, unsigned int, const ch
          case RTM_DELLINK:
             if (h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifinfomsg))) {
                struct ifinfomsg *link = NLMSG_DATA(h);
-               removed(context, link->ifi_index, NULL);
+               edge(context, link->ifi_index, NULL, -1);
             }
-            /* fall through */
-         case RTM_NEWLINK: case RTM_NEWADDR: case RTM_DELADDR:
-         case NLMSG_OVERRUN: case NLMSG_ERROR:
             changed = 1;
+            break;
+         case RTM_NEWLINK: {
+            if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return 2;
+            struct ifinfomsg *link = NLMSG_DATA(h);
+            int carrier = link->ifi_flags & IFF_UP ? !!(link->ifi_flags & IFF_LOWER_UP) : -1;
+            int bytes = IFLA_PAYLOAD(h);
+            for (struct rtattr *a = IFLA_RTA(link); RTA_OK(a, bytes); a = RTA_NEXT(a, bytes)) {
+               if (a->rta_type == IFLA_CARRIER && RTA_PAYLOAD(a) == 1)
+                  carrier = *(const unsigned char *)RTA_DATA(a) != 0;
+            }
+            if (carrier >= 0) edge(context, link->ifi_index, NULL, carrier ? ARGUS_IF_LINK_UP : ARGUS_IF_LINK_DOWN);
+            changed = 1;
+            break;
+         }
+         case RTM_NEWADDR: case RTM_DELADDR:
+            changed = 1;
+            break;
+         case NLMSG_OVERRUN: case NLMSG_ERROR:
+            return 2;
          }
       }
-      if (left) changed = 1;
+      if (left) return 2;
 #endif
    }
    return changed;

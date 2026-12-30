@@ -93,7 +93,6 @@ struct ArgusRecord {
    struct ArgusRecordHeader hdr;
    union {
       struct ArgusMarStruct    mar;    // ARGUS_MAR
-      struct ArgusMarInfStruct inf;    // ARGUS_MAR_INTERFACE
       struct ArgusMarSupStruct sup;    // ARGUS_MAR_SUPPLEMENTAL
       struct ArgusFarStruct    far;    // ARGUS_FAR
       struct ArgusEventStruct  event;  // ARGUS_EVENT
@@ -101,9 +100,65 @@ struct ArgusRecord {
 };
 ```
 
-Which member of `ar_un` is valid is determined entirely by `hdr.type`. This union pattern (fixed header +
+Which member of `ar_un` is valid is determined by `hdr.type`. For a v5 MAR also
+check `hdr.cause` before interpreting the body (see interface observations below). This union pattern (fixed header +
 type-discriminated union) repeats at every level of the format, and is the single most important thing to
 understand about this codebase's data model.
+
+### Interface observations
+
+A v5 MAR (`type=0x85`, `cause=0xa0`) records one monitored interface at a wall-clock
+observation time. It consists of the **four-byte Argus record header**, a 156-byte
+`ArgusInterfaceMarV2` body, and the addresses in this part. START,
+ordinary STATUS and STOP retain their 128-byte layout. A stream still begins with START.
+
+| Wire byte offset | Contents (multibyte integers are big-endian) |
+|---:|---|
+| 0–3 | v5 type, cause, 16-bit total length in 32-bit words |
+| 4–19 | MAR status (`ARGUS_IDIS_*`, optionally `ARGUS_ID_INC_INF`), v5 cookie, two reserved words |
+| 20–39 | Interface sequence, `startime`, `now`. Both times contain the same observation seconds and microseconds, in the ordinary MAR slots. |
+| 40–43 | Sensor major/minor version and two reserved bytes |
+| 44–107 | NUL-terminated OS interface name (64 bytes, including padding); this body has no ordinary MAR counters |
+| 108–127 | Standard 16-byte MAR sensor ID and one reserved word; integer, IPv4 and string IDs use the first four bytes |
+| 128–131 | Interface body version (`2`), observation reason, interface flags, carrier state |
+| 132–147 | Kernel interface index, MTU, sensor run start seconds and microseconds |
+| 148–159 | Total address count, first address offset in this part, four-byte capture interface ID (`inf`) |
+| 160 onward | 0–16 `ArgusInterfaceAddressV1` entries, 24 bytes each |
+
+An empty observation is **160 bytes**, one with three addresses is **232 bytes**,
+and a full part is 544 bytes. The sequence is independent of flow and ordinary
+STATUS sequences. The source ID, both observation times and `inf` occupy their
+v1 interface MAR offsets. Both supported bodies have their version at byte 128:
+`1` for the prefixed layout and `2` for the layout above. This number versions
+only the interface body. Skip unknown bodies using the outer word count.
+
+The record identifies the sensor run by its start time and the interface by
+its full OS name, kernel index and four-byte flow interface ID. The reason is
+initial, inventory change, periodic, removal, resynchronization or an ordered
+carrier notification. Presence, kernel administrative/running flags, media link
+(unknown/down/up), capture-handle open and MTU are distinct observations. None
+proves Wi-Fi association or packet delivery. A carrier edge is stamped when the
+sensor observes the notification. The final up in a notification batch includes
+the refreshed assignments when the same interface is present and the inventory
+does not contradict the edge. Earlier edges carry the last known configuration.
+Timestamped inventory differences do not date a transition inside a missed interval.
+
+On a live capture model, each observation occupies one position in the modeler's
+`ArgusStatusQueue`, ordered with pending FAR reporting intervals by start time.
+The normal `ARGUS_FLOW_STATUS_INTERVAL` makes the marker due. A flow that started
+before a down/up pair can report before both markers even if its last packet came
+after the up. Its interval and counters are unchanged. Multipart snapshots use
+one queue entry. Each independent model has its own queue; members of a capture
+group share one. The merged stream does not impose a global timestamp order
+across models or retroactively reorder reports already sent. Interfaces with no
+capture model publish directly. Ordinary sensor STATUS records keep their own clock.
+
+Addresses carry family (1 link-layer, 4 IPv4, 6 IPv6), byte length, prefix (255
+if unavailable), scope ID and network-order address bytes. A completed inventory
+**replaces** the prior address set, including when empty. Above 16 entries, group
+parts by sensor, run, interface and sequence; wait for all entries from offset 0
+through `address_total` before replacing the set. Old v5 readers can reject or
+misinterpret these records. Enable them only with a qualified archive path.
 
 ---
 
@@ -307,7 +362,8 @@ document for why the split exists.
 
 The sensor's locality DSR is 12 bytes: `6a 00 03 03`, a zero 16-bit `status`,
 one byte each for `sloc` and `dloc`, and zero 16-bit `sorg` and `dorg`. Both
-qualifier bits are present even for a zero score. Scores apply to the reported
+qualifier bits are present even for a zero score. Packet-derived scores use the
+assignments known on the first observed packet of each report. Scores apply to the reported
 endpoints after resolving a reversed flow key, like directional counters.
 For example `6a 00 03 03 00 00 00 01 00 00 00 00` means interface source,
 on-subnet destination. See [endpoint locality](configuration.md#endpoint-locality).

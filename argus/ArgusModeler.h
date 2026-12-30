@@ -37,7 +37,7 @@
 #define ARGUS_MODELER_CLONE	0x40000
 
 #define ARGUS_MARSTATUSTIMER	"60"
-#define ARGUS_MARINTERFACETIMER	"60"
+#define ARGUS_MARINTERFACETIMER	"0"
 #define ARGUS_FARSTATUSTIMER	"5"
 
 #define ARGUS_INITIMEOUT	5
@@ -505,7 +505,7 @@ struct ArgusFlowStruct {
    struct ArgusQueueHeader qhdr;
    struct ArgusHashTableHeader htblbuf;
    unsigned int state, status, dsrindex;
-   unsigned int ArgusEncaps;
+   unsigned short sipid, dipid;
 
    struct ArgusDSRHeader *dsrs[ARGUSMAXDSRTYPE];
    struct ArgusQueueStruct frag;
@@ -515,7 +515,7 @@ struct ArgusFlowStruct {
    unsigned short trans, timeout;
    unsigned short userlen;
    signed char srcint, dstint;
-   unsigned short sipid, dipid;
+   struct ArgusLocalityObservation *locality; /* optional, current report only */
 
 
    struct ArgusTimeStat stime, dtime;
@@ -531,6 +531,9 @@ void ArgusFreeFragmentCapture(struct ArgusFlowStruct *);
 struct ArgusFlowCacheStats ArgusGetFlowCacheStats(void);
 struct ArgusFlowStruct *ArgusAllocFlow(int);
 void ArgusQueueOutput(struct ArgusListStruct *, struct ArgusRecordStruct *);
+/* Discriminator in ArgusQueueHeader.status; ordinary live flows have zero. */
+#define ARGUS_QUEUE_INTERFACE_MAR 1
+void ArgusFinishInterfaceMarker(struct ArgusQueueHeader *, struct ArgusListStruct *);
 
 #define MAX_PORT_ALG_TYPES	4
 struct ArgusTransportRoutines {

@@ -364,6 +364,7 @@ ArgusHtoN (struct ArgusRecord *argus)
 
    switch (argus->hdr.type & 0xF0) {
       case ARGUS_MAR: {
+         if ((hdr->cause & 0xf0) == ARGUS_MAR_INTERFACE) break; /* body is already in wire order */
          switch (argus->argus_mar.status & (ARGUS_IDIS_STRING | ARGUS_IDIS_INT | ARGUS_IDIS_IPV4)) {
             case ARGUS_IDIS_STRING: 
             case ARGUS_IDIS_IPV6:

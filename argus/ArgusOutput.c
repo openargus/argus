@@ -75,7 +75,6 @@ struct timeval *getArgusMarReportInterval(struct ArgusOutputStruct *);
 void setArgusMarReportInterval(struct ArgusOutputStruct *, char *);
 
 struct ArgusRecord *ArgusGenerateInitialMar (struct ArgusOutputStruct *);
-struct ArgusRecordStruct *ArgusGenerateMarInterfaceRecord (struct ArgusOutputStruct *, unsigned char);
 static struct ArgusRecordStruct *ArgusGenerateStatusMarRecord(struct ArgusOutputStruct *, unsigned char);
 
 int RaDiffTime (struct timeval *, struct timeval *, struct timeval *);
@@ -553,11 +552,14 @@ ArgusOutputStatusTime(struct ArgusOutputStruct *output)
 
 
 int
-ArgusOutputMarInfTime(struct ArgusOutputStruct *output)
+ArgusInterfaceMarDue(void)
 {
-   /* Per-interface MAR generation is reserved. It must not change the
-    * process-wide status deadline. */
-   return 0;
+   struct ArgusOutputStruct *output = ArgusOutputTask;
+   if (!output->ArgusMarInfReportInterval.tv_sec && !output->ArgusMarInfReportInterval.tv_usec) return 0;
+   struct timeval now = ArgusReportClock();
+   if (ArgusTimeDiff(&output->ArgusMarInfTime, &now) < 0) return 0;
+   output->ArgusMarInfTime = ArgusNextReport(now, output->ArgusMarInfReportInterval);
+   return 1;
 }
 
 
@@ -752,32 +754,6 @@ ArgusOutputProcess(void *arg)
                ArgusFreeListRecord (rec);
             }
          }
-
-         if (ArgusOutputMarInfTime(output)) {
-            if ((rec = ArgusGenerateMarInterfaceRecord(output, ARGUS_STATUS)) != NULL) {
-               if (output->ArgusClients) {
-#if defined(ARGUS_THREADS)
-                  pthread_mutex_lock(&output->ArgusClients->lock);
-#endif
-                  if (output->ArgusClients->count) {
-                     struct ArgusClientData *client = (void *)output->ArgusClients->start;
-                     do {
-                        if ((client->fd != -1) && (client->sock != NULL) && client->ArgusClientStart) {
-                           if (ArgusWriteSocket (output, client, rec) < 0) {
-                              ArgusDeleteSocket(output, client);
-                           }
-                        }
-                        client = (void *) client->qhdr.nxt;
-                     } while (client != (void *)output->ArgusClients->start);
-                  }
-#if defined(ARGUS_THREADS)
-                  pthread_mutex_unlock(&output->ArgusClients->lock);
-#endif
-               }
-               ArgusFreeListRecord (rec);
-            }
-         }
-
 
          if (output->ArgusOutputList && have_input) {
             int done = 0;
@@ -1678,111 +1654,6 @@ ArgusGenerateSupplementalMarRecord (struct ArgusOutputStruct *output, unsigned c
 
 #ifdef ARGUSDEBUG
    ArgusDebug (4, "ArgusGenerateSupplementalMarRecord(%p, %d) returning 0x%x", output, status, retn);
-#endif
-
-   return (retn);
-}
-
-
-// The mar interface record is designed to provide the hardware and internet addresses assigned
-// to the monitored interfaces on this node.  
-//
-// Minimally it should provide the argusid, the inf, the interface type, hardware address and
-// the configured internet addresses.
-//
-// such as extending the descriptions of the sensors, their inputs, providing interfaces, 
-// names, interface types, extended argus identifiers (> 4 bytes), and stats, if appropriate,
-//
-/*
-struct ArgusIPv4Addr {
-   unsigned int addr, mask;
-};
-
-struct ArgusIPv6Addr {
-   unsigned int addr[4];
-   unsigned int prefixlen;
-};
-
-struct ArgusAddressStruct {
-   unsigned char type, length;
-   unsigned short status;
-
-   union {
-      struct ArgusHAddr    l2addr;
-      struct ArgusIPv4Addr ipv4;
-      struct ArgusIPv6Addr ipv6;
-   } addr;
-};
-
-
-struct ArgusMarInterfaceStruct {
-   unsigned char type, length;
-   unsigned short status;
-
-   unsigned char inf[4];
-   short mtu;
-   struct ArgusAddressStruct addr[];
-};
-
-struct ArgusMarInfStruct {
-   unsigned int status;
-   struct ArgusAddrStruct srcid;
-
-   struct ArgusMarInterfaceStruct inf[];
-};
-*/
-
-struct ArgusRecordStruct *
-ArgusGenerateMarInterfaceRecord (struct ArgusOutputStruct *output, unsigned char status)
-{
-   struct ArgusRecordStruct *retn = NULL;
-   struct ArgusRecord *rec = NULL;
-
-   while ((retn = (struct ArgusRecordStruct *) ArgusMallocListRecord (sizeof(*retn))) == NULL) {
-      if (output && output->ArgusInputList) {
-         if ((retn = (struct ArgusRecordStruct *) ArgusPopFrontList(output->ArgusInputList, ARGUS_LOCK)) != NULL) {
-            ArgusFreeListRecord (retn);
-         } else
-            break;
-      } else
-         break;
-   }
-
-   if (retn) {
-      struct ArgusAddrStruct asbuf, *asptr = &asbuf;
-      struct timeval now;
-
-      memset(retn, 0, sizeof(*retn));
-      
-      retn->hdr.type    = ARGUS_MAR | ARGUS_VERSION;
-      retn->hdr.cause   = ARGUS_MAR_INTERFACE;
-      retn->hdr.len     = (sizeof(struct ArgusMarInfStruct)/4) + 1;  // have size for one interface, and add as you go
-
-      rec = (struct ArgusRecord *) &retn->canon;
-      rec->hdr = retn->hdr;
-
-      if (getArgusID(ArgusSourceTask, asptr))
-        bcopy (&asptr->a_un.value, &rec->argus_inf.srcid, sizeof(rec->argus_inf.srcid));
-
-      switch (getArgusIDType(ArgusSourceTask)) {
-         case ARGUS_TYPE_STRING: rec->argus_inf.status |= ARGUS_IDIS_STRING; break;
-         case ARGUS_TYPE_INT:    rec->argus_inf.status |= ARGUS_IDIS_INT; break;
-         case ARGUS_TYPE_IPV4:   rec->argus_inf.status |= ARGUS_IDIS_IPV4; break;
-         case ARGUS_TYPE_IPV6:   rec->argus_inf.status |= ARGUS_IDIS_IPV6; break;
-         case ARGUS_TYPE_UUID:   rec->argus_inf.status |= ARGUS_IDIS_UUID; break;
-      }
-
-      gettimeofday (&now, 0L);
-
-      rec->argus_inf.startime.tv_sec  = output->ArgusLastMarUpdateTime.tv_sec;
-      rec->argus_inf.startime.tv_usec = output->ArgusLastMarUpdateTime.tv_usec;
-
-      rec->argus_inf.now.tv_sec  = now.tv_sec;
-      rec->argus_inf.now.tv_usec = now.tv_usec;
-   }
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (4, "ArgusGenerateMarInterfaceRecord(%p, %d) returning 0x%x", output, status, retn);
 #endif
 
    return (retn);

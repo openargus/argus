@@ -171,8 +171,8 @@ ArgusDeleteList (struct ArgusListStruct *list, int type)
              case ARGUS_DEVICE_LIST: {
                 struct ArgusDeviceStruct *device = (struct ArgusDeviceStruct *) retn;
 
-                if (device->inf != NULL)
-                   ArgusFree(device->inf);
+                if (device->published != NULL)
+                   ArgusFree(device->published);
 
                 if (device->list != NULL)
                    ArgusDeleteList(device->list, ARGUS_DEVICE_LIST);
@@ -403,8 +403,12 @@ ArgusDeleteQueue (struct ArgusQueueStruct *queue)
       if (queue->count > 0) 
          ArgusDebug (1, "ArgusDeleteQueue (%p) contains %d items\n", queue, queue->count);
 #endif
-      while ((obj = ArgusPopQueue(queue, ARGUS_NOLOCK)))
-         ArgusFree(obj);
+      while ((obj = ArgusPopQueue(queue, ARGUS_NOLOCK))) {
+         if (obj->status == ARGUS_QUEUE_INTERFACE_MAR)
+            ArgusFinishInterfaceMarker(obj, NULL);
+         else
+            ArgusFree(obj);
+      }
 
       if (queue->array != NULL) {
          ArgusFree(queue->array);
@@ -447,7 +451,29 @@ ArgusPushQueue(struct ArgusQueueStruct *queue, struct ArgusQueueHeader *obj, int
    if (type == ARGUS_LOCK)
       pthread_mutex_lock(&queue->lock); 
 #endif
-   if ((ArgusAddToQueue (queue, obj, ARGUS_NOLOCK)) > 0) {
+   if (queue->report_clock) {
+      /* Newest at start, oldest at end. In-order insertion is O(1).
+       * An asynchronous observation or buffered packet can arrive late. */
+      if (obj->queue) ArgusLog(LOG_ERR, "%s: entry is already queued", __func__);
+      if (obj->status != ARGUS_QUEUE_INTERFACE_MAR) obj->qtime = *queue->report_clock;
+      struct ArgusQueueHeader *before = queue->start;
+      if (before) {
+         while (timercmp(&before->qtime, &obj->qtime, >)) {
+            before = before->nxt;
+            if (before == queue->start) break;
+         }
+         obj->nxt = before;
+         obj->prv = before->prv;
+         before->prv->nxt = obj;
+         before->prv = obj;
+         if (!timercmp(&queue->start->qtime, &obj->qtime, >)) queue->start = obj;
+      } else {
+         queue->start = obj->nxt = obj->prv = obj;
+      }
+      obj->queue = queue;
+      queue->count++;
+      queue->end = queue->start->prv;
+   } else if ((ArgusAddToQueue (queue, obj, ARGUS_NOLOCK)) > 0) {
       queue->start = queue->start->prv;
       queue->end   = queue->start->prv;
    }
@@ -674,7 +700,10 @@ ArgusProcessQueue(struct ArgusModelerStruct *model, struct ArgusQueueStruct *que
          ArgusDebug (3, "ArgusProcessQueue (%p, %d) Shuting Down with %d records\n", queue, status, queue->count);
 #endif
          while (queue->count) {
-            if ((obj = (struct ArgusFlowStruct *) ArgusPopBackQueue(queue, ARGUS_LOCK)) != NULL) {
+            struct ArgusQueueHeader *entry = ArgusPopBackQueue(queue, ARGUS_LOCK);
+            if (entry && entry->status == ARGUS_QUEUE_INTERFACE_MAR) {
+               ArgusFinishInterfaceMarker(entry, model->ArgusOutputList);
+            } else if ((obj = (struct ArgusFlowStruct *)entry) != NULL) {
                if (!(obj->status & ARGUS_RECORD_WRITTEN)) 
                   ArgusSendFlowRecord(model, obj, status);
                ArgusDeleteObject (obj);
@@ -760,6 +789,8 @@ ArgusDeleteObject(struct ArgusFlowStruct *obj)
 
       if (obj->frag_capture)
          ArgusFreeFragmentCapture(obj);
+      if (obj->locality)
+         ArgusClearFlowLocality(obj);
 
       if ((net = (struct ArgusNetworkStruct *) obj->dsrs[ARGUS_FRAG_INDEX]) != NULL) {
          if (net->hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG) {
@@ -1281,6 +1312,8 @@ ArgusZeroRecord (struct ArgusFlowStruct *flow)
 
    flow->status &= ~ARGUS_RECORD_WRITTEN;
    flow->status &= ~0xF0;
+   if (flow->locality)
+      ArgusClearFlowLocality(flow);
 
    for (i = 0; i < ARGUSMAXDSRTYPE; i++) {
       if (flow->dsrs[i] != NULL) {
@@ -2383,6 +2416,7 @@ RaGetFloatDuration (struct ArgusRecordStruct *argus)
    int sec = 0, usec = 0;
 
    if (argus->hdr.type & ARGUS_MAR) {
+      if ((argus->hdr.cause & 0xf0) == ARGUS_MAR_INTERFACE) return 0;
       struct ArgusRecord *rec = (struct ArgusRecord *) &argus->canon;
 
       sec  = rec->argus_mar.now.tv_sec  - rec->argus_mar.startime.tv_sec;
