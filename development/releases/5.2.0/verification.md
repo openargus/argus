@@ -1937,6 +1937,7 @@ rerun of the assessment.
 | macOS arm64, `--without-threads --with-sasl` | **36/36**, `SKIP_STRESS_TEST=1`. Nonblocking logins progressed on the inline output path. |
 | Debian 12 arm64, GCC 12, `--with-sasl`, threaded nanoseconds, TCP wrappers available | Clean source archive: `test_service_startup.sh` as root, then **36/36** as `nobody` with stress skipped. An initial minimal image passed 35/36: `getprotobyname("udp")` requires the system protocol database. Installing Debian's `netbase` in the test image provided UDP 17; the unchanged candidate passed. |
 | Debian 12 arm64, `--without-threads --without-nanoseconds --with-sasl` | Startup, SASL, fragment capture, capture wire records, NetFlow datagrams and sFlow exporter registry scripts **6/6**. |
+| Debian 13 s390x (emulated big-endian), GCC 14.2, `--without-threads` | Built from `git archive 54b0709`. `test_capture_wire_records.sh` and `test_ipv4_fragment_capture.sh` passed, including both IS-IS LSP sequence/checksum checks, subsequent DSR boundaries and interleaved IPv4/IPv6 fragment summaries. |
 | macOS arm64, threaded ASan/UBSan | `test_capture_wire_records.sh`, `test_protocol_read_bounds.sh`, `test_ipv4_fragment_capture.sh`, `test_netflow_datagram_bounds.sh` and `test_sflow_exporter_registry.sh` passed. `sh security-review/fuzz/build.sh plain` and replay of all **735** files under `corpus`, `crashes` and `regression-corpus` passed. Alignment sanitizer excluded in both builds. |
 
 **Input, wire format and accounting (#1–3, 5–9, 11, 18–21, 23).**
@@ -1960,7 +1961,10 @@ through STOP: three input packets, 546 bytes, four flows, five records. In
 separate `-D 4` replays with zero, one and eight sampled identities at default
 table size, the main table used 16,777,216 buckets and each exporter used
 65,536. Peak RSS was 9,289,728 / 18,448,384 / 82,329,600 bytes; bucket bytes
-alone do not describe exporter cost. Host firewalls remain responsible for
+alone do not describe exporter cost. With `ARGUS_GENERATE_HASH_METRICS=yes`,
+the `raw` fixture's IPv6 hash was `365150254` for both `-H 65536` and `-H 131072`;
+its exported indices were `54769` and `117519`, respectively, while each exporter
+table stayed at 65,536 buckets. Host firewalls remain responsible for
 sender access policy per the [maintainer decision](findings.md#argus-520-012).
 
 **Startup and listeners (#10, 12, 13, 15, 16, 22).** Debian's root service
@@ -1997,8 +2001,8 @@ set the destination AS in their data records to `4200000017` through
 configured threshold bounds admission, not total RSS; workers, an output batch
 and individual destinations hold separate allocations.
 
-These arm64 builds do not establish big-endian interoperability. No new
-long-duration soak, hosted CI run, artifact qualification or independent
+Big-endian coverage is limited to the two wire and fragment scripts above.
+No new long-duration soak, hosted CI run, artifact qualification or independent
 sign-off is claimed on this branch.
 
 ## Planned checks
