@@ -214,6 +214,8 @@ The default is to not support remote access.
 Setting the value to zero (0) will forceably turn off the
 facility. A positive port with no \fB-B\fP address listens only on
 IPv6 and IPv4 loopback (::1 and 127.0.0.1).
+A value of -1 listens on /var/run/argus/argus.sock inside the runtime root.
+See argus.conf(5) for directory ownership and startup requirements.
 .TP 5 5
 .B \-r <[type:]file [type:]file ... >
 Read from

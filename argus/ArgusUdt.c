@@ -129,13 +129,28 @@ ArgusCreateUDTFlow (struct ArgusModelerStruct *model, struct udt_header *udt)
 void ArgusUpdateUDToEState (struct ArgusModelerStruct *, struct ArgusFlowStruct *, unsigned char *);
 void ArgusUpdateUDTState (struct ArgusModelerStruct *, struct ArgusFlowStruct *, unsigned char *);
 
+static void
+ArgusReadUdtAck(struct ArgusModelerStruct *model, struct ArgusUDTObject *udt,
+                struct ArgusUDTObjectMetrics *metric, const unsigned char *bytes)
+{
+   int len = ArgusAvailableBytes(model, bytes);
+   if (len >= 4)  metric->ack = EXTRACT_32BITS(bytes);
+   if (len >= 8)  metric->rtt = EXTRACT_32BITS(bytes + 4);
+   if (len >= 12) metric->var = EXTRACT_32BITS(bytes + 8);
+   if (len >= 16) {
+      metric->bsize = EXTRACT_32BITS(bytes + 12);
+      if (!metric->bsize) udt->status |= ARGUS_WINDOW_SHUT;
+   }
+   if (len >= 20) metric->rate = EXTRACT_32BITS(bytes + 16);
+   if (len >= 24) metric->lcap = EXTRACT_32BITS(bytes + 20);
+}
+
 void
 ArgusUpdateUDToEState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flowstr, unsigned char *state)
 {
    struct udtoe_header *udt = (struct udtoe_header *) model->ArgusThisUpHdr;
-   u_char *nxtHdr = (u_char *)(udt + 1);
-
-   if (STRUCTCAPTURED(model, *udt)) {
+   if (ArgusAvailableBytes(model, (const unsigned char *)udt) >= (int)sizeof(*udt)) {
+      u_char *nxtHdr = (u_char *)(udt + 1);
       model->ArgusThisLength -= sizeof(*udt);
       model->ArgusSnapLength -= sizeof(*udt);
       model->ArgusThisUpHdr = nxtHdr;
@@ -158,10 +173,13 @@ ArgusUpdateUDToEState (struct ArgusModelerStruct *model, struct ArgusFlowStruct 
 
          switch (udt->un_udt.cntl.type & UDTOE_PACKET_MASK) {
             case UDTOE_CONTROL_PACKET: {
+               if (ArgusAvailableBytes(model, nxtHdr) < UDTOECONTROLPAD) return;
                struct udtoe_control_hdr *udtc = (void *) ((char *)udt + UDTOECONTROLPAD);
                unsigned char type = ((udtc->type & 0x7F) >> 3);
 
-               model->ArgusThisLength -= 48;
+               model->ArgusThisLength -= UDTOECONTROLPAD;
+               model->ArgusSnapLength -= UDTOECONTROLPAD;
+               model->ArgusThisUpHdr = (unsigned char *)(udtc + 1);
 
                switch (type & UDTOE_CONTROL_TYPE_MASK) {
                   case UDTOE_CONTROL_HANDSHAKE: {
@@ -179,11 +197,11 @@ ArgusUpdateUDToEState (struct ArgusModelerStruct *model, struct ArgusFlowStruct 
                         hshake->wsize = ntohl(hshake->wsize);
                         hshake->conntype = ntohl(hshake->conntype);
                         hshake->sockid = ntohl(hshake->sockid);
-                     }
 #ifdef ARGUSDEBUG
-                     ArgusDebug (4, "ArgusUpdateUDToEState(%p, %d) UDT_CONTROL_HANDSHAKE type %d seqNum %d size %d maxWin %d conn %d sockid 0x%x\n", 
-                                flowstr, *state, hshake->socktype, hshake->initseq, hshake->psize, hshake->wsize, hshake->conntype, hshake->sockid);
+                         ArgusDebug (4, "ArgusUpdateUDToEState(%p, %d) UDT_CONTROL_HANDSHAKE type %d seqNum %d size %d maxWin %d conn %d sockid 0x%x\n",
+                                 flowstr, *state, hshake->socktype, hshake->initseq, hshake->psize, hshake->wsize, hshake->conntype, hshake->sockid);
 #endif
+                     }
                      break;
                   }
 
@@ -195,18 +213,8 @@ ArgusUpdateUDToEState (struct ArgusModelerStruct *model, struct ArgusFlowStruct 
                   }
 
                   case UDTOE_CONTROL_ACK: {
-                     struct udt_control_ack *ack = (void *) (udtc + 1);
-                     int len = model->ArgusThisLength/4;
-
-                     if (len--) { ArgusThisUdtMetric->ack   = ntohl(ack->ackseqnum);
-                     if (len--) { ArgusThisUdtMetric->rtt   = ntohl(ack->rtt);
-                     if (len--) { ArgusThisUdtMetric->var   = ntohl(ack->var);
-                     if (len--) { ArgusThisUdtMetric->bsize = ntohl(ack->bsize);
-                                  if (ack->bsize == 0) {
-                                     net->net_union.udt.status |= ARGUS_WINDOW_SHUT;
-                                  }
-                     if (len--) { ArgusThisUdtMetric->rate  = ntohl(ack->rate);
-                     if (len--) { ArgusThisUdtMetric->lcap  = ntohl(ack->lcap); }}}}}}
+                     ArgusReadUdtAck(model, &net->net_union.udt, ArgusThisUdtMetric,
+                                     (const unsigned char *)(udtc + 1));
 #ifdef ARGUSDEBUG
                      ArgusDebug (4, "ArgusUpdateUDToEState(%p, %d) UDT_CONTROL_ACK, sockid 0x%x ack = 0x%x\n", 
                          flowstr, *state, ntohl(udtc->sockid), net->net_union.udt.src.ack);
@@ -216,7 +224,7 @@ ArgusUpdateUDToEState (struct ArgusModelerStruct *model, struct ArgusFlowStruct 
 
                   case UDTOE_CONTROL_NAK: {
                      struct udt_control_nak *nak = (void *) (udtc + 1);
-                     int num = 0, len = model->ArgusThisLength/4;
+                     int num = 0, len = ArgusAvailableBytes(model, (unsigned char *)nak)/4;
                      unsigned int *sptr = &nak->seqnum;
                      int i, fitem, sseq = 0, eseq = 0, range = 0;
 #ifdef ARGUSDEBUG
@@ -406,9 +414,8 @@ void
 ArgusUpdateUDTState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flowstr, unsigned char *state)
 {
    struct udt_header *udt = (struct udt_header *) model->ArgusThisUpHdr;
-   u_char *nxtHdr = (u_char *)(udt + 1);
-
-   if (STRUCTCAPTURED(model, *udt)) {
+   if (ArgusAvailableBytes(model, (const unsigned char *)udt) >= (int)sizeof(*udt)) {
+      u_char *nxtHdr = (u_char *)(udt + 1);
       model->ArgusThisLength -= sizeof(*udt);
       model->ArgusSnapLength -= sizeof(*udt);
       model->ArgusThisUpHdr = nxtHdr;
@@ -450,18 +457,8 @@ ArgusUpdateUDTState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
                   }
 
                   case UDT_CONTROL_ACK: {
-                     struct udt_control_ack *ack = (void *) (udtc + 1);
-                     int len = model->ArgusThisLength/4;
-
-                     if (len--) { net->net_union.udt.src.ack   = ntohl(ack->ackseqnum);
-                     if (len--) { net->net_union.udt.src.rtt   = ntohl(ack->rtt);
-                     if (len--) { net->net_union.udt.src.var   = ntohl(ack->var);
-                     if (len--) { net->net_union.udt.src.bsize = ntohl(ack->bsize);
-                                  if (ack->bsize == 0) {
-                                     net->net_union.udt.status |= ARGUS_WINDOW_SHUT;
-                                  }
-                     if (len--) { net->net_union.udt.src.rate  = ntohl(ack->rate);
-                     if (len--) { net->net_union.udt.src.lcap  = ntohl(ack->lcap); }}}}}}
+                     ArgusReadUdtAck(model, &net->net_union.udt, &net->net_union.udt.src,
+                                     (const unsigned char *)(udtc + 1));
 #ifdef ARGUSDEBUG
                      ArgusDebug (4, "ArgusUpdateUDTState(%p, %d) UDT_CONTROL_ACK, sockid 0x%x ack = 0x%x\n", 
                          flowstr, *state, udtc->sockid, net->net_union.udt.src.ack);
@@ -471,7 +468,7 @@ ArgusUpdateUDTState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
 
                   case UDT_CONTROL_NAK: {
                      struct udt_control_nak *nak = (void *) (udtc + 1);
-                     int num = 0, len = model->ArgusThisLength/4;
+                     int num = 0, len = ArgusAvailableBytes(model, (unsigned char *)nak)/4;
                      unsigned int *sptr = &nak->seqnum, value;
                      int i, fitem, sseq = 0, eseq = 0, range = 0;
 #ifdef ARGUSDEBUG
@@ -479,41 +476,31 @@ ArgusUpdateUDTState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
                      *buf = '\0';
 #endif
                      for (i = 0, fitem = 0; i < len; i++, sptr++) {
-                        if (BYTESCAPTURED(ArgusModel, sptr, 4)) {
-                           value = ntohl(*sptr);
-                           if (value & 0x80000000) {
-                              sseq = value & 0x7FFFFFFF;
-                              range = 1;
+                        value = EXTRACT_32BITS(sptr);
+                        if (value & 0x80000000) {
+                           sseq = value & 0x7FFFFFFF;
+                           range = 1;
+                        } else {
+#ifdef ARGUSDEBUG
+                           int slen = sizeof(buf) - strlen(buf);
+#endif
+                           eseq = value;
+                           if (range) {
+#ifdef ARGUSDEBUG
+                              snprintf(&buf[strlen(buf)], slen, "%s0x%x-0x%x", fitem++ ? "," : "", sseq, eseq);
+#endif
+                              num += (eseq - sseq) + 1;
+                              range = 0;
                            } else {
 #ifdef ARGUSDEBUG
-                              int slen = sizeof(buf) - strlen(buf);
+                              snprintf(&buf[strlen(buf)], slen, "%s0x%x", fitem++ ? "," : "", eseq);
 #endif
-                              eseq = value;
-                              if (range) {
-#ifdef ARGUSDEBUG
-                                 if (fitem++)
-                                    snprintf(&buf[strlen(buf)], slen, ",0x%x-0x%x", sseq, eseq);
-                                 else
-                                    snprintf(&buf[strlen(buf)], slen, "0x%x-0x%x", sseq, eseq);
-#endif
-                                 num += (eseq - sseq) + 1;
-                                 range = 0;
-                              } else {
-#ifdef ARGUSDEBUG
-                                 if (fitem++)
-                                    snprintf(&buf[strlen(buf)], slen, ",0x%x", eseq);
-                                 else
-                                    snprintf(&buf[strlen(buf)], slen, "0x%x", eseq);
-#endif
-                                 fitem++;
-                                 num++;
-                              }
+                              num++;
                            }
-                        } else
-                           break;
+                        }
                      }
 #ifdef ARGUSDEBUG
-                     ArgusDebug (4, "ArgusUpdateUDTState(%p, %d) UDT_CONTROL_NAK, sockid 0x%x nak.comp[%d] num %d %s", 
+                     ArgusDebug (4, "ArgusUpdateUDTState(%p, %d) UDT_CONTROL_NAK, sockid 0x%x nak.comp[%d] num %d %s",
                            flowstr, *state, udtc->sockid, len, num, buf);
 #endif
                      if (num)

@@ -75,6 +75,8 @@ ArgusCreate80211Flow (struct ArgusModelerStruct *model, void *ptr)
 
    fc = EXTRACT_LE_16BITS(ptr);
    hdrlen = ArgusExtract802_11HeaderLength(fc);
+   if (!hdrlen || !BYTESCAPTURED(model, *(char *)ptr, hdrlen))
+      return NULL;
 
    p = (u_char *) ptr + hdrlen;
 

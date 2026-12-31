@@ -98,7 +98,8 @@ ArgusUpdateTCPState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *f
 #else
       bcopy ((char *) thdr, (char *)tcp, sizeof(tcpbuf));
 #endif
-      if (*state == ARGUS_START) {
+      /* The first observation may not have included a complete TCP header. */
+      if (*state == ARGUS_START || !flowstr->canon.net.hdr.subtype) {
          struct ArgusNetworkStruct *net = (struct ArgusNetworkStruct *) &flowstr->canon.net;
          net->hdr.type             = ARGUS_NETWORK_DSR;
          net->hdr.subtype          = ARGUS_TCP_INIT;

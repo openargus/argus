@@ -13,6 +13,9 @@
 extern void *ArgusCreateIPv6Flow(struct ArgusModelerStruct *, struct ip6_hdr *);
 extern unsigned short ArgusProcessUdpHdr(struct ArgusModelerStruct *, struct ip *, int);
 extern int ArgusProcessGreHdr(struct ArgusModelerStruct *, struct ip *, int);
+extern int ArgusProcessPPPoEHdr(struct ArgusModelerStruct *, char *, int);
+extern void ArgusUpdateUDTState(struct ArgusModelerStruct *, struct ArgusFlowStruct *, unsigned char *);
+extern void ArgusUpdateUDToEState(struct ArgusModelerStruct *, struct ArgusFlowStruct *, unsigned char *);
 extern void ArgusInitTunnelPortNumbers(void);
 extern u_char ArgusUpdateRTPState(struct ArgusModelerStruct *, struct ArgusFlowStruct *, unsigned char);
 extern int ArgusCheckClientMessage(struct ArgusOutputStruct *, struct ArgusClientData *);
@@ -24,6 +27,62 @@ set_bounds(struct ArgusModelerStruct *m, unsigned char *packet, int wire, int ca
    m->ArgusThisLength = wire;
    m->ArgusSnapLength = capture;
    m->ArgusThisSnapEnd = packet + capture;
+}
+
+static void
+check_pppoe(struct ArgusModelerStruct *m)
+{
+   unsigned char session[64] = {0x11, 0, 0, 1, 0, 22, 0, 0x21};
+   for (int compressed = 0; compressed <= 1; compressed++) {
+      session[6] = compressed ? 0x21 : 0;
+      set_bounds(m, session, sizeof(session), sizeof(session));
+      assert(ArgusProcessPPPoEHdr(m, (char *)session, sizeof(session)) == ETHERTYPE_IP);
+      assert(m->ArgusThisUpHdr == session + 8 - compressed);
+      assert(m->ArgusThisSnapEnd == session + 28);
+      assert(m->ArgusThisLength == 20 + compressed && m->ArgusSnapLength == m->ArgusThisLength);
+   }
+   session[6] = 0;
+   for (int length = 0; length <= 1; length++) {
+      session[5] = length;
+      set_bounds(m, session, sizeof(session), sizeof(session));
+      assert(!ArgusProcessPPPoEHdr(m, (char *)session, sizeof(session)));
+   }
+   session[5] = 60;
+   set_bounds(m, session, sizeof(session), sizeof(session));
+   assert(!ArgusProcessPPPoEHdr(m, (char *)session, sizeof(session)));
+}
+
+static void
+check_udt(struct ArgusModelerStruct *m)
+{
+   uint32_t words[32] = {0};
+   unsigned char state = ARGUS_STATUS;
+   struct ArgusFlowStruct flow = {0};
+   struct ArgusUDTObject *udt = &flow.canon.net.net_union.udt;
+   flow.dsrs[ARGUS_NETWORK_INDEX] = &flow.canon.net.hdr;
+   m->ArgusThisDir = 1;
+   for (int ethernet = 0; ethernet <= 1; ethernet++) {
+      unsigned int header = ethernet ? 16 + UDTOECONTROLPAD : 16;
+      unsigned char *p = (unsigned char *)words;
+      memset(words, 0, sizeof(words));
+      if (ethernet) {
+         p[0] = UDTOE_CONTROL_PACKET;
+         p[UDTOECONTROLPAD] = UDTOE_CONTROL_PACKET | (UDTOE_CONTROL_ACK << 3);
+      } else {
+         p[0] = 0x80;
+         p[1] = UDT_CONTROL_ACK;
+      }
+      for (int i = 0; i < 6; i++) words[header / 4 + i] = htonl(i + 1);
+      for (int bytes = 0; bytes <= 24; bytes++) {
+         memset(udt, 0, sizeof(*udt));
+         set_bounds(m, p, header + 24, header + bytes);
+         if (ethernet) ArgusUpdateUDToEState(m, &flow, &state);
+         else ArgusUpdateUDTState(m, &flow, &state);
+         assert(udt->src.ack == (bytes >= 4 ? 1 : 0));
+         assert(udt->src.bsize == (bytes >= 16 ? 4 : 0));
+         assert(udt->src.lcap == (bytes >= 24 ? 6 : 0));
+      }
+   }
 }
 
 static void
@@ -201,6 +260,8 @@ main(void)
    model.ArgusFlowKey = ARGUS_FLOW_KEY_CLASSIC5TUPLE;
    ArgusInitTunnelPortNumbers();
    check_ipv6(&model);
+   check_pppoe(&model);
+   check_udt(&model);
    check_tunnels(&model);
    check_gre(&model);
    check_rtp(&model);

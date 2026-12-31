@@ -1604,6 +1604,8 @@ typedef struct _SFSample {
   SFLAddress agent_addr;
   uint32_t agentSubId;
 
+  unsigned int inputIndex; /* receiving sensor interface, not an exporter field */
+
   /* the raw pdu */
   u_char *rawSample;
   uint32_t rawSampleLen;

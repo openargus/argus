@@ -92,188 +92,150 @@
 #include <argus.h>
 
 
-int ArgusAuthenticateClient (struct ArgusClientData *);
 #ifdef ARGUS_SASL
-static int ArgusGetSaslString(FILE *, char *, int);
-static int ArgusSendSaslString(FILE *, const char *, unsigned int, int);
+#include <sasl/saslutil.h>
+
+enum ArgusAuthPhase { AUTH_MECHANISM, AUTH_INITIAL_FLAG, AUTH_INITIAL, AUTH_STEP, AUTH_FINISHED };
+
+struct ArgusAuthExchange {
+   struct timespec started;
+   enum ArgusAuthPhase phase;
+   int result;
+   char mechanism[512], line[8192];
+   size_t used, sent, length;
+   char *reply;
+};
+
+void
+ArgusEndAuthentication(struct ArgusClientData *client)
+{
+   if (client->auth) {
+      free(client->auth->reply);
+      free(client->auth);
+      client->auth = NULL;
+   }
+}
 
 static int
-ArgusNegotiateSasl(sasl_conn_t *conn, FILE *in, FILE *out)
+ArgusAuthReply(struct ArgusAuthExchange *auth, const char *prefix, const char *data, unsigned int len)
 {
-   int retn;
-   unsigned int rlen = 0;
-   int len, mechnum = 0;
-   char buf[8192], chosenmech[512];
-   const char *data;
-   if ((retn = sasl_listmech(conn, NULL, "{", ", ", "}", &data, &rlen, &mechnum)) != SASL_OK)
-      return retn;
-   if (!mechnum || ArgusSendSaslString(out, data, rlen, SASL_OK) < 0)
-      return SASL_FAIL;
-
-   if ((len = ArgusGetSaslString(in, chosenmech, sizeof(chosenmech))) <= 0 ||
-       memchr(chosenmech, '\0', len) != NULL) {
-#ifdef ARGUSDEBUG
-      ArgusDebug (2, "ArgusAuthenticateClient: Error ArgusGetSaslString returned %d\n", len);
-#endif
-      return SASL_BADPROT;
-   }
-
-   if ((len = ArgusGetSaslString(in, buf, sizeof(buf))) != 1 ||
-       (*buf != 'Y' && *buf != 'N')) {
-#ifdef ARGUSDEBUG
-      ArgusDebug (2, "ArgusAuthenticateClient: Error ArgusGetSaslString returned %d\n", len);
-#endif
-      return SASL_BADPROT;
-   }
-
-   if (*buf == 'Y') {
-      if ((len = ArgusGetSaslString (in, buf, sizeof(buf))) < 0) {
-#ifdef ARGUSDEBUG
-         ArgusDebug (2, "ArgusAuthenticateClient: Error ArgusGetSaslString returned %d\n", len);
-#endif
-         return SASL_BADPROT;
-      }
-      retn = sasl_server_start(conn, chosenmech, buf, len, &data, &rlen);
-
-   } else {
-      retn = sasl_server_start(conn, chosenmech, NULL, 0, &data, &rlen);
-   }
-
-   if ((retn != SASL_OK) && (retn != SASL_CONTINUE)) {
-      snprintf (buf, sizeof(buf), "%s", sasl_errstring(retn, NULL, NULL));
-#ifdef ARGUSDEBUG
-      ArgusDebug (2, "ArgusAuthenticateClient: Error starting SASL negotiation");
-#endif
-      ArgusSendSaslString(out, buf, strlen(buf), retn);
-      return retn;
-   }
-
-   while (retn == SASL_CONTINUE) {
-      if (ArgusSendSaslString(out, data, rlen, retn) < 0)
-         return SASL_FAIL;
-
-#ifdef ARGUSDEBUG
-      ArgusDebug(2, "waiting for client reply...\n");
-#endif
-      len = ArgusGetSaslString(in, buf, sizeof(buf));
-
-      if (len < 0) {
-#ifdef ARGUSDEBUG
-         ArgusDebug(2, "client disconnected ...\n");
-#endif
-         return SASL_BADPROT;
-      }
-
-      retn = sasl_server_step(conn, buf, len, &data, &rlen);
-      if ((retn != SASL_OK) && (retn != SASL_CONTINUE)) {
-         snprintf (buf, sizeof(buf), "%s", sasl_errstring(retn, NULL, NULL));
-#ifdef ARGUSDEBUG
-         ArgusDebug(2, "Authentication failed %s\n", sasl_errstring(retn, NULL, NULL));
-#endif
-         ArgusSendSaslString(out, buf, strlen(buf), retn);
-         return retn;
-      }
-   }
-
-   if (ArgusSendSaslString(out, NULL, 0, SASL_OK) < 0)
-      return SASL_FAIL;
-   return retn;
+   unsigned int used = 0;
+   if (len > 65536) return SASL_BUFOVER;
+   unsigned int size = 4 * ((len + 2) / 3) + 1;
+   size_t n = strlen(prefix);
+   auth->reply = malloc(n + size);
+   if (!auth->reply) return SASL_NOMEM;
+   memcpy(auth->reply, prefix, n);
+   if (len && sasl_encode64(data, len, auth->reply + n, size, &used) != SASL_OK) return SASL_FAIL;
+   auth->reply[n + used] = '\n';
+   auth->length = n + used + 1;
+   auth->sent = 0;
+   return SASL_OK;
 }
-
-static FILE *
-ArgusSaslStream(int fd, const char *mode)
-{
-   int copy = dup(fd);
-   FILE *stream;
-   if (copy < 0)
-      return NULL;
-   stream = fdopen(copy, mode);
-   if (!stream)
-      close(copy);
-   return stream;
-}
-#endif
 
 int
-ArgusAuthenticateClient(struct ArgusClientData *client)
+ArgusBeginAuthentication(struct ArgusClientData *client)
 {
-#ifdef ARGUS_SASL
-   int status = SASL_FAIL;
-   FILE *in = ArgusSaslStream(client->fd, "r");
-   FILE *out = ArgusSaslStream(client->fd, "w");
-   /* Do not read ahead into the record protocol or close its socket. */
-   if (in && out && setvbuf(in, NULL, _IONBF, 0) == 0)
-      status = ArgusNegotiateSasl(client->sasl_conn, in, out);
-   if (in)
-      fclose(in);
-   if (out && fclose(out) != 0)
-      status = SASL_FAIL;
-   return status;
-#else
-   return -1;
-#endif
+   unsigned int length;
+   int count;
+   const char *list;
+   client->auth = calloc(1, sizeof(*client->auth));
+   if (!client->auth || clock_gettime(CLOCK_MONOTONIC, &client->auth->started) < 0 ||
+       sasl_listmech(client->sasl_conn, NULL, "{", ", ", "}", &list, &length, &count) != SASL_OK || !count)
+      return SASL_FAIL;
+   return ArgusAuthReply(client->auth, "S: ", list, length);
 }
 
-
-#ifdef ARGUS_SASL
-
-#include <stdio.h>
-#include <ctype.h>
-#include <stdarg.h>
-#include <sysexits.h>
-
-#include <sasl/sasl.h>
-#include <sasl/saslutil.h>
-#include <limits.h>
-
-/* send/recv library for IMAP4 style literals. */
-
 static int
-ArgusSendSaslString(FILE *f, const char *s, unsigned int l, int mode)
+ArgusAuthField(struct ArgusClientData *client, char *buf, unsigned int len)
 {
-   char error[32], *encoded = NULL;
-   const char *prefix = "S: ";
-   int written;
-   if (mode == SASL_OK && l == 0)
-      prefix = "D: ";
-   else if (mode != SASL_OK && mode != SASL_CONTINUE) {
-      snprintf(error, sizeof(error), "E: [%d]", mode);
-      prefix = error;
+   struct ArgusAuthExchange *auth = client->auth;
+   const char *data = NULL;
+   unsigned int size = 0;
+   int result;
+   switch (auth->phase) {
+      case AUTH_MECHANISM:
+         if (!len || len >= sizeof(auth->mechanism) || memchr(buf, 0, len)) return SASL_BADPROT;
+         memcpy(auth->mechanism, buf, len);
+         auth->phase = AUTH_INITIAL_FLAG;
+         return SASL_OK;
+      case AUTH_INITIAL_FLAG:
+         if (len != 1) return SASL_BADPROT;
+         if (*buf == 'Y') { auth->phase = AUTH_INITIAL; return SASL_OK; }
+         if (*buf != 'N') return SASL_BADPROT;
+         buf = NULL;
+         len = 0;
+         /* FALLTHROUGH */
+      case AUTH_INITIAL:
+         result = sasl_server_start(client->sasl_conn, auth->mechanism, buf, len, &data, &size);
+         break;
+      case AUTH_STEP:
+         result = sasl_server_step(client->sasl_conn, buf, len, &data, &size);
+         break;
+      default: return SASL_BADPROT;
    }
-   if (l) {
-      unsigned int size, used;
-      if (!s || l > (UINT_MAX / 4 - 1) * 3)
-         return -1;
-      size = ((l + 2) / 3) * 4 + 1;
-      encoded = malloc(size);
-      if (!encoded)
-         return -1;
-      if (sasl_encode64(s, l, encoded, size, &used) != SASL_OK) {
-         free(encoded);
-         return -1;
+   if (result == SASL_CONTINUE) {
+      auth->phase = AUTH_STEP;
+      return ArgusAuthReply(auth, "S: ", data, size);
+   }
+   auth->phase = AUTH_FINISHED;
+   auth->result = result;
+   if (result == SASL_OK) return ArgusAuthReply(auth, "D: ", NULL, 0);
+   char prefix[32];
+   snprintf(prefix, sizeof(prefix), "E: [%d]", result);
+   data = sasl_errstring(result, NULL, NULL);
+   return ArgusAuthReply(auth, prefix, data, strlen(data));
+}
+
+/* All socket operations are nonblocking. Consume exactly through the next
+ * newline so a pipelined START stays in the socket for the command parser. */
+int
+ArgusAdvanceAuthentication(struct ArgusClientData *client)
+{
+   struct ArgusAuthExchange *auth = client->auth;
+   struct timespec now;
+   if (clock_gettime(CLOCK_MONOTONIC, &now) < 0 || now.tv_sec > auth->started.tv_sec + ARGUS_CLIENT_STARTUP_TIMEOUT ||
+       (now.tv_sec == auth->started.tv_sec + ARGUS_CLIENT_STARTUP_TIMEOUT && now.tv_nsec >= auth->started.tv_nsec))
+      return SASL_FAIL;
+   for (int step = 0; step < 8; step++) {
+      ssize_t n;
+      if (auth->reply) {
+         n = send(client->fd, auth->reply + auth->sent, auth->length - auth->sent, 0);
+         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return SASL_CONTINUE;
+         if (n <= 0) return SASL_FAIL;
+         auth->sent += n;
+         if (auth->sent < auth->length) return SASL_CONTINUE;
+         free(auth->reply);
+         auth->reply = NULL;
       }
+      if (auth->phase == AUTH_FINISHED) {
+         int result = auth->result;
+         ArgusEndAuthentication(client);
+         return result;
+      }
+      char *cursor = auth->line + auth->used;
+      n = recv(client->fd, cursor, sizeof(auth->line) - auth->used, MSG_PEEK);
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return SASL_CONTINUE;
+      if (n <= 0) return SASL_BADPROT;
+      char *end = memchr(cursor, '\n', n);
+      n = recv(client->fd, cursor, end ? end - cursor + 1 : n, 0);
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return SASL_CONTINUE;
+      if (n <= 0) return SASL_BADPROT;
+      auth->used += n;
+      if (cursor[n-1] != '\n') {
+         if (auth->used == sizeof(auth->line)) return SASL_BADPROT;
+         return SASL_CONTINUE;
+      }
+      size_t length = auth->used - 1;
+      if (length && auth->line[length-1] == '\r') length--;
+      unsigned int decoded;
+      if (length < 3 || memcmp(auth->line, "C: ", 3) ||
+          sasl_decode64(auth->line + 3, length - 3, auth->line, sizeof(auth->line), &decoded) != SASL_OK)
+         return SASL_BADPROT;
+      auth->used = 0;
+      if (ArgusAuthField(client, auth->line, decoded) != SASL_OK) return SASL_FAIL;
    }
-   written = fprintf(f, "%s%s\n", prefix, encoded ? encoded : "");
-   free(encoded);
-   return written < 0 ? -1 : fflush(f);
-}
-
-static int
-ArgusGetSaslString(FILE *f, char *buf, int buflen)
-{
-   unsigned int decoded;
-   char *end;
-   if (!fgets(buf, buflen, f) || strncmp(buf, "C: ", 3) != 0 ||
-       (end = strchr(buf + 3, '\n')) == NULL)
-      return -1;
-   if (end > buf + 3 && end[-1] == '\r')
-      end--;
-   *end = '\0';
-   if (sasl_decode64(buf + 3, end - (buf + 3), buf, buflen - 1, &decoded) != SASL_OK ||
-       decoded >= (unsigned int)buflen)
-      return -1;
-   buf[decoded] = '\0';
-   return decoded;
+   return SASL_CONTINUE;
 }
 
 #endif 
