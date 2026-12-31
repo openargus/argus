@@ -107,8 +107,9 @@ rejected before configuration is read.
 Each `cisco:` input has 256 exporter slots. Existing sessions can refresh templates at capacity; a slot is reclaimed when all its templates have expired (30 minutes without a template refresh). Template count and byte limits still apply. Admission warnings distinguish sender and input-pool limits, with cumulative counts and a final summary when the input closes. NetFlow UDP sender addresses are not authenticated: restrict `cisco:` capture filters to expected exporters and enforce source-address filtering on the monitoring network. Exporters behind one NAT share a sender quota.
 
 An sFlow agent address and sub-agent ID identify a source; they do not authenticate
-it. Restrict live collector ingress to the expected exporters. If every slot contains
-an active exporter, the sensor rejects new identities rather than displacing one.
+it. Use the host firewall to restrict live collector traffic to the expected
+exporters. If every slot contains an active exporter, the sensor rejects new
+identities rather than displacing one.
 
 `bond`/`dup`/`ind` are Argus's own interface-combination keywords — they are unrelated to OS-level
 bonding or VLAN subinterfaces, which Argus treats as ordinary interface names if the OS exposes them

@@ -362,3 +362,14 @@ check in the [main ruleset](https://github.com/openargus/argus/rules/22147642).
 Review all seven jobs on the candidate. When hosted arm64 capacity
 recovers, restore `macos-latest` at the shared `macos-runner` anchor
 and verify all three macOS jobs again.
+
+## 2026-12-31 — OpenCode — December 31 Strix sensor assessment
+
+`54b0709` on `strix_12_31` addresses the 23 findings in `argus_7a04`.
+[V044](releases/5.2.0/verification.md#v044) records platform, privilege,
+concurrent delivery, memory and wire checks. For sFlow, the maintainer kept
+sender access policy in the host firewall; the sensor bounds its own state.
+The [client handoff](releases/5.2.0/client-handoff.md#december-31-strix-sensor-changes)
+records a fragment byte-order display issue in `radsrs` 5.2.0. Independent review
+of [012](releases/5.2.0/findings.md#argus-520-012), hosted CI and release
+artifact qualification remain open.

@@ -1922,6 +1922,85 @@ passed 34/34 with `SKIP_STRESS_TEST=1` because Clang was unavailable.
 This independent check did not repeat the staged installation, the
 full sanitizer corpus or the 24-hour soak.
 
+## V044
+
+**2026-12-31 · OpenCode · Implementation checks for [012](findings.md#argus-520-012)**
+
+Candidate `54b0709a69f1f86e90509714747d747e3982f0ab` on `strix_12_31`,
+base `47b2755`. Finding numbers below refer to Strix `argus_7a04`, not the
+December 17 assessment. These are local engineering checks, not an independent
+rerun of the assessment.
+
+| Build | Result |
+| --- | --- |
+| macOS arm64, Apple Clang 21, threaded nanoseconds | `sh security-review/regression-tests/run_all.sh`: **37/37** including 20/20 concurrent SLL iterations. The service test exercised unprivileged startup and skipped root credential changes. |
+| macOS arm64, `--without-threads --with-sasl` | **36/36**, `SKIP_STRESS_TEST=1`. Nonblocking logins progressed on the inline output path. |
+| Debian 12 arm64, GCC 12, `--with-sasl`, threaded nanoseconds, TCP wrappers available | Clean source archive: `test_service_startup.sh` as root, then **36/36** as `nobody` with stress skipped. An initial minimal image passed 35/36: `getprotobyname("udp")` requires the system protocol database. Installing Debian's `netbase` in the test image provided UDP 17; the unchanged candidate passed. |
+| Debian 12 arm64, `--without-threads --without-nanoseconds --with-sasl` | Startup, SASL, fragment capture, capture wire records, NetFlow datagrams and sFlow exporter registry scripts **6/6**. |
+| macOS arm64, threaded ASan/UBSan | `test_capture_wire_records.sh`, `test_protocol_read_bounds.sh`, `test_ipv4_fragment_capture.sh`, `test_netflow_datagram_bounds.sh` and `test_sflow_exporter_registry.sh` passed. `sh security-review/fuzz/build.sh plain` and replay of all **735** files under `corpus`, `crashes` and `regression-corpus` passed. Alignment sanitizer excluded in both builds. |
+
+**Input, wire format and accounting (#1–3, 5–9, 11, 18–21, 23).**
+`test_capture_wire_records.sh` checks the same IPv4/UDP key under Juniper,
+Cisco HDLC, ARCNET, ATM and PPPoE. The Prism and AVS cases compare management
+and data frames with ordinary WLAN input, including a capture through the MAC
+header only. TCP options do not contribute user bytes. `test_protocol_read_bounds.sh`
+checks PPPoE length and both forms of UDT ACK on complete backing arrays with
+independent capture bounds. The IPv4/IPv6 fragment script checks interleaved
+IDs, counts, reordering, distinct Flow and Network qualifiers, DSR lengths and
+padding. The IS-IS fixtures check sequence `0x12345678`, checksum `0x1248` and
+the following DSR. `ra`/`radsrs` from clients checkout `f810a108` read the
+streams through STOP. See the [client handoff](client-handoff.md#december-31-strix-sensor-changes)
+for ASNs, raw sFlow and the **open fragment canonical decoding issue**.
+
+**sFlow exporter lifetime (#4, 14).** The live and offline registry tests check
+that empty datagrams do not claim slots, active exporters survive capacity
+pressure and a new sampled identity can replace an idle one. Comparing the
+three-source `idle.pcap` with limits two and three gave identical MAR totals
+through STOP: three input packets, 546 bytes, four flows, five records. In
+separate `-D 4` replays with zero, one and eight sampled identities at default
+table size, the main table used 16,777,216 buckets and each exporter used
+65,536. Peak RSS was 9,289,728 / 18,448,384 / 82,329,600 bytes; bucket bytes
+alone do not describe exporter cost. Host firewalls remain responsible for
+sender access policy per the [maintainer decision](findings.md#argus-520-012).
+
+**Startup and listeners (#10, 12, 13, 15, 16, 22).** Debian's root service
+test checked both real/effective ID mismatches before reading a configuration;
+initial and rotated files and the Unix socket belonged to `nobody`. The event
+reported only the account's primary group, or only `daemon` with explicit `-g`.
+A second launch left the first socket reachable. Two daemons held distinct PID
+slots; each released its slot and wrote one terminal STOP. The fixture overrides
+only the socket directory so it can run without changing `/var/run`. The SASL
+test checks credentials and that a second client receives its mechanism list
+while the first login is pending; the first connection expires on its own.
+
+**NetFlow allocation and healthy delivery (#17).** `test_netflow_datagram_bounds.sh`
+checks the datagram expansion ceiling independently of destination pressure.
+On threaded macOS the default ratio admitted 674 records in the dense fixture;
+raising the ratio admitted the existing 1,024-record ceiling. In the following
+measurements `-X -H 64 -P 0 -M 0`, `ARGUS_NETFLOW_QUEUE_BYTES=65536` and
+`/usr/bin/time -l` were used. Repeat the single data datagram in `paced_output`
+at its original timestamp, keeping the template valid. Use a fresh output file
+and, for the stalled case, add `-w -` without reading stdout. Parse the file
+through EOF. Each file contained every admitted import and exactly one terminal
+STOP. The sensor returned 1 for the failed output and 0 with only a healthy file.
+
+| Importers × records | Stalled stdout | Peak RSS (bytes) |
+| --- | --- | ---: |
+| 1 × 4,096 | no / yes | 9,273,344 / 9,437,184 |
+| 1 × 65,536 | yes | 9,338,880 |
+| 1 × 262,144 | yes | 9,306,112 |
+| 4 × 4,096 | no / yes | 11,337,728 / 11,403,264 |
+
+For the four-input check, supply four distinct `cisco:` paths after `-r` and
+set the destination AS in their data records to `4200000017` through
+`4200000020`. Both files contained 4,096 imports from **each** input. The
+configured threshold bounds admission, not total RSS; workers, an output batch
+and individual destinations hold separate allocations.
+
+These arm64 builds do not establish big-endian interoperability. No new
+long-duration soak, hosted CI run, artifact qualification or independent
+sign-off is claimed on this branch.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.
