@@ -141,7 +141,7 @@ ArgusCreateIsisFlow (struct ArgusModelerStruct *model, struct isis_common_header
    u_int8_t pdu_type, *optr, *pptr;
    int length;
 
-   if (header && STRUCTCAPTURED(ArgusModel, *header)) {
+   if (ep && header && STRUCTCAPTURED(model, *header)) {
       length = model->ArgusThisLength;
       optr = (unsigned char *)header;
       pptr = optr + (ISIS_COMMON_HEADER_SIZE);
@@ -174,7 +174,7 @@ ArgusCreateIsisFlow (struct ArgusModelerStruct *model, struct isis_common_header
                 * buffer -- confirm header_iih_lan itself is captured before
                 * dereferencing source_id/lan_id. */
                if ((header->fixed_len == (ISIS_COMMON_HEADER_SIZE+ISIS_IIH_LAN_HEADER_SIZE)) &&
-                    STRUCTCAPTURED(ArgusModel, *header_iih_lan)) {
+                     STRUCTCAPTURED(model, *header_iih_lan)) {
                   isis->pdu_type = pdu_type;
                   bzero ((char *)&isis->isis_un.hello.srcid, sizeof(isis->isis_un.hello.srcid));
                   bzero ((char *)&isis->isis_un.hello.lanid, sizeof(isis->isis_un.hello.lanid));
@@ -193,7 +193,7 @@ ArgusCreateIsisFlow (struct ArgusModelerStruct *model, struct isis_common_header
                       * reads. (Part 1 of this fix -- BYTESCAPTURED(ArgusModel, ptr, tlen)
                       * missing the `*` on `ptr` -- was applied at all 4 occurrences of
                       * this pattern in this function.) */
-                     if (BYTESCAPTURED(ArgusModel, *ptr, ((tlen + 1) & ~1)))
+                      if (BYTESCAPTURED(model, *ptr, ((tlen + 1) & ~1)))
                         isis->chksum = isis_cksum(ptr, tlen);
                      else
                         isis->chksum =  0;
@@ -211,7 +211,7 @@ ArgusCreateIsisFlow (struct ArgusModelerStruct *model, struct isis_common_header
                 * the actual captured buffer -- confirm header_lsp itself is
                 * captured before dereferencing lsp_id/sequence_number/checksum. */
                if ((header->fixed_len == (ISIS_COMMON_HEADER_SIZE+ISIS_LSP_HEADER_SIZE)) &&
-                    STRUCTCAPTURED(ArgusModel, *header_lsp)) {
+                     STRUCTCAPTURED(model, *header_lsp)) {
                   isis->pdu_type = pdu_type;
                   bcopy ((char *)&header_lsp->lsp_id, (char *)&isis->isis_un.lsp.lspid, LSP_ID_LEN);
                   isis->isis_un.lsp.seqnum = EXTRACT_32BITS(header_lsp->sequence_number);
@@ -225,7 +225,7 @@ ArgusCreateIsisFlow (struct ArgusModelerStruct *model, struct isis_common_header
                u_int16_t *ptr = (u_int16_t *) (((long)pptr & 0x01) ? (pptr - 1) : pptr);
                int tlen = (length - ISIS_COMMON_HEADER_SIZE);
 
-               if (BYTESCAPTURED(ArgusModel, *ptr, ((tlen + 1) & ~1)))
+                if (BYTESCAPTURED(model, *ptr, ((tlen + 1) & ~1)))
                   isis->chksum = isis_cksum(ptr, tlen);
                else
                   isis->chksum =  0;
@@ -237,14 +237,14 @@ ArgusCreateIsisFlow (struct ArgusModelerStruct *model, struct isis_common_header
                const struct isis_csnp_header *header_csnp = (const struct isis_csnp_header *)pptr;
                /* Bug found during Tier 1b verification -- see L1_LSP fix above. */
                if ((header->fixed_len == (ISIS_COMMON_HEADER_SIZE+ISIS_CSNP_HEADER_SIZE)) &&
-                    STRUCTCAPTURED(ArgusModel, *header_csnp)) {
+                     STRUCTCAPTURED(model, *header_csnp)) {
                   isis->pdu_type = pdu_type;
                   bcopy ((char *)&header_csnp->source_id, (char *)&isis->isis_un.csnp.srcid, NODE_ID_LEN);
                   {
                      u_int16_t *ptr = (u_int16_t *) (((long)pptr & 0x01) ? (pptr - 1) : pptr);
                      int tlen = (length - ISIS_COMMON_HEADER_SIZE);
 
-                     if (BYTESCAPTURED(ArgusModel, *ptr, ((tlen + 1) & ~1)))
+                      if (BYTESCAPTURED(model, *ptr, ((tlen + 1) & ~1)))
                         isis->chksum = isis_cksum(ptr, tlen);
                      else
                         isis->chksum =  0;
@@ -259,7 +259,7 @@ ArgusCreateIsisFlow (struct ArgusModelerStruct *model, struct isis_common_header
                const struct isis_psnp_header *header_psnp = (const struct isis_psnp_header *)pptr;
                /* Bug found during Tier 1b verification -- see L1_LSP fix above. */
                if ((header->fixed_len == (ISIS_COMMON_HEADER_SIZE+ISIS_PSNP_HEADER_SIZE)) &&
-                    STRUCTCAPTURED(ArgusModel, *header_psnp)) {
+                     STRUCTCAPTURED(model, *header_psnp)) {
                   isis->pdu_type = pdu_type;
                   bcopy ((char *)&header_psnp->source_id, (char *)&isis->isis_un.psnp.srcid, NODE_ID_LEN);
                   retn = model->ArgusThisFlow;
@@ -267,7 +267,7 @@ ArgusCreateIsisFlow (struct ArgusModelerStruct *model, struct isis_common_header
                      u_int16_t *ptr = (u_int16_t *) (((long)pptr & 0x01) ? (pptr - 1) : pptr);
                      int tlen = (length - ISIS_COMMON_HEADER_SIZE);
 
-                     if (BYTESCAPTURED(ArgusModel, *ptr, ((tlen + 1) & ~1)))
+                      if (BYTESCAPTURED(model, *ptr, ((tlen + 1) & ~1)))
                         isis->chksum = isis_cksum(ptr, tlen);
                      else
                         isis->chksum =  0;

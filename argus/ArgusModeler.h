@@ -58,6 +58,8 @@
 #define ARGUS_CISCO_TEMPLATE_SOURCE_MAX 256
 #endif
 #define ARGUS_DEFAULT_CISCO_SENDER_LIMIT ((ARGUS_CISCO_TEMPLATE_SOURCE_MAX >= 8) ? ARGUS_CISCO_TEMPLATE_SOURCE_MAX / 8 : 1)
+#define ARGUS_DEFAULT_CISCO_EXPANSION 512U
+#define ARGUS_DEFAULT_CISCO_QUEUE_BYTES (8U * 1024 * 1024)
 
 #define ARGUS_REQUEST		0x01
 #define ARGUS_REPLY		0x02
@@ -337,7 +339,7 @@ struct ArgusModelerStruct {
    int ArgusGeneratePacketSizeHisto;
 
    int ArgusThisLength;
-   int ArgusThisIPv4FragmentLength; /* validated wire coverage, before transport parsing */
+   int ArgusThisFragmentLength; /* validated wire coverage, before transport parsing */
    int ArgusThisBytes;
  
    struct timeval ArgusGlobalTime;
@@ -422,6 +424,7 @@ struct ArgusModelerStruct {
    uint32_t ArgusAesRoundKeys[11][4];
    int ArgusUseAesHash;
    unsigned int ArgusCiscoSenderLimit;
+   unsigned int ArgusCiscoExpansion, ArgusCiscoQueueBytes;
    uint64_t ArgusCiscoSenderDenials, ArgusCiscoPoolDenials;
 };
 

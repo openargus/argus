@@ -106,15 +106,27 @@ ArgusCreateFRAGFlow (struct ArgusModelerStruct *model, void *ptr, unsigned short
 
       case ETHERTYPE_IPV6: {
          struct ip6_frag *frag = model->ArgusThisIpv6Frag;
-
+         const struct ip6_hdr *ip = ptr;
+         const void *src = &ip->ip6_src, *dst = &ip->ip6_dst;
          model->state &= ~ARGUS_DIRECTION;
-         if (STRUCTCAPTURED(model, *frag)) {
-            if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL) {
-            } else {
-            }
-            model->ArgusThisFlow->fragv6_flow.ip_id = frag->ip6f_ident;
-            model->ArgusThisFlow->hdr.argus_dsrvl8.qual |= ARGUS_FRAGMENT;
+         if (frag && STRUCTCAPTURED(model, *frag)) {
             retn = model->ArgusThisFlow;
+            memset(retn, 0, sizeof(*retn));
+            retn->hdr.type = ARGUS_FLOW_DSR;
+            retn->hdr.subtype = ARGUS_FLOW_CLASSIC5TUPLE;
+            retn->hdr.argus_dsrvl8.qual = ARGUS_TYPE_IPV6 | ARGUS_FRAGMENT;
+            retn->hdr.argus_dsrvl8.len = 11;
+            if (model->ArgusFlowType == ARGUS_BIDIRECTIONAL && memcmp(src, dst, sizeof(ip->ip6_src)) > 0) {
+               src = &ip->ip6_dst;
+               dst = &ip->ip6_src;
+               retn->hdr.argus_dsrvl8.qual |= ARGUS_DIRECTION;
+               retn->hdr.subtype |= ARGUS_REVERSE;
+               model->state |= ARGUS_DIRECTION;
+            }
+            memcpy(retn->fragv6_flow.ip_src, src, sizeof(ip->ip6_src));
+            memcpy(retn->fragv6_flow.ip_dst, dst, sizeof(ip->ip6_dst));
+            retn->fragv6_flow.ip_p = frag->ip6f_nxt;
+            retn->fragv6_flow.ip_id = ntohl(frag->ip6f_ident);
          }
          break;
       }
@@ -312,7 +324,9 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
    struct ArgusFragOffsetStruct *prvfragOffset = NULL;
    struct ArgusFragOffsetStruct *nxtfragOffset = NULL;
 
-   int offset = 0, length = 0, end = 0, newbytes = 1, found = 0;
+   int offset, length = model->ArgusThisFragmentLength, end, newbytes = 1, found = 0;
+   unsigned int id;
+   int last;
    int overlap = 0;
 
 /* so the trick is to deal with out of order and missing fragments */
@@ -324,8 +338,8 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
 
          up_p = ip->ip_p;
          offset = (ntohs(ip->ip_off) & 0x1fff) << 3;
-         length = model->ArgusThisIPv4FragmentLength;
-         end = offset + length;
+         id = ntohs(ip->ip_id);
+         last = !(ntohs(ip->ip_off) & IP_MF);
          break;
       }
 
@@ -333,11 +347,14 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
          struct ip6_frag *tfrag = model->ArgusThisIpv6Frag;
          up_p = tfrag->ip6f_nxt;
          offset = ntohs(tfrag->ip6f_offlg & IP6F_OFF_MASK);
-         length = model->ArgusThisLength;
-         end = offset + length;
+         id = ntohl(tfrag->ip6f_ident);
+         last = !(tfrag->ip6f_offlg & IP6F_MORE_FRAG);
          break;
       }
+      default: return 0;
    }
+   if (length < 0 || length > UINT16_MAX - offset) return 0;
+   end = offset + length;
 
    if ((net = (struct ArgusNetworkStruct *) flowstr->dsrs[ARGUS_FRAG_INDEX]) != NULL) {
       /* ARGUS_FRAG_INDEX and ARGUS_NETWORK_INDEX share the same dsrs[] slot/union
@@ -353,7 +370,10 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
 
       if (net->hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG) {
          frag = &net->net_union.frag;
+         frag->frag_id = id;
          frag->fragnum++;
+         if (offset < frag->offsets.start)
+            net->hdr.argus_dsrvl8.qual |= ARGUS_FRAG_OUT_OF_ORDER;
          if (proto == ETHERTYPE_IP) {
             struct ip *ip = model->ArgusThisIpHdr;
             struct ArgusFlowStruct *parent = frag->parent;
@@ -376,7 +396,8 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
             if (offset)
                ArgusCaptureLaterIPv4Fragment(model, flowstr, ip, offset);
          }
-         frag->totbytes += model->ArgusThisLength;
+         frag->totbytes += length;
+         if (last) frag->totlen = end;
 
 /* is this the first fragment chunk seen ?*/
          if (!(frag->offsets.end)) {
@@ -512,26 +533,9 @@ ArgusUpdateFRAGState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
          if (newbytes)
             frag->bytes += end - offset;
 
-         if (model->ArgusThisLength > frag->maxfraglen)
-            frag->maxfraglen = model->ArgusThisLength;
-
-         switch (proto) {
-            case ETHERTYPE_IP: {
-               struct ip *iphdr = (struct ip *)model->ArgusThisIpHdr;
-
-               if (!(ntohs(iphdr->ip_off) & IP_MF))
-                  frag->totlen = ((ntohs(iphdr->ip_off) & 0x1fff) << 3) + length;
-               break;
-            }
-            case ETHERTYPE_IPV6: {
-               struct ip6_frag *tfrag = model->ArgusThisIpv6Frag;
-               struct ip6_hdr  *iphdr = (struct ip6_hdr *)model->ArgusThisIpHdr;
-               if (!(tfrag->ip6f_offlg & IP6F_MORE_FRAG)) {
-                  frag->totlen = (ntohs(tfrag->ip6f_offlg & IP6F_OFF_MASK) + (ntohs(iphdr->ip6_plen) - 16));
-               }
-               break;
-            }
-         }
+         frag->currlen = frag->bytes > UINT16_MAX ? UINT16_MAX : frag->bytes;
+         if (length > frag->maxfraglen)
+            frag->maxfraglen = length;
          
          /* so if we've seen the first fragment we can know how many bytes to expect */
          if (frag->totlen) {

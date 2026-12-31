@@ -295,3 +295,31 @@ passed on macOS and Ubuntu in both threading modes.
 reproduced the baseline failure and verified all six patched builds.
 Dump selection preserved the original frame bytes and order, and all
 compared flow records were byte-identical to the baseline.
+
+## ARGUS-520-012
+
+**Fixed — awaiting independent verification · December 31 Strix sensor assessment**
+
+The assessment identified 23 findings (one High, 17 Medium and five Low).
+`54b0709` on `strix_12_31`, based on `47b2755`, addresses the sensor changes.
+The numbers below are the original finding numbers from Strix run `argus_7a04`.
+That run was marked stopped. [V044](verification.md#v044) records implementation
+checks; independent closure or an explicit maintainer disposition is pending for
+each number.
+
+| Strix finding | Acceptance on the candidate |
+| --- | --- |
+| 1 Juniper, 2 Prism, 3 ARCNET, 6 AVS, 7 ATM, 9 Cisco HDLC | Validate the link prefix and decoded offsets against both lengths and any conversion buffer. Recover the expected tuple or WLAN identity from ordinary frames and retain the original frame for packet dumps. |
+| 4 sFlow capacity, 14 exporter allocation | Register on a supported header sample. Preserve active identities at capacity, reuse an idle slot, drain its pending flows and bound each exporter's bucket allocation. |
+| 5 TCP, 11 PPPoE, 21 UDT | Read only through the captured and protocol-declared bounds. Preserve TCP user bytes on complete headers, exclude Ethernet padding from PPPoE and update only complete UDT ACK words on both transports. |
+| 8 NetFlow ASNs, 19 fragment tracker, 23 IS-IS LSP | Decode source/destination ASNs, separate fragment IDs and out-of-order qualifiers, and L1/L2 LSP sequence/checksum in network order. Check the next DSR boundary. See the [client handoff](client-handoff.md#december-31-strix-sensor-changes). |
+| 10 SASL | An incomplete login expires while the listener handles a second client. Retain the credential acceptance and rejection paths. |
+| 12 output rotation, 13 credentials, 16 event programs (High) | Refuse mismatched real/effective IDs before configuration. After acquiring privileged resources, apply the final identity and groups before opening or rotating outputs or running events. |
+| 15 PID file, 22 Unix listener | Retain a lock on the validated PID slot; simultaneous daemons use distinct slots. An occupied listener path survives a second launch. Check ownership, orderly cleanup and restart. |
+| 17 NetFlow expansion and queues | Account for input bytes and in-memory record size. Bound each output queue; a healthy destination receives every admitted import and one final STOP when another destination stalls. |
+| 18 sampled-frame lengths, 20 raw IP | Preserve IPv4/IPv6 tuples on offline and live inputs. Use `frame_length - stripped` for bytes, captured length for parsing and one packet per sample. |
+
+**Maintainer decision for #4 (2026-12-31):** The host firewall controls who may
+send to a live collector. No Argus sender allowlist or additional access-control
+dependency. The sensor's cache admission, reclamation and memory bounds still
+apply to traffic the host admits; a declared agent address is not authentication.

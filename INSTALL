@@ -260,13 +260,9 @@ After making, as root, I just:
    # cp bin/argusbug /usr/local/argus/bin
    # cp bin/argus /usr/local/sbin/argus
 
-It is convenient to chmod argus so that it is "setuid root",
-but many feel that this is a security problem, as any user
-could then start an argus on the system.  Use this technique at
-at your discretion.
- 
-   # chown root /usr/local/sbin/argus
-   # chmod 4755 /usr/local/sbin/argus
+Install the binary with mode 0755. For privileged capture, use a managed
+service with administrator-owned configuration and a configured runtime
+user and group. Argus refuses setuid and setgid execution.
 
 Argus has a system configuration file that normally resides
 as /etc/argus.conf.  You can install this file anywhere, but

@@ -59,6 +59,13 @@ def replay(packets, limit=128, extra=(), timestamps=None, raw=False):
                         record['invalid'] = struct.unpack_from('!HH', p.stdout, at + 4 * size - 4)
                 elif dsr == 0x10 and qual == 6:
                     record['pkts'] = struct.unpack_from('!H', p.stdout, at + 4)[0]
+                elif dsr == 0x30 and subtype == 0x45:
+                    assert size == 5
+                    record['frag_flags'] = qual
+                    record['fragment'] = struct.unpack_from('!IIHHHH', p.stdout, at + 4)
+                elif dsr == 2 and qual & 0x80:
+                    width = 2 if qual & 31 == 1 else 4
+                    record['flow_id'] = int.from_bytes(p.stdout[at+4*size-width:at+4*size], 'big')
                 at += 4 * size
             records.append(record)
         pos = end
@@ -100,6 +107,25 @@ orphan = one([empty])
 assert orphan['pkts'] == 1 and orphan['invalid'] == (71, 0x2005), orphan
 orphan = one([frame(24, data[16:40], True), overlap])
 assert orphan['attr'] & 0x40 and orphan['pkts'] == 2, orphan
+assert orphan['fragment'][:2] == (2, 71) and orphan['fragment'][-1] == 0, orphan
+
+def frame6(offset, payload, more=False, ident=0x10203040):
+    fragment = struct.pack('!BBHI', 17, 0, offset | int(more), ident) + payload
+    header = struct.pack('!IHBB', 6 << 28, len(fragment), 44, 64) + bytes.fromhex(
+        '20010db800000000000000000000000120010db8000000000000000000000002')
+    frame = bytes.fromhex('02000000000202000000000186dd') + header + fragment
+    return frame, len(frame)
+
+# Distinct datagrams share endpoints and protocol. Only the first is observed
+# out of order; each tracker exports its own flow key, coverage and identifier.
+for make, ident in [(frame, 0x1234), (frame6, 0x10203040)]:
+    fragments = [make(32, data[32:48], ident=ident), make(16, data[16:32], ident=ident+1),
+                 make(16, data[16:32], more=True, ident=ident)]
+    records = {r['flow_id']: r for r in replay(fragments)}
+    assert records[ident]['fragment'] == (2, ident, 48, 32, 16, 0), records
+    assert records[ident]['frag_flags'] & 0x20, records
+    assert records[ident+1]['fragment'] == (1, ident+1, 32, 16, 16, 0), records
+    assert not records[ident+1]['frag_flags'] & 0x20, records
 
 # Incomplete datagrams still hand off contiguous later bytes and observations
 # when the parent reports. The next report must not repeat the prefix or flags.

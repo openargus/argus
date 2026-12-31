@@ -223,6 +223,11 @@ ARGUS_BIND_IP addresses.
 
 Commandline equivalent  -P
 
+A value of -1 selects the Unix listener at /var/run/argus/argus.sock
+inside the runtime root. Create the directory before startup, owned by
+the runtime account and not writable by group or others. Argus does not
+replace an existing path and removes its socket on orderly shutdown.
+
 \fBARGUS_ACCESS_PORT=\fP561
 
 Another port, such as 562 would be used, if \fBradium.1\fP is used to
@@ -448,6 +453,11 @@ daemon.
 
 Commandline equivalent   -u user
 
+Install argus with mode 0755. Setuid/setgid execution is refused. A
+root-started service clears supplementary groups when changing credentials.
+Unless explicitly overridden, a selected non-root user's primary group is
+used. Output files and event programs use the permanent runtime credentials.
+
 .nf
 \fBARGUS_SETUSER_ID=\fPuser
 .fi
@@ -529,8 +539,10 @@ create the pid file, it will fail to run.  This variable,
 and the directory the pid is written to, is available to
 override the default, in case this gets in your way.
 
-The default value is to generate a pid.  The default 
-path for the pid file, is '/var/run'.
+The compiled default is off. The default directory is /var/run.
+It must be owned by root or the starting account, and not writable by group
+or others. A slot is locked for the lifetime of the daemon. On shutdown a
+daemon that can no longer remove its PID file clears the PID under the lock.
 
 No Commandline equivalent   
 
@@ -1219,8 +1231,10 @@ of records waiting for output are independent of this limit.
 
 Limits the logical exporter sources created for each \fBsflow:<pcap>\fP or
 \fBsflow://\fP input. Once the limit is reached, Argus continues to process
-exporters already registered for that input and drops datagrams from new
-exporter identities before allocating another source or model. The value must
+exporters already registered for that input. A supported Ethernet or raw IP
+sample can claim a slot unused for 300 seconds of observation time; otherwise
+a new identity is dropped. Empty datagrams do not register identities. Each
+exporter table has at most 65,536 buckets. The value must
 be between 1 and 128; the default is 8.
 
 Each distinct agent address and sub-agent ID uses one slot. The address in
@@ -1250,5 +1264,14 @@ share the limit.
 \fBARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER=\fP32
 .fi
 
+.SH ARGUS_NETFLOW_MAX_EXPANSION
+NetFlow v9 allows 512 bytes of in-memory record allocation per input datagram
+byte by default. The sensor permits at least one record; existing record-count
+limits still apply. Records beyond the budget are skipped and the limit is logged.
+.SH ARGUS_NETFLOW_QUEUE_BYTES
+Pending record threshold in bytes (default 8388608; minimum one in-memory record).
+NetFlow importers wait for the shared queue to drain. A destination whose own
+queue fills is closed when another NetFlow record needs to be queued.
+Other destinations continue. The threshold is not a total process memory cap.
 .SH SEE ALSO
 .BR argus (8)

@@ -1001,9 +1001,12 @@ ArgusCollectSourceCounters(struct ArgusSourceStruct *src, struct ArgusSourceCoun
 #endif
    for (unsigned int j = 0; j < i; j++) {
       struct ArgusSflowExporterRegistry *registry = src->ArgusInterface[j].ArgusSflowExporterRegistry;
-      if (registry)
+      if (registry) {
+         totals->flows += registry->retiredFlows;
+         registry->retiredFlows = 0;
          for (unsigned int k = 0; k < registry->count; k++)
             ArgusCollectNewFlows(registry->exporters[k].source->ArgusModel, totals);
+      }
    }
 #if defined(ARGUS_THREADS)
    pthread_mutex_unlock(&src->lock);
@@ -3018,12 +3021,18 @@ ArgusTokenPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 
 #include <net/arcnet.h>
 
+static int
+ArgusCaptureContains(const struct pcap_pkthdr *h, unsigned int prefix)
+{
+   return h && h->caplen >= prefix && h->caplen <= h->len && h->len <= INT_MAX;
+}
+
 void
 ArgusArcnetPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
+   if (!user || !p || !ArgusCaptureContains(h, ARC_HDRLEN)) return;
    struct ArgusSourceStruct *src = (struct ArgusSourceStruct *) user;
-   struct ether_header *ep = (struct ether_header *) src->ArgusInterface[src->ArgusThisIndex].ArgusPacketBufferBuffer;
-   struct arc_header *ap = (struct arc_header *) p;
+   const struct arc_header *ap = (const struct arc_header *) p;
    u_char arc_type = ap->arc_type;
    int ind = src->ArgusThisIndex;
    int archdrlen = 0;
@@ -3031,22 +3040,6 @@ ArgusArcnetPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    struct timeval tvpbuf, *tvp = &tvpbuf;
    unsigned int length = h->len;
    unsigned int caplen = h->caplen;
-
-   ArgusGetPcapPkthdrTime(src, h, tvp);
-
-   if (ArgusDumpTask->ArgusDumpPacket)
-      ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
-
-   ArgusModel->ArgusGlobalTime = *tvp;
-   src->ArgusModel->ArgusGlobalTime  = *tvp;
-   if (src->ArgusModel->ArgusGlobalTime.tv_sec < 0) {
-      ArgusLog (LOG_ERR, "ArgusArcnetPacket (%p, %p, %p) libpcap timestamp out of range %ld.%ld\n",
-              user, h, p, (long)src->ArgusModel->ArgusGlobalTime.tv_sec, (long)src->ArgusModel->ArgusGlobalTime.tv_usec);
-   }   
-
-
-
-   src->ArgusInterface[ind].ArgusPacketBuffer = src->ArgusInterface[ind].ArgusPacketBufferBuffer; 
 
    switch (arc_type) {
       case ARCTYPE_IP_OLD:
@@ -3056,6 +3049,7 @@ ArgusArcnetPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
          break;
 
       default:
+         if (caplen < ARC_HDRNEWLEN) return;
          if (ap->arc_flag == 0xff) {
             archdrlen = ARC_HDRNEWLEN_EXC;
          } else {
@@ -3064,17 +3058,37 @@ ArgusArcnetPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
          break;
    }
 
+   struct ArgusInterfaceStruct *inf = &src->ArgusInterface[ind];
+   if (caplen < archdrlen || caplen - archdrlen > sizeof(inf->ArgusPacketBufferBuffer)) return;
+   ArgusGetPcapPkthdrTime(src, h, tvp);
+   if (ArgusDumpTask->ArgusDumpPacket)
+      ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
+   ArgusModel->ArgusGlobalTime = src->ArgusModel->ArgusGlobalTime = *tvp;
    length -= archdrlen;
    caplen -= archdrlen;
 
-   bcopy (p + archdrlen, (char *)ep, caplen);
-
-   src->ArgusModel->ArgusThisLength  = length;
-   src->ArgusModel->ArgusSnapLength  = caplen;
-   src->ArgusModel->ArgusThisSnapEnd = ((u_char *)ep) + caplen;
-   src->ArgusModel->ArgusThisEncaps  = ARGUS_ENCAPS_ARCNET;
-
-   if (ArgusProcessPacket (src, (char *)ep, length, tvp, ARGUS_ETHER_HDR)) {
+   int protocol;
+   switch (arc_type) {
+      case ARCTYPE_IP_OLD:
+      case ARCTYPE_IP:    protocol = ETHERTYPE_IP; break;
+      case ARCTYPE_INET6: protocol = ETHERTYPE_IPV6; break;
+      case ARCTYPE_ARP_OLD:
+      case ARCTYPE_ARP:   protocol = ETHERTYPE_ARP; break;
+      case ARCTYPE_REVARP: protocol = ETHERTYPE_REVARP; break;
+      default: return;
+   }
+   /* Continuation fragments do not start with a network header. */
+   if (archdrlen != ARC_HDRLEN) {
+      u_char flag = archdrlen == ARC_HDRNEWLEN_EXC ? ap->arc_flag2 : ap->arc_flag;
+      if (flag && !(flag & 1)) return;
+   }
+   inf->ArgusPacketBuffer = inf->ArgusPacketBufferBuffer;
+   memcpy(inf->ArgusPacketBuffer, p + archdrlen, caplen);
+   src->ArgusModel->ArgusThisLength = length;
+   src->ArgusModel->ArgusSnapLength = caplen;
+   src->ArgusModel->ArgusThisSnapEnd = inf->ArgusPacketBuffer + caplen;
+   src->ArgusModel->ArgusThisEncaps = ARGUS_ENCAPS_ARCNET;
+   if (ArgusProcessPacket(src, (char *)inf->ArgusPacketBuffer, length, tvp, protocol)) {
       if (ArgusDumpTask->ArgusDumpPacketOnError)
          ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
    } else
@@ -3107,6 +3121,10 @@ ArgusLoopPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 void
 ArgusHdlcPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
+#ifndef CHDLC_HDRLEN
+#define CHDLC_HDRLEN 4
+#endif
+   if (!user || !p || !ArgusCaptureContains(h, CHDLC_HDRLEN)) return;
    struct ArgusSourceStruct *src = (struct ArgusSourceStruct *) user;
    const u_char *frame = p;
    int ind = src->ArgusThisIndex;
@@ -3128,43 +3146,14 @@ ArgusHdlcPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (p && length) {
       int retn = 0, offset = 0;
       unsigned short proto = 0;
-      unsigned short value;
-
-#define CHDLC_UNICAST           0x0f
-#define CHDLC_BCAST             0x8f
-#define CHDLC_TYPE_SLARP        0x8035
-#define CHDLC_TYPE_CDP          0x2000
-
-#if defined(_LITTLE_ENDIAN)
-      value = ntohs(*(unsigned short *)p);
-#else
-      value = (*(unsigned short *)p);
-#endif
-      switch (value) {
-         case CHDLC_UNICAST:
-         case CHDLC_BCAST:
-         case CHDLC_TYPE_SLARP:
-         case CHDLC_TYPE_CDP:
-         default:
-            src->ArgusModel->ArgusThisEncaps = ARGUS_ENCAPS_CHDLC;
-            break;
-      }
-
-#if defined(_LITTLE_ENDIAN)
-      proto = ntohs(*(u_short *)&p[2]);
-#else
-      proto = *(u_short *)&p[2];
-#endif
-
-#if !defined(CHDLC_HDRLEN)
-#define CHDLC_HDRLEN      4
-#endif
+      src->ArgusModel->ArgusThisEncaps = ARGUS_ENCAPS_CHDLC;
+      proto = EXTRACT_16BITS(p + 2);
       offset = CHDLC_HDRLEN;
       p = (unsigned char *) (src->ArgusInterface[ind].ArgusPacketBuffer + offset);
       length -= offset;
 
       src->ArgusModel->ArgusThisLength  = length;
-      src->ArgusModel->ArgusSnapLength  = caplen;
+      src->ArgusModel->ArgusSnapLength  = caplen - offset;
       src->ArgusModel->ArgusThisSnapEnd = (src->ArgusInterface[ind].ArgusPacketBuffer + caplen);
 
       switch (proto) {
@@ -3432,14 +3421,14 @@ ArgusPflogPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 }
 
 
-void
-Argus802_11Packet (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
+static void
+Argus802_11Frame(u_char *user, const struct pcap_pkthdr *h, const u_char *p, unsigned int offset)
 {
+   if (!user || !p || !ArgusCaptureContains(h, offset)) return;
    struct ArgusSourceStruct *src = (struct ArgusSourceStruct *) user;
    struct timeval tvpbuf, *tvp = &tvpbuf;
    int ind = src->ArgusThisIndex;
-   unsigned int length = h->len;
-   unsigned int caplen = h->caplen;
+   unsigned int length = h->len - offset;
 
    ArgusGetPcapPkthdrTime(src, h, tvp);
 
@@ -3450,12 +3439,12 @@ Argus802_11Packet (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    src->ArgusModel->ArgusGlobalTime  = *tvp;
 
    src->ArgusModel->ArgusThisLength  = length;
-   src->ArgusModel->ArgusSnapLength  = caplen;
-   src->ArgusModel->ArgusThisSnapEnd = ((u_char *)p) + caplen;
+   src->ArgusModel->ArgusSnapLength  = h->caplen - offset;
+   src->ArgusModel->ArgusThisSnapEnd = (u_char *)p + h->caplen;
 
    src->ArgusModel->ArgusThisEncaps = ARGUS_ENCAPS_802_11;
 
-   if (ArgusProcessPacket (src, (char *)p, length, tvp, ARGUS_802_11_HDR)) {
+   if (ArgusProcessPacket(src, (char *)p + offset, length, tvp, ARGUS_802_11_HDR)) {
       if (ArgusDumpTask->ArgusDumpPacketOnError)
          ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
    } else
@@ -3465,6 +3454,12 @@ Argus802_11Packet (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 #ifdef ARGUSDEBUG
    ArgusDebug (8, "Argus802_11Packet (%p, %p, %p) returning\n", user, h, p);
 #endif
+}
+
+void
+Argus802_11Packet(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
+{
+   Argus802_11Frame(user, h, p, 0);
 }
 
 void
@@ -3479,11 +3474,12 @@ ArgusLtalkPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 void
 ArgusJuniperPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
+   if (!user || !p || !ArgusCaptureContains(h, 4)) return;
    struct ArgusSourceStruct *src = (struct ArgusSourceStruct *) user;
    struct timeval tvpbuf, *tvp = &tvpbuf;
-   struct juniper_l2info_t l2info;
+   struct juniper_l2info_t l2info = {0};
    int ind = src->ArgusThisIndex;
-   unsigned int length = h->len;
+   l2info.pictype = src->ArgusInterface[ind].ArgusPcap.linktype;
    unsigned int caplen = h->caplen;
 
    ArgusGetPcapPkthdrTime(src, h, tvp);
@@ -3495,13 +3491,13 @@ ArgusJuniperPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    src->ArgusModel->ArgusGlobalTime  = *tvp;
 
    if (juniper_parse_header(p, h, &l2info) != 0) {
-      src->ArgusModel->ArgusThisLength  = length - l2info.header_len;
-      src->ArgusModel->ArgusSnapLength  = caplen;
+      src->ArgusModel->ArgusThisLength  = l2info.length;
+      src->ArgusModel->ArgusSnapLength  = l2info.caplen;
       src->ArgusModel->ArgusThisSnapEnd = ((u_char *)p) + caplen;
 
       src->ArgusModel->ArgusThisEncaps = ARGUS_ENCAPS_JUNIPER;
 
-      if (ArgusProcessPacket (src, (char *)p + l2info.header_len, length, tvp, ARGUS_ETHER_HDR)) {
+      if (ArgusProcessPacket (src, (char *)p + l2info.header_len, l2info.length, tvp, ARGUS_ETHER_HDR)) {
          if (ArgusDumpTask->ArgusDumpPacketOnError)
             ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p); 
       } else
@@ -3648,7 +3644,7 @@ juniper_parse_header (const u_char *p, const struct pcap_pkthdr *h, struct junip
         tptr = p+jnx_header_len;
 
         /* ok to read extension length ? */
-///     TCHECK2(tptr[0], 2);
+        if (h->caplen - jnx_header_len < 2) return 0;
         jnx_ext_len = EXTRACT_16BITS(tptr);
         jnx_header_len += 2;
         tptr +=2;
@@ -3656,10 +3652,12 @@ juniper_parse_header (const u_char *p, const struct pcap_pkthdr *h, struct junip
         /* nail up the total length -
          * just in case something goes wrong
          * with TLV parsing */
+        if (jnx_ext_len > h->caplen - jnx_header_len) return 0;
         jnx_header_len += jnx_ext_len;
         
 //      TCHECK2(tptr[0], jnx_ext_len);
-        while (jnx_ext_len > JUNIPER_EXT_TLV_OVERHEAD) {
+        while (jnx_ext_len) {
+            if (jnx_ext_len < JUNIPER_EXT_TLV_OVERHEAD) return 0;
             tlv_type = *(tptr++);
             tlv_len = *(tptr++);
             
@@ -3667,6 +3665,7 @@ juniper_parse_header (const u_char *p, const struct pcap_pkthdr *h, struct junip
             if (tlv_type == 0 || tlv_len == 0)
                 break;
             
+            if (tlv_len > jnx_ext_len - JUNIPER_EXT_TLV_OVERHEAD) return 0;
             juniper_read_tlv_value(tptr, tlv_type, tlv_len);
             switch (tlv_type) {
             case JUNIPER_EXT_TLV_IFD_NAME:
@@ -3696,10 +3695,6 @@ juniper_parse_header (const u_char *p, const struct pcap_pkthdr *h, struct junip
          * to figure out what it is
          */
 //      TCHECK2(p[jnx_header_len+4],1);
-        if(ip_heuristic_guess(p+jnx_header_len+4,l2info->length-(jnx_header_len+4)) == 0)
-            printf("no IP-hdr found!");
-
-        l2info->header_len=jnx_header_len+4;
         return 0; /* stop parsing the output further */
         
     }
@@ -3711,6 +3706,7 @@ juniper_parse_header (const u_char *p, const struct pcap_pkthdr *h, struct junip
     /* search through the cookie table and copy values matching for our PIC type */
     while (lp->s != NULL) {
         if (lp->pictype == l2info->pictype) {
+            if (!l2info->caplen) return 0;
 
             l2info->cookie_len += lp->cookie_len;
 
@@ -3738,6 +3734,8 @@ juniper_parse_header (const u_char *p, const struct pcap_pkthdr *h, struct junip
             }
 #endif
 
+            if (l2info->cookie_len > sizeof(l2info->cookie) ||
+                l2info->cookie_len + 2U > l2info->caplen) return 0;
             l2info->header_len += l2info->cookie_len;
             l2info->length -= l2info->cookie_len;
             l2info->caplen -= l2info->cookie_len;
@@ -3822,6 +3820,7 @@ juniper_parse_header (const u_char *p, const struct pcap_pkthdr *h, struct junip
 //      TCHECK2(p[0],4);
         /* ATM cell relay control word present ? */
         if (l2info->cookie[7] & ATM2_PKT_TYPE_MASK) {
+            if (l2info->caplen < 4) return 0;
             control_word = EXTRACT_32BITS(p);
             /* some control word heuristics */
             switch(control_word) {
@@ -3829,6 +3828,8 @@ juniper_parse_header (const u_char *p, const struct pcap_pkthdr *h, struct junip
             case 0x08000000: /* < JUNOS 7.4 control-word */
             case 0x08380000: /* cntl word plus cell length (56) >= JUNOS 7.4*/
                 l2info->header_len += 4;
+                l2info->length -= 4;
+                l2info->caplen -= 4;
                 break;
             default:
                 break;
@@ -3922,81 +3923,13 @@ struct prism_header {
 void
 ArgusPrismPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
-   struct prism_header *phdr = (struct prism_header *) p;
-   u_int caplen = h->caplen, phdrlen = sizeof (*phdr);
-
-   if (caplen < 4) 
+   if (!user || !p || !ArgusCaptureContains(h, 4)) return;
+   /* Some Prism capture devices report a variable-length AVS header. */
+   if (EXTRACT_32BITS(p) == WLANCAP_MAGIC_COOKIE_V1) {
+      Argus802_11RadioAvsPacket(user, h, p);
       return;
-
-   if (EXTRACT_32BITS(p) == WLANCAP_MAGIC_COOKIE_V1)
-      Argus802_11RadioPacket (user, h, p + PRISM_HDR_LEN);
-
-   if (caplen < PRISM_HDR_LEN)
-      return;
-
-/*
-   ArgusModel->ArgusGlobalTime = *tvp;
-   src->ArgusModel->ArgusGlobalTime  = *tvp;
-   src->ArgusModel->ArgusThisLength  = length;
-   src->ArgusModel->ArgusSnapLength  = caplen;
-   src->ArgusModel->ArgusThisSnapEnd = ((u_char *)ep) + caplen;
-   src->ArgusModel->ArgusThisEncaps  = ARGUS_ENCAPS_PRISM;
-*/
-
-   if (phdr->hosttime.len != 4) {
-
-#define swapl(n)   (((((unsigned long)(n) & 0xFF)) << 24) | \
-         ((((unsigned long)(n) & 0xFF00)) << 8) | \
-         ((((unsigned long)(n) & 0xFF0000)) >> 8) | \
-         ((((unsigned long)(n) & 0xFF000000)) >> 24))
-#define swaps(n)   (((((unsigned short)(n) & 0xFF)) << 8) | (((unsigned short)(n) & 0xFF00) >> 8))
-
-      phdr->msgcode = swapl(phdr->msgcode);
-      phdr->msglen  = swapl(phdr->msglen);
-      phdr->hosttime.did    = swapl(phdr->hosttime.did);
-      phdr->hosttime.status = swaps(phdr->hosttime.status);
-      phdr->hosttime.len    = swaps(phdr->hosttime.len);
-      phdr->hosttime.data   = swapl(phdr->hosttime.data);
-      phdr->mactime.did     = swapl(phdr->mactime.did);
-      phdr->mactime.status  = swaps(phdr->mactime.status);
-      phdr->mactime.len     = swaps(phdr->mactime.len);
-      phdr->mactime.data    = swapl(phdr->mactime.data);
-      phdr->channel.did     = swapl(phdr->channel.did);
-      phdr->channel.status  = swaps(phdr->channel.status);
-      phdr->channel.len     = swaps(phdr->channel.len);
-      phdr->channel.data    = swapl(phdr->channel.data);
-      phdr->rssi.did        = swapl(phdr->rssi.did);
-      phdr->rssi.status     = swaps(phdr->rssi.status);
-      phdr->rssi.len        = swaps(phdr->rssi.len);
-      phdr->rssi.data       = swapl(phdr->rssi.data);
-      phdr->sq.did          = swapl(phdr->sq.did);
-      phdr->sq.status       = swaps(phdr->sq.status);
-      phdr->sq.len          = swaps(phdr->sq.len);
-      phdr->sq.data         = swapl(phdr->sq.data);
-      phdr->signal.did      = swapl(phdr->signal.did);
-      phdr->signal.status   = swaps(phdr->signal.status);
-      phdr->signal.len      = swaps(phdr->signal.len);
-      phdr->signal.data     = swapl(phdr->signal.data);
-      phdr->noise.did       = swapl(phdr->noise.did);
-      phdr->noise.status    = swaps(phdr->noise.status);
-      phdr->noise.len       = swaps(phdr->noise.len);
-      phdr->noise.data      = swapl(phdr->noise.data);
-      phdr->rate.did        = swapl(phdr->rate.did);
-      phdr->rate.status     = swaps(phdr->rate.status);
-      phdr->rate.len        = swaps(phdr->rate.len);
-      phdr->rate.data       = swapl(phdr->rate.data);
-      phdr->istx.did        = swapl(phdr->istx.did);
-      phdr->istx.status     = swaps(phdr->istx.status);
-      phdr->istx.len        = swaps(phdr->istx.len);
-      phdr->istx.data       = swapl(phdr->istx.data);
-      phdr->frmlen.did      = swapl(phdr->frmlen.did);
-      phdr->frmlen.status   = swaps(phdr->frmlen.status);
-      phdr->frmlen.len      = swaps(phdr->frmlen.len);
-      phdr->frmlen.data     = swapl(phdr->frmlen.data);
    }
-
-   if ((phdrlen == PRISM_HDR_LEN) && ((void *)(phdr + 1) == (p + PRISM_HDR_LEN)))
-      Argus802_11Packet (user, h, p + PRISM_HDR_LEN);
+   Argus802_11Frame(user, h, p, PRISM_HDR_LEN);
 
 #ifdef ARGUSDEBUG
    ArgusDebug (8, "ArgusPrismPacket (%p, %p, %p) returning\n", user, h, p);
@@ -4017,17 +3950,11 @@ struct avs_header {
 void
 Argus802_11RadioAvsPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
-   struct avs_header *ahdr = (struct avs_header *) p;
-   u_int32_t caplen = h->caplen, caphdr_len;
-
-   caphdr_len = EXTRACT_32BITS(p + 4);
-   if (caphdr_len < 8)
+   if (!user || !p || !ArgusCaptureContains(h, sizeof(struct avs_header))) return;
+   unsigned int caphdr_len = EXTRACT_32BITS(p + 4);
+   if (caphdr_len < sizeof(struct avs_header) || caphdr_len > h->caplen)
       return;
-   
-   if (caplen < caphdr_len)
-      return;
-   
-   Argus802_11Packet (user, h, (u_char *)(ahdr + 1));
+   Argus802_11Frame(user, h, p, caphdr_len);
 
 #ifdef ARGUSDEBUG 
    ArgusDebug (8, "Argus802_11RadioAvsPacket (%p, %p, %p) returning\n", user, h, p);
@@ -4383,6 +4310,7 @@ ArgusFddiPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 void
 ArgusATMPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 {
+   if (!user || !p || !ArgusCaptureContains(h, ARGUS_ATM_HDR_OFFSET)) return;
    struct ArgusSourceStruct *src = (struct ArgusSourceStruct *) user;
    const u_char *frame = p;
    struct timeval tvpbuf, *tvp = &tvpbuf;
@@ -4396,25 +4324,23 @@ ArgusATMPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
    if (ArgusDumpTask->ArgusDumpPacket)
       ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
 
-   ep = (struct ether_header *) src->ArgusInterface[ind].ArgusPacketBuffer;
+   ep = (struct ether_header *)src->ArgusInterface[ind].ArgusPacketBufferBuffer;
 
    ArgusModel->ArgusGlobalTime = *tvp;
    src->ArgusModel->ArgusGlobalTime  = *tvp;
    src->ArgusInterface[ind].ArgusPacketBuffer = src->ArgusInterface[ind].ArgusPacketBufferBuffer;
 
-   if (caplen > 8) {
-      if (p[0] != 0xaa || p[1] != 0xaa || p[2] != 0x03) {
-         if (caplen > 28) {
-            p += ARGUS_802_6_MAC_HDR_LEN;
-            length -= ARGUS_802_6_MAC_HDR_LEN;
-            caplen -= ARGUS_802_6_MAC_HDR_LEN;
-         } else
-            return;
-      }
-   } else
-      return;
+   if (p[0] != 0xaa || p[1] != 0xaa || p[2] != 0x03) {
+      if (caplen < ARGUS_802_6_MAC_HDR_LEN + ARGUS_ATM_HDR_OFFSET) return;
+      p += ARGUS_802_6_MAC_HDR_LEN;
+      length -= ARGUS_802_6_MAC_HDR_LEN;
+      caplen -= ARGUS_802_6_MAC_HDR_LEN;
+   }
    
-   ep->ether_type = ((p[6] << 8) | p[7]);
+   if (caplen - ARGUS_ATM_HDR_OFFSET > sizeof(src->ArgusInterface[ind].ArgusPacketBufferBuffer) - sizeof(*ep) ||
+       length - ARGUS_ATM_HDR_OFFSET > INT_MAX - sizeof(*ep)) return;
+   memset(ep, 0, sizeof(*ep));
+   memcpy(&ep->ether_type, p + 6, sizeof(ep->ether_type));
    length -= ARGUS_ATM_HDR_OFFSET;
    caplen -= ARGUS_ATM_HDR_OFFSET;
    p += ARGUS_ATM_HDR_OFFSET;
@@ -4791,21 +4717,27 @@ ArgusNullPacket(u_char *user, const struct pcap_pkthdr *h, const u_char *p)
 #endif
 
 
-void *ArgusEventsProcess(void *);
 extern int getArguspidflag (void);
 extern char * ArgusCreatePIDFile (struct ArgusSourceStruct *, char *, char *);
 extern char *ArgusPidFile;
 extern char *ArgusPidPath;
 
 static void
-ArgusDropCapturePrivileges(void)
+ArgusFinishCaptureStartup(void)
 {
    extern uid_t new_uid;
    extern gid_t new_gid;
-   if (new_gid > 0 && setgid(new_gid) < 0)
+   if (geteuid() == 0 && (new_uid || new_gid != (gid_t)-1) && setgroups(0, NULL) < 0)
+      ArgusLog(LOG_ERR, "%s: setgroups: %s", __func__, strerror(errno));
+   if (new_gid != (gid_t)-1 && setgid(new_gid) < 0)
       ArgusLog(LOG_ERR, "%s: setgid: %s", __func__, strerror(errno));
    if (setuid(new_uid > 0 ? new_uid : getuid()) < 0)
       ArgusLog(LOG_ERR, "%s: setuid: %s", __func__, strerror(errno));
+
+   ArgusInitOutputProcess(ArgusOutputTask);
+   if (!ArgusShutDownFlag && !(ArgusSourceTask->status & ARGUS_SHUTDOWN) &&
+       (!getArgusrfile(ArgusSourceTask) || getArgusRealTime(ArgusSourceTask)))
+      ArgusInitEvents(ArgusEventsTask);
 }
 
 #ifdef ARGUS_THREADS
@@ -5044,7 +4976,7 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
          ArgusAddDiscoveredInterfaces(&manager);
       refresh = 0;
       if (startup) {
-         ArgusDropCapturePrivileges();
+         ArgusFinishCaptureStartup();
          startup = 0;
       }
       if (task->ArgusRfileList && !manager.count) break;
@@ -5101,11 +5033,12 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
          }
       }
    }
+   if (startup) ArgusFinishCaptureStartup(); /* allow the shutdown drain */
    if (monitor >= 0) close(monitor);
    if (task->status & ARGUS_SHUTDOWN) ArgusShutDownFlag = 1;
 #else
    ArgusInitSource(task);
-   ArgusDropCapturePrivileges();
+   ArgusFinishCaptureStartup();
    ArgusGetPackets(task);
 #endif
 }
@@ -6088,55 +6021,21 @@ struct ieee80211_radiotap {
 }
 
 void
-ArgusSflowPacket (struct ArgusSourceStruct *src, struct timeval *tvp, const u_char *p, int len)
+ArgusSflowPacket(struct ArgusSourceStruct *src, struct timeval *tvp, const u_char *p,
+                 int caplen, int length, int protocol)
 {
-// int ind = src->ArgusThisIndex;
-   unsigned int caplen;
-   unsigned int length;
-
-/*
-   if (ArgusDumpTask->ArgusDumpPacket)
-      ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
-*/
-
-   if ((src != NULL) && (tvp != NULL) && (p != NULL) && (len > 0)) {
-      unsigned int ind = src->ArgusThisIndex;
-
-      caplen = (unsigned int)len;
-      length = caplen;
-
-      ArgusModel->ArgusGlobalTime = *tvp;
-      src->ArgusModel->ArgusGlobalTime  = *tvp;
-      src->lasttime = *tvp;
-
-      src->ArgusModel->ArgusMatchProtocol = 0;
-
-      if (p && (length >= sizeof(struct ether_header))) {
-         struct ether_header *ep;
- 
-         ArgusCountPacket(&src->ArgusInterface[ind], length);
-         src->ArgusInterface[ind].ArgusPacketBuffer = (u_char *) p;
-         ep = (struct ether_header *) p;
-
-         src->ArgusModel->ArgusThisLength  = length;
-         src->ArgusModel->ArgusSnapLength  = caplen;
-         src->ArgusModel->ArgusThisSnapEnd = ((u_char *)ep) + caplen;
-         src->ArgusModel->ArgusThisEncaps  = ARGUS_ENCAPS_ETHER;
-/*
-         if (ArgusProcessPacket (src, (char *)ep, length, tvp, ARGUS_ETHER_HDR)) {
-            if (ArgusDumpTask->ArgusDumpPacketOnError)
-               ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
-         } else
-            if (ArgusDumpTask->ArgusDumpPacketOnProtocol && src->ArgusModel->ArgusMatchProtocol)
-               ArgusDumpPacket(src->ArgusInterface[ind].ArgusDump, h, p);
-*/
-         ArgusProcessPacket (src, (char *)ep, length, tvp, ARGUS_ETHER_HDR);
-      }
-   }
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (8, "ArgusSflowPacket (%p, %p, %p, %d) returning\n", src, tvp, p, len);
-#endif
+   struct ArgusInterfaceStruct *inf = &src->ArgusInterface[src->ArgusThisIndex];
+   struct ArgusModelerStruct *model = src->ArgusModel;
+   ArgusModel->ArgusGlobalTime = model->ArgusGlobalTime = src->lasttime = *tvp;
+   ArgusCountPacket(inf, length);
+   inf->ArgusPacketBuffer = (u_char *)p;
+   model->ArgusMatchProtocol = 0;
+   model->ArgusThisLength = length;
+   model->ArgusSnapLength = caplen;
+   model->ArgusThisSnapEnd = (u_char *)p + caplen;
+   model->ArgusThisEncaps = protocol == ARGUS_ETHER_HDR ? ARGUS_ENCAPS_ETHER :
+                            protocol == ETHERTYPE_IP ? ARGUS_ENCAPS_IP : ARGUS_ENCAPS_IPV6;
+   ArgusProcessPacket(src, (char *)p, length, tvp, protocol);
 }
 
 /*-

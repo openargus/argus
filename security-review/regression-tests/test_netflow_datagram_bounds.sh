@@ -108,7 +108,7 @@ v1_entry = bytes(48)
 v5_entry = struct.pack(
     "!IIIHHIIIIHHBBBBHHBBH",
     0xC0000201, 0xC0000202, 0, 1, 2, 1, 60, 100, 200,
-    12345, 443, 0, 0x10, 6, 0, 0, 0, 24, 24, 0,
+    12345, 443, 0, 0x10, 6, 0, 64512, 64513, 24, 24, 0,
 )
 v6_entry = bytes(52)
 v7_entry = bytes(52)
@@ -152,6 +152,12 @@ v9_very_long_data = flowset(256, struct.pack(
 ))
 valid_v9 = v9_header(2) + v9_template + v9_data
 valid_v5 = v5_header(1) + v5_entry
+asn_template = flowset(0, struct.pack("!HH", 300, 6) + v9_template_body[4:] + struct.pack("!HHHH", 16, 2, 17, 4))
+asn_data = flowset(300, v9_data[4:] + struct.pack("!HI", 64512, 4200000017))
+write_pcap("asn", [valid_v5, v9_header(2) + asn_template + asn_data] * 12)
+# Keep this output-pressure check within the template's 30-minute lifetime.
+write_pcap_frames("paced_output", [(ethernet_ipv4_udp(v9_header(1) + asn_template), 1)] +
+                  [(ethernet_ipv4_udp(v9_header(1) + asn_data), 2)] * 4096)
 
 payloads = {
     # No complete version field and the report's v5 version-only reproduction.
@@ -596,7 +602,67 @@ run_offline_case "NetFlow v9 datagram staging limit" "v9_template_datagram_limit
 run_offline_case "NetFlow v9 cache expiry reclaims exporter slot" "v9_template_cache_expiry" yes 1 "$pool_config"
 run_offline_case "NetFlow v9 template-count cache limit" "v9_template_count_cache_limit" no
 run_offline_case "NetFlow v9 template-byte cache limit" "v9_template_byte_cache_limit" no
-run_offline_case "NetFlow v9 data record limit" "v9_data_record_limit" yes 1024
+echo 'ARGUS_NETFLOW_MAX_EXPANSION=65536' > "$WORKDIR/dense.conf"
+run_offline_case "NetFlow v9 high expansion retains the record limit" "v9_data_record_limit" yes 1024 "$WORKDIR/dense.conf"
+run_offline_case "NetFlow v9 default byte expansion budget" "v9_data_record_limit" yes
+count=$(netflow_record_count "$WORKDIR/v9_data_record_limit.argus")
+if [ "$count" -gt 0 ] && [ "$count" -lt 1024 ] && grep -q 'datagram budget=' "$WORKDIR/v9_data_record_limit.log"; then
+   pass "bounded NetFlow v9 expansion ($count records)"
+else
+   fail "default expansion budget did not bound and report dense input"
+fi
+run_offline_case "NetFlow v5/v9 ASN" "asn" yes 24
+python3 - "$WORKDIR/asn.argus" <<'PY' || fail "incorrect ASN wire fields"
+from collections import Counter
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+counts = Counter()
+pos = 0
+while pos < len(data):
+    kind, _, words = struct.unpack_from('!BBH', data, pos)
+    end = pos + 4 * words
+    assert pos < end <= len(data)
+    if kind >> 4 == 3:
+        pos += 4
+        while pos < end:
+            kind, subtype, _, words = data[pos:pos+4]
+            if kind == 0x32:
+                assert words == 3
+                counts[struct.unpack_from('!II', data, pos + 4)] += 1
+            words = 1 if kind & 128 else int.from_bytes(data[pos+2:pos+4], 'big') if subtype & 128 else words
+            assert words and pos + 4 * words <= end
+            pos += 4 * words
+    pos = end
+assert counts == {(64512, 64513): 12, (64512, 4200000017): 12}, counts
+PY
+python3 - "$ARGUS_BIN" "$WORKDIR" <<'PY' || fail "NetFlow output pacing or healthy destination drain"
+import pathlib, struct, subprocess, sys
+root = pathlib.Path(sys.argv[2])
+config = root / 'queue.conf'
+config.write_text('ARGUS_NETFLOW_QUEUE_BYTES=65536\n')
+healthy = root / 'healthy.argus'
+with (root / 'paced.log').open('wb') as log:
+    with subprocess.Popen([sys.argv[1], '-X', '-F', str(config), '-H', '64', '-P', '0',
+                           '-r', f'cisco:{root}/paced_output.pcap', '-w', '-', '-w', str(healthy)],
+                          stdout=subprocess.PIPE, stderr=log) as proc:
+        try:
+            assert proc.wait(timeout=20) == 1  # configured stdout remained unread
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+assert 'NetFlow output queue full' in (root / 'paced.log').read_text()
+data = healthy.read_bytes()
+count, stops, pos = 0, [], 0
+while pos < len(data):
+    kind, cause, words = struct.unpack_from('!BBH', data, pos)
+    assert words and pos + words * 4 <= len(data)
+    pos += words * 4
+    if kind >> 4 == 3:
+        count += 1
+    if kind >> 4 == 8 and cause >> 4 == 3:
+        stops.append(pos)
+assert count == 4096 and stops == [len(data)], (count, stops)
+PY
 run_offline_case "NetFlow v9 data FlowSet work limit" "v9_data_flowset_limit" no 0
 run_multi_source_case "NetFlow v9 concurrent source models" "v9_multi_source_a" "v9_multi_source_b" 2
 run_offline_case "NetFlow valid v5 record" "valid_v5" yes

@@ -325,6 +325,7 @@ ArgusLoadList(struct ArgusListStruct *l1, struct ArgusListStruct *l2)
       l1->count = 0;
 
 #if defined(ARGUS_THREADS)
+      pthread_cond_broadcast(&l1->cond); /* producers waiting for queue capacity */
       pthread_mutex_unlock(&l2->lock);
       pthread_mutex_unlock(&l1->lock);
 #endif
@@ -1059,7 +1060,8 @@ ArgusSetTableHash(struct ArgusModelerStruct *model, struct ArgusHashStruct *key,
 #endif
       key->table_hash = ArgusSipHash24(model->ArgusFlowHashInit, key->key, len);
    /* Scale uniform 32-bit hash bits to [0, size) without an integer divide. */
-   key->bucket = ((uint64_t)(uint32_t)key->table_hash * (unsigned int)model->ArgusHashTableSize) >> 32;
+   unsigned int buckets = model->ArgusHashTable ? model->ArgusHashTable->size : model->ArgusHashTableSize;
+   key->bucket = ((uint64_t)(uint32_t)key->table_hash * buckets) >> 32;
 }
 
 int
@@ -1067,8 +1069,9 @@ ArgusCreateFlowKey (struct ArgusModelerStruct *model, struct ArgusSystemFlow *fl
 {
    unsigned int *key = hstruct->key;
    int len = flow->hdr.argus_dsrvl8.len - 1;
-   int ipv4_fragment = len == 4 && (flow->hdr.argus_dsrvl8.qual & (ARGUS_FRAGMENT | 0x1f)) ==
-                                   (ARGUS_FRAGMENT | ARGUS_TYPE_IPV4);
+   unsigned int family = flow->hdr.argus_dsrvl8.qual & (ARGUS_FRAGMENT | 0x1f);
+   int ipv6_fragment = len == 10 && family == (ARGUS_FRAGMENT | ARGUS_TYPE_IPV6);
+   int ipv4_fragment = len == 4 && family == (ARGUS_FRAGMENT | ARGUS_TYPE_IPV4);
 
    /* No VLAN/MPLS/MAC suffix or padding for a classic IPv4 or IPv6 tuple. */
    if (model->ArgusFlowKey == ARGUS_FLOW_KEY_CLASSIC5TUPLE) {
@@ -1077,7 +1080,7 @@ ArgusCreateFlowKey (struct ArgusModelerStruct *model, struct ArgusSystemFlow *fl
          ArgusSetTableHash(model, hstruct, 4);
          return 0;
       }
-      if (len == 10) {
+      if (len == 10 && !ipv6_fragment) {
          memcpy(key, &flow->flow_un, 10 * sizeof(*key));
          ArgusSetTableHash(model, hstruct, 10);
          return 0;
@@ -1099,6 +1102,13 @@ ArgusCreateFlowKey (struct ArgusModelerStruct *model, struct ArgusSystemFlow *fl
          }
          /* Distinguish a fragment key from a four-word transport tuple.
           * A zero word and swapping addresses leave the exported XOR hash alone. */
+         *key++ = 0;
+         hstruct->len++;
+      } else if (ipv6_fragment) {
+         if (flow->hdr.argus_dsrvl8.qual & ARGUS_DIRECTION) {
+            memcpy(hstruct->key, flow->fragv6_flow.ip_dst, 16);
+            memcpy(hstruct->key + 4, flow->fragv6_flow.ip_src, 16);
+         }
          *key++ = 0;
          hstruct->len++;
       }
@@ -1292,8 +1302,7 @@ ArgusZeroRecord (struct ArgusFlowStruct *flow)
 
             case ARGUS_FLOW_INDEX: {
                struct ArgusFlow *tflow = (struct ArgusFlow *)flow->dsrs[i];
-               if (flow->canon.net.hdr.subtype != ARGUS_NETWORK_SUBTYPE_FRAG ||
-                   (tflow->hdr.argus_dsrvl8.qual & 0x1f) != ARGUS_TYPE_IPV4)
+               if (flow->canon.net.hdr.subtype != ARGUS_NETWORK_SUBTYPE_FRAG)
                   tflow->hdr.argus_dsrvl8.qual &= ~ARGUS_FRAGMENT;
                break;
             }
@@ -1360,20 +1369,8 @@ ArgusZeroRecord (struct ArgusFlowStruct *flow)
                         switch (net->hdr.subtype) {
                             case ARGUS_NETWORK_SUBTYPE_FRAG: {
                                struct ArgusFragObject *frag = &net->net_union.frag;
-                               struct ArgusFragOffsetStruct *fragOffset = frag->offsets.nxt;
-
-                               /* A report consumes counters, not the IPv4 datagram.
-                                * An orphan can still acquire a parent before expiry. */
-                               if ((flow->canon.flow.hdr.argus_dsrvl8.qual & 0x1f) == ARGUS_TYPE_IPV4) {
-                                  frag->fragnum = frag->totbytes = frag->maxfraglen = 0;
-                                  break;
-                               }
-
-                              while ((fragOffset = frag->offsets.nxt) != NULL) {
-                                 frag->offsets.nxt = fragOffset->nxt;
-                                 free(fragOffset);
-                              }
-                               bzero((char *)frag, sizeof(struct ArgusFragObject));
+                               /* Reports consume interval counters, not datagram coverage. */
+                               frag->fragnum = frag->totbytes = frag->maxfraglen = 0;
                                break;
                             }
 
@@ -1598,6 +1595,7 @@ ArgusDeleteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *cli
       client->fd = -1;
    }
 #ifdef ARGUS_SASL
+   ArgusEndAuthentication(client);
    if (client->sasl_conn != NULL)
       sasl_dispose(&client->sasl_conn);
 #endif
@@ -1662,7 +1660,7 @@ ArgusCheckOutputFile(struct ArgusOutputStruct *output, struct ArgusClientData *c
       return 0;
    if (ArgusCloseFile || stat(sock->filename, &path) < 0 ||
        current.st_dev != path.st_dev || current.st_ino != path.st_ino) {
-      int fd = open(sock->filename, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK, 0644);
+      int fd = open(sock->filename, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_NOFOLLOW, 0644);
       if (fd < 0)
          goto failed;
       if (close(sock->fd) < 0) {
@@ -1826,6 +1824,14 @@ ArgusWriteSocket (struct ArgusOutputStruct *output, struct ArgusClientData *clie
          }
 
       } else {
+         /* A slow destination retains copies even after the shared batch drains. */
+         if ((rec->hdr.type & 0xf0) == ARGUS_NETFLOW && output->ArgusModel &&
+             list->count + (asock->rec != NULL) >= output->ArgusModel->ArgusCiscoQueueBytes / sizeof(*rec)) {
+            ArgusLog(LOG_WARNING, "NetFlow output queue full, closing destination %s",
+                     asock->filename ? asock->filename : "client");
+            if (asock->filename && !client->host) output->ArgusFileError = 1;
+            return -1;
+         }
          if (list->count >= ArgusMaxListLength) {
             if (ArgusWriteOutSocket(output, client) < 0) {
                if (asock->errornum >= ARGUS_MAXERROR)

@@ -100,6 +100,7 @@ struct ArgusCiscoHeaderContext {
    int counter;
    unsigned int data_flowsets;
    unsigned int data_records;
+   unsigned int record_budget;
    unsigned int template_updates;
    uint32_t flow_sequence;
    uint32_t sys_uptime;
@@ -428,13 +429,13 @@ ArgusLogCiscoTemplateCacheLimit(struct ArgusQueueStruct *tqueue)
 }
 
 static void
-ArgusLogCiscoDataRecordLimit(struct ArgusQueueStruct *tqueue)
+ArgusLogCiscoDataRecordLimit(struct ArgusQueueStruct *tqueue, unsigned int budget)
 {
    if (tqueue != NULL && !(tqueue->status & ARGUS_CISCO_DATA_RECORD_LIMIT_LOGGED)) {
       ArgusLog(LOG_WARNING,
-         "Argus NetFlow v9 data record limit reached (flowset=%u datagram=%u); skipping remaining records\n",
+         "Argus NetFlow v9 data record limit reached (flowset=%u datagram budget=%u); skipping remaining records\n",
          (unsigned int)ARGUS_CISCO_DATA_RECORD_FLOWSET_MAX,
-         (unsigned int)ARGUS_CISCO_DATA_RECORD_DATAGRAM_MAX);
+         budget);
       tqueue->status |= ARGUS_CISCO_DATA_RECORD_LIMIT_LOGGED;
    }
 }
@@ -639,6 +640,9 @@ ArgusParseCiscoRecord (struct ArgusModelerStruct *model, void *input)
                    context.counter             = ntohs(ArgusNetFlow->count);
                    context.data_flowsets       = 0;
                    context.data_records        = 0;
+                   uint64_t records = (uint64_t)input_length * model->ArgusCiscoExpansion / sizeof(struct ArgusRecordStruct);
+                   context.record_budget = records < ARGUS_CISCO_DATA_RECORD_DATAGRAM_MAX ? records : ARGUS_CISCO_DATA_RECORD_DATAGRAM_MAX;
+                   if (context.record_budget == 0) context.record_budget = 1;
                    context.template_updates    = 0;
                    context.source              = NULL;
                    if (!ArgusSetCiscoExporter(&context.exporter, model->ArgusThisFlow,
@@ -928,8 +932,8 @@ ArgusParseCiscoRecord (struct ArgusModelerStruct *model, void *input)
                         asn->hdr.subtype            = 0;
                         asn->hdr.argus_dsrvl8.qual  = 0;
                         asn->hdr.argus_dsrvl8.len   = 3;
-                        asn->src_as                 = ArgusNetFlow->src_as;
-                        asn->dst_as                 = ArgusNetFlow->dst_as;
+                        asn->src_as                 = ntohs(ArgusNetFlow->src_as);
+                        asn->dst_as                 = ntohs(ArgusNetFlow->dst_as);
                         flow->dsrindex |= 1 << ARGUS_ASN_INDEX;
                         flow->dsrs[ARGUS_ASN_INDEX] = (void *)asn;
                      }
@@ -1112,8 +1116,8 @@ ArgusParseCiscoRecord (struct ArgusModelerStruct *model, void *input)
                         asn->hdr.subtype            = 0;
                         asn->hdr.argus_dsrvl8.qual  = 0;
                         asn->hdr.argus_dsrvl8.len   = 3;
-                        asn->src_as                 = ArgusNetFlow->src_as;
-                        asn->dst_as                 = ArgusNetFlow->dst_as;
+                        asn->src_as                 = ntohs(ArgusNetFlow->src_as);
+                        asn->dst_as                 = ntohs(ArgusNetFlow->dst_as);
                         flow->dsrindex |= 1 << ARGUS_ASN_INDEX;
                         flow->dsrs[ARGUS_ASN_INDEX] = (void *)asn;
                      }
@@ -1296,8 +1300,8 @@ ArgusParseCiscoRecord (struct ArgusModelerStruct *model, void *input)
                         asn->hdr.subtype            = 0;
                         asn->hdr.argus_dsrvl8.qual  = 0;
                         asn->hdr.argus_dsrvl8.len   = 3;
-                        asn->src_as                 = ArgusNetFlow->src_as;
-                        asn->dst_as                 = ArgusNetFlow->dst_as;
+                        asn->src_as                 = ntohs(ArgusNetFlow->src_as);
+                        asn->dst_as                 = ntohs(ArgusNetFlow->dst_as);
                         flow->dsrindex |= 1 << ARGUS_ASN_INDEX;
                         flow->dsrs[ARGUS_ASN_INDEX] = (void *)asn;
                      }
@@ -1488,7 +1492,6 @@ typedef struct value {
    };
 } value_t;
 
-
 static struct ArgusRecord *
 ArgusParseCiscoRecordV9Data (struct ArgusParserStruct *parser, struct ArgusModelerStruct *model, struct ArgusQueueStruct *tqueue, struct ArgusCiscoHeaderContext *context, u_char *ptr, int len)
 {
@@ -1564,7 +1567,7 @@ ArgusParseCiscoRecordV9Data (struct ArgusParserStruct *parser, struct ArgusModel
 
                while (record_len <= (size_t)(end - sptr) &&
                       flowset_records < ARGUS_CISCO_DATA_RECORD_FLOWSET_MAX &&
-                      context->data_records < ARGUS_CISCO_DATA_RECORD_DATAGRAM_MAX) {
+                       context->data_records < context->record_budget) {
                    unsigned char recordbuf[4098];
                    struct ArgusDSRHeader *dsr = (struct ArgusDSRHeader *) &recordbuf[4];
                   bzero(flow, sizeof(*flow));
@@ -2212,8 +2215,8 @@ ArgusParseCiscoRecordV9Data (struct ArgusParserStruct *parser, struct ArgusModel
               }
               if (record_len <= (size_t)(end - sptr) &&
                   (flowset_records >= ARGUS_CISCO_DATA_RECORD_FLOWSET_MAX ||
-                   context->data_records >= ARGUS_CISCO_DATA_RECORD_DATAGRAM_MAX))
-                 ArgusLogCiscoDataRecordLimit(tqueue);
+                    context->data_records >= context->record_budget))
+                  ArgusLogCiscoDataRecordLimit(tqueue, context->record_budget);
                 src->lasttime = model->ArgusGlobalTime;
 
             } else {

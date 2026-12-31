@@ -280,7 +280,7 @@ document for why the split exists.
 | 3 | `ARGUS_METER_DSR` (metric) | `0x10` | `ArgusMetricStruct` | **Sensor** | Packet/byte/appbyte counters, src & dst — direct packet-dynamics measurement |
 | 4 | `ARGUS_AGR_DSR` | `0x60` | `ArgusAgrStruct` | **Client** (`racluster`, `racount`) | Aggregation count + activity/idle stats across *multiple* records — inherently a multi-record client capability, not a per-packet sensor one |
 | 5 | `ARGUS_NETWORK_DSR` | `0x30` | `ArgusNetworkStruct` (union: TCP/ICMP/UDT/RTP/IGMP/DHCP/ESP/ARP/PRP/AH/LCP/ISIS) | **Sensor** | Protocol-specific state (e.g. TCP handshake/seq/ack or bounded PRP supervision observations), all derived from packet content |
-| 5 *(shares slot)* | `ARGUS_FRAG_DSR` | — | `ArgusFragObject` | **Sensor** | IP fragmentation reassembly state — mutually exclusive with `ARGUS_NETWORK_DSR` per record (a record is either about fragmentation or normal protocol state, never both), so the shared index is safe |
+| 5 *(shares slot)* | `ARGUS_NETWORK_SUBTYPE_FRAG` | `0x30/0x45` | `ArgusFragSummary` | **Sensor** | Five-word Network DSR: 32-bit fragment count and ID, followed by 16-bit total length, current length, maximum fragment length and zero padding. |
 | 6 | `ARGUS_VLAN_DSR` | `0x40` | `ArgusVlanStruct` | **Sensor** | Source/dest VLAN IDs, read directly from the 802.1Q header |
 | 7 | `ARGUS_MPLS_DSR` | `0x44` | `ArgusMplsStruct` | **Sensor** | Source/dest MPLS labels, read directly from the MPLS shim header |
 | 8 | `ARGUS_JITTER_DSR` | `0x46` | `ArgusJitterStruct` | **Sensor** | Active/idle jitter statistics — computed from inter-packet arrival timing at capture time |
@@ -322,6 +322,17 @@ subtype bit, interface names retain their existing text interpretation. Older sF
 used the literal `sfl0` and do not identify the original sub-agent. Clients that assume `inf`
 is always text may show an empty or incorrect interface for new sFlow records.
 
+Raw IPv4/IPv6 sampled headers retain their IP tuples. Flow byte counts use
+the sampled frame length minus stripped bytes; the header sample length bounds
+all reads. No sampling-rate multiplier is applied.
+
+Fragment tracker records use Network DSR `0x30/0x45`. Count and maximum fragment
+length describe the reporting interval. The fragment ID, observed byte coverage
+(current length) and terminal length, when known, stay with the datagram across
+reports. Qualifier `0x20` indicates an out-of-order observation. Multi-byte fields
+use network byte order. An attached child can contribute to a parent report rather
+than producing a separate tracker record.
+
 For IPv4 fragment flows and their parents, IP Attribute qualifier `0x40` records an overlap
 observed in the reporting interval. `0x80` records a fragment with no usable byte range and
 adds one trailing network-order word after the ordinary IP attributes: a sampled IPv4 ID
@@ -330,7 +341,7 @@ but cannot fill a gap or complete a datagram. Capture truncation alone is not an
 With user-data capture enabled, the parent receives the contiguous captured application prefix
 in the appropriate direction, up to its capture limit. Missing bytes are never zero-filled.
 
-**Note on `ARGUS_ASN_DSR` (index 20):** the sensor's `ArgusNetflow.c` (NetFlow v9/IPFIX *import* path) also
+**Note on `ARGUS_ASN_DSR` (index 20):** the sensor's `ArgusNetflow.c` (NetFlow *import* path) also
 writes this DSR. This is not a counterexample to the sensor/client rule above — it's consistent with it: a
 NetFlow v9 exporter (typically a router) can embed an ASN value that it derived from its own routing table
 before ever sending the record to Argus. The Argus sensor is not deriving the ASN from packet content in

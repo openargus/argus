@@ -216,8 +216,8 @@ ARGUS_HASHTABLE_SIZE=65536
 `ARGUS_FLOW_CACHE_MAX_FLOWS` limits live flows across all sources (default 1,000,000).
 Reaching the limit can leave gaps in coverage; flow-cache refusals are not reported in the MAR stream.
 Allow additional memory for output queues, captured data and each source model's bucket
-array, including each sFlow exporter. The default array reserves 128 MiB per model on
-64-bit systems. See [table sizing](configuration.md#flow-model) before reducing it.
+array. On a 64-bit system the default reserves 128 MiB per ordinary model and
+at most 512 KiB per sFlow exporter. See [table sizing](configuration.md#flow-model).
 
 ```bash
 # Check for actual memory leaks (generic tool, not Argus-specific)
