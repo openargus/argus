@@ -363,6 +363,18 @@ Review all seven jobs on the candidate. When hosted arm64 capacity
 recovers, restore `macos-latest` at the shared `macos-runner` anchor
 and verify all three macOS jobs again.
 
+## 2026-12-24 — Codex — Argus project introduction
+
+Revised the [README](../README.md) on `main` at `47b2755`. The IETF
+sources distinguish the 1992 Internet Accounting talk from the 1994
+Argus 1.3 presentation during RMON 2 discussions. Verified all 17 local
+references in the checkout and a fresh RC archive. On macOS arm64,
+all 34 deterministic regression scripts passed after rerunning with
+local socket access. Skipped stress and Linux for this documentation
+change. The maintainer dates the project to 1983. Review the 1984 dates
+in the older [plain text](../README) and [reStructuredText](../README.rst)
+introductions before publication.
+
 ## 2026-12-31 — OpenCode — December 31 Strix sensor assessment
 
 `54b0709` on `strix_12_31` addresses the 23 findings in `argus_7a04`.
