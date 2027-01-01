@@ -240,9 +240,24 @@ after rewriting.
 | `ARGUS_MAR_INTERFACE_REPORTING` | none | `yes` reports observed interface transitions: carrier down/up, configuration changes and removal; it also reports the current inventory after missed notifications. Default `no`. Works with a zero status interval. |
 
 Either interface setting enables one initial baseline per monitored live interface.
-Set both for periodic snapshots **and** transitions. If a change is observed at a
-periodic deadline, both reasons are reported. On a capture model the records travel
-with FARs on their normal status interval. Offline replay emits neither kind.
+For example, to take a snapshot every ten seconds and report transitions between
+snapshots, use the following settings with readers and relays that support
+interface MAR body version 2:
+
+```conf
+ARGUS_MAR_INTERFACE_INTERVAL=10
+ARGUS_MAR_INTERFACE_REPORTING=yes
+```
+
+Threaded macOS and Linux builds use kernel notifications when available.
+The kernel can combine rapid changes, so even a threaded sensor can miss
+a brief loss of carrier.
+Non-threaded builds check the inventory at `ARGUS_INTERFACE_SCAN_INTERVAL`
+and at snapshot deadlines. A change that reverses between scans can go
+unobserved. A transition does not restart the periodic timer. If a change
+coincides with a periodic deadline, both reasons are reported. On a capture
+model the records travel with FARs on their normal status interval. Offline
+replay emits neither kind.
 
 **Note:** file output is `ARGUS_OUTPUT_FILE`, remote output is `ARGUS_OUTPUT_STREAM` — they are not
 interchangeable via a single variable. `-S`/`ARGUS_FLOW_STATUS_INTERVAL` sets the flow-status report

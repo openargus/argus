@@ -597,6 +597,10 @@ Set to yes to report observed carrier transitions, configuration changes,
 removals and resynchronization after missed notifications. Default: no.
 This works with a zero interface status interval. Set both directives for
 periodic status and transition records. Either mode emits an initial baseline.
+Threaded macOS and Linux builds use kernel notifications when available.
+The kernel can combine rapid changes and omit a brief loss of carrier.
+Non-threaded builds scan at ARGUS_INTERFACE_SCAN_INTERVAL and at periodic
+snapshot deadlines. Brief transitions between scans can be missed.
 Changes are timestamped at observation. On a live capture model the marker is
 queued with pending flow reports and becomes due on the normal flow status
 interval. A continuing flow keeps its reporting interval across the marker.

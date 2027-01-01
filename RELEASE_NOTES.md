@@ -16,9 +16,10 @@ independently enables transition records (default `no`). To retain both kinds
 from the earlier interval-only prototype, set both directives. Readers and
 relays must support MAR cause `0xa0`, interface body version `2` within v5
 framing. The observation time, sensor ID and four-byte capture interface ID
-occupy the v1 MAR slots. Update and restart the readers and relays before
-switching sensors; the updated clients also read the prefixed v1 interface
-body. Ordinary START, STATUS and STOP keep their existing layouts.
+occupy the v1 MAR slots. Leave both settings disabled until compatible
+readers and relays are in place. Older readers can interpret interface
+names as packet counters. Ordinary START, STATUS and STOP keep their
+existing layouts.
 Changes enter the capture model's status queue at observation time and
 are reported on the normal FAR interval without splitting active flows. See the
 [interface observation format](docs/data-model.md#interface-observations).

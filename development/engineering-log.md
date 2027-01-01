@@ -465,3 +465,69 @@ passed 20/20 iterations. A second build with `--without-threads
 --without-nanoseconds` passed `test_interface_mar.sh` and
 `test_ipv4_fragment_capture.sh`. Linux and the root-to-service credential
 transition remain unverified on the combined revision.
+
+## 2027-01-01 — OpenCode — `interfaceStatus` review
+
+On macOS 27.3 arm64, `bcec4c2` passed `test_interface_mar.sh` in all four
+threading and timestamp combinations. `run_all.sh` passed 38/38 by default
+(20/20 stress iterations) and 37/37 with `--without-threads
+--without-nanoseconds` and stress skipped. Live `lo0` checks covered both
+settings, `-X`, pause/resume and final STOP. Offline `babel.pcap` emitted
+no interface MARs. See the [client results](releases/5.2.0/client-handoff.md#interface-mar-review).
+
+**Open: periodic snapshots under continuous capture.** Use monitor ID `42`,
+`ARGUS_MONITOR_ID_INCLUDE_INF=yes`, `ARGUS_MAR_INTERFACE_INTERVAL=0.5`,
+`ARGUS_MAR_INTERFACE_REPORTING=yes` and `-i lo0 -S 1 -M 1`. Filter capture
+to one loopback UDP pair. Send eight-byte payloads for six seconds with a
+1 ms delay between sends, then allow 250 ms before SIGTERM. All four builds
+accounted for 3,696 packets in six FARs and in STATUS plus STOP, with zero
+reported drops. Threaded builds emitted 12–13 periodic observations after
+INITIAL. Both inline builds emitted zero. Packet callbacks can advance
+`ArgusUpdateTime()` before the capture loop checks it at `ArgusSource.c:5267`.
+Service the inline inventory independently and repeat under sustained input.
+
+**Open: corpus build.** `sh security-review/fuzz/build.sh plain` failed to
+link. Adding `argus/ArgusInterfaceMar.c` to the source list in a disposable
+copy allowed all 735 saved inputs to pass. Repeat on the corrected branch.
+Linux, live carrier changes and updated reader/relay qualification remain open.
+
+## 2027-01-01 — OpenCode — Inline interface reporting and corpus build
+
+Working tree on `interfaceStatus` at `bcec4c2`. The live loop now checks
+inventory deadlines after dispatch even when a packet has serviced the flow
+timer. The [fixture](../tests/interface-mar.c) forces three such deadlines
+while one flow stays open. Both non-threaded CI builds run it. The corpus
+build includes `ArgusInterfaceMar.c`. The installation sample leaves both
+options commented out pending [reader qualification](releases/5.2.0/client-handoff.md#interface-mar-review).
+
+**Local checks, macOS 27.3 arm64.** All four threading/precision combinations
+passed `test_interface_mar.sh` and the six-second UDP check above. Both
+inline builds emitted 12 periodic records. Repeating for 21 seconds with
+`ARGUS_MAR_INTERFACE_INTERVAL=10` and `-S 5 -M 5` gave INITIAL and two
+periodic observations at 10.01–10.08 and 20.07–20.15 seconds. The original
+inline microsecond build on the same input emitted one at 14.38 seconds.
+Each stream accounted for 13,063 packets in five FARs and STATUS plus STOP,
+with zero reported drops and one terminal STOP. Offline `babel.pcap` matched
+all 14 prior FARs by time, identity and directional counts in each build.
+
+`run_all.sh` passed 38/38 by default (20/20 stress) and 37/37 without threads
+or nanoseconds (stress skipped). Clang ASan/UBSan with alignment checks
+disabled passed the interface fixture in both threading modes. The default
+`sh security-review/fuzz/build.sh plain` build replayed 735/735 saved inputs.
+Run hosted CI, Linux live capture and real carrier changes on the candidate.
+
+## 2027-01-01 — OpenCode — Ubuntu qualification of `interfaceStatus`
+
+[V045](releases/5.2.0/verification.md#v045) covers the local fixes on
+`bcec4c2`. All four Linux arm64 builds passed regression, credential,
+sustained capture and live ordering checks. Both threaded builds passed
+100 veth cycles each. The corpus harness now uses configured TI-RPC flags;
+all 735 saved inputs passed on Linux and macOS. Brief outages can escape
+kernel notifications or polling. The [client handoff](releases/5.2.0/client-handoff.md#interface-mar-review)
+describes how to interpret the observed carrier fields.
+
+**Maintainer decision:** Qualify readers and relays during the clients
+release cycle. Keep sensor interface reporting opt-in.
+
+**Next:** Run hosted CI and independent review on the integrated revision
+including the timer fix (`6795855`) and corpus build fix (`c4bcd81`).

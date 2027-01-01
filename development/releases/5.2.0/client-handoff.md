@@ -216,3 +216,45 @@ one earlier buffered flow, down at `t+2.250`, up at `t+3.750` with IPv4
 packet time. A later 17-address up occupies one pending status-queue entry and
 is delivered in two wire records during normal shutdown. Compare `stime` for
 the marker with the flow's full `stime`–`ltime` range.
+
+### Interface MAR review
+
+**Maintainer decision, 2027-01-01:** Qualify interface MAR decoding, archive
+rotation, rewriting and `radium` relay delivery during the clients release
+cycle. Both interface reporting settings remain off by default in the sensor
+and installation sample. Enable them only on paths with compatible readers.
+
+Sensor `bcec4c2`, clients `ac435383`, macOS arm64: on the packet-free fixture
+above, `ra -F /dev/null -n -M man -r observations.argus -c , -s stime,srcid,inf,spkts`
+displayed `42.0.0.0`, an empty `inf` and `7310034288137823021` packets.
+`radsrs` also interpreted the interface name as ordinary counters. Expect
+`42/cap0`, the observation time and the interface inventory, with no packet
+counters. `ra -w` preserved all eight observation records and all six interface
+records in the mixed fixture byte for byte. Recheck decoding, archive paths
+and relay delivery with the matching clients.
+
+For live `-i lo0` without `-e`, compare an empty configuration with one
+containing only `ARGUS_MAR_INTERFACE_REPORTING=yes`. On both builds the
+FAR source ID reported by `ra` changed from empty to `0/lo0`. With
+`-i lo0 -e 43`, the inline build changed from empty to `43/lo0`; the threaded
+build reported `43/lo0` in both cases. Review the effect on grouping by
+source before enabling the feature.
+
+With the inline scheduling fix, use the [ten-second example](../../../docs/configuration.md#output)
+on `lo0` with monitor ID `42` and continuous UDP traffic for 21 seconds.
+Check for one INITIAL and two PERIODIC observations for `42/lo0`, using
+the observation times at offsets 24 and 32. Compare through STOP because
+the last snapshot may still be queued at shutdown. A separate macOS idle
+test paused the sensor for 5.4 seconds starting at 0.8 seconds. Both builds
+reported RESYNC near 6.2 seconds only with transitions enabled and retained
+the periodic deadline near 10 seconds.
+
+In the [Ubuntu veth checks](verification.md#v045), both CHANGE (reason `2`)
+and LINK_EVENT (`6`) could carry a new carrier state for `42/dyn0`. Compare
+byte 131 across complete observations for the same run, interface and
+kernel index. Count a down followed by a second down with updated flags
+as one loss of carrier. After RESYNC, use the new inventory as the baseline;
+the stream cannot reconstruct changes missed during the pause. For `99/dyn0`,
+verify that the 21-address inventory replaces the previous set only after
+both parts (offsets 0 and 16) arrive. Each pre-existing UDP flow spans the
+carrier change in a single FAR with 15 packets in each direction.
