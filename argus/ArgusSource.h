@@ -167,6 +167,8 @@ int pcap_offline_read(pcap_t *, int, pcap_handler, u_char *);
 #define ARGUS_MAXINTERFACE	128
 #define ARGUS_MAX_SFLOW_EXPORTERS ARGUS_MAXINTERFACE
 #define ARGUS_DEFAULT_SFLOW_EXPORTERS 8
+#define ARGUS_SFLOW_EXPORTER_IDLE 300
+#define ARGUS_SFLOW_MAX_BUCKETS 65536
 
 struct ArgusSflowExporterStruct {
    unsigned int type;
@@ -176,6 +178,7 @@ struct ArgusSflowExporterStruct {
 };
 
 struct ArgusSflowExporterRegistry {
+   long long retiredFlows; /* awaiting the next MAR snapshot */
    unsigned int count;
    unsigned int limitLogged;
    struct ArgusSflowExporterStruct exporters[ARGUS_MAX_SFLOW_EXPORTERS];
@@ -718,7 +721,7 @@ struct juniper_l2info_t {
     u_int32_t caplen;
     u_int32_t pictype;
     u_int8_t direction;
-    u_int8_t header_len;
+    u_int32_t header_len;
     u_int8_t cookie_len;
     u_int8_t cookie_type;
     u_int8_t cookie[8];
@@ -927,7 +930,7 @@ void ArgusIpNetPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *
 void ArgusPflogPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p);
 void ArgusNullPacket (u_char *user, const struct pcap_pkthdr *h, const u_char *p);
 
-void ArgusSflowPacket (struct ArgusSourceStruct *, struct timeval *, const u_char *p, int);
+void ArgusSflowPacket(struct ArgusSourceStruct *, struct timeval *, const u_char *, int, int, int);
 
 struct callback {
    pcap_handler function;

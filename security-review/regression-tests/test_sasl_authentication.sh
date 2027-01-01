@@ -63,8 +63,13 @@ try:
         size = int.from_bytes(header[2:4], 'big') * 4
         assert size >= 4 and len(stream.read(size - 4)) == size - 4
         assert stream.readline().startswith(b'S: '), 'expected SASL mechanism list'
-        client.shutdown(socket.SHUT_WR)
-        assert stream.read(1) == b'', 'expected listener to close incomplete login'
+        with socket.create_connection(('127.0.0.1', port), timeout=4) as second, second.makefile('rb') as peer:
+            header = peer.read(4)
+            size = int.from_bytes(header[2:4], 'big') * 4
+            assert size >= 4 and len(peer.read(size - 4)) == size - 4
+            assert peer.readline().startswith(b'S: '), 'pending login blocked the second client'
+        client.settimeout(8)
+        assert stream.read(1) == b'', 'expected the incomplete login to expire'
     assert proc.poll() is None, 'listener exited on incomplete login'
 finally:
     proc.terminate()
@@ -73,5 +78,5 @@ finally:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-print('PASS: running SASL listener closes an interrupted login and stays up')
+print('PASS: a pending SASL login permits a second client and expires without a client disconnect')
 PY

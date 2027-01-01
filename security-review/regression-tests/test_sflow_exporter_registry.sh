@@ -49,19 +49,19 @@ def u32(value):
 def pad(data):
     return data + (b"\x00" * ((-len(data)) % 4))
 
-def sampled_header(header):
-    return u32(1) + u32(len(header)) + u32(0) + u32(len(header)) + header
+def sampled_header(header, protocol, frame_length, stripped):
+    return u32(protocol) + u32(frame_length or len(header)) + u32(stripped) + u32(len(header)) + header
 
-def flow_sample(header):
+def flow_sample(header, protocol, frame_length, stripped):
     body = b"".join(u32(value) for value in (1, 0, 1, 1, 0, 0, 0, 1))
-    record = sampled_header(header)
+    record = sampled_header(header, protocol, frame_length, stripped)
     body += u32(1) + u32(len(record)) + pad(record)
     return u32(1) + u32(len(body)) + body
 
-def sflow_v5(agent_type, agent, sequence, header, sub_agent=0):
+def sflow_v5(agent_type, agent, sequence, header, sub_agent=0, protocol=1, frame_length=None, stripped=0):
     datagram = u32(5) + u32(agent_type) + agent
     datagram += u32(sub_agent) + u32(sequence) + u32(sequence) + u32(1)
-    return datagram + flow_sample(header)
+    return datagram + flow_sample(header, protocol, frame_length, stripped)
 
 def ethernet_ipv4_udp(source, destination, sport, dport):
     ethernet = bytes.fromhex("0200000000020200000000010800")
@@ -72,7 +72,7 @@ def ethernet_ipv4_udp(source, destination, sport, dport):
     udp = struct.pack("!HHHH", sport, dport, 8, 0)
     return ethernet + ipv4 + udp
 
-def write_pcap(name, payloads):
+def write_pcap(name, payloads, seconds=None):
     with open(f"{workdir}/{name}.pcap", "wb") as output:
         output.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
         for index, payload in enumerate(payloads):
@@ -84,7 +84,7 @@ def write_pcap(name, payloads):
             )
             packet = bytes.fromhex("0200000000020200000000010800") + outer_ipv4 + udp + payload
             # Keep realtime replay short while ensuring a nonzero prior timestamp.
-            output.write(struct.pack("<IIII", 1, index * 1000, len(packet), len(packet)))
+            output.write(struct.pack("<IIII", seconds[index] if seconds else 1, index * 1000, len(packet), len(packet)))
             output.write(packet)
 
 def write_datagrams(name, payloads):
@@ -111,9 +111,9 @@ agent_v6_right = bytes.fromhex("20010db8000000000000000000000002")
 agent_overflow_right = b"\xc0\x00\x02\x1b"
 
 capacity_payloads = [
-    # v2/v4 have no sub-agent field. These empty datagrams share the v5 zero slot.
-    u32(2) + u32(1) + agent_v4 + u32(1) + u32(1) + u32(0),
-    u32(4) + u32(1) + agent_v4 + u32(1) + u32(1) + u32(0),
+    # Empty datagrams from unrelated identities must not consume either slot.
+    u32(2) + u32(1) + agent_v4_right + u32(1) + u32(1) + u32(0),
+    u32(4) + u32(1) + agent_overflow + u32(1) + u32(1) + u32(0),
     sflow_v5(1, agent_v4, 1, headers[0]),
     sflow_v5(2, agent_v6, 2, headers[1]),
     sflow_v5(1, agent_overflow, 3, headers[2]),
@@ -138,6 +138,19 @@ concurrent_right_payloads = [
 ]
 
 write_pcap("capacity", capacity_payloads)
+write_pcap("idle", [sflow_v5(1, agent_v4, 1, headers[0]),
+                    sflow_v5(2, agent_v6, 2, headers[1]),
+                    sflow_v5(1, agent_overflow, 3, headers[2])], [1, 299, 302])
+raw4 = bytearray(headers[0][14:])
+struct.pack_into('!H', raw4, 2, 500)
+struct.pack_into('!H', raw4, 24, 480)
+raw_samples = [sflow_v5(1, agent_v4, 1, raw4, protocol=11, frame_length=504, stripped=4)]
+raw6 = struct.pack('!IHBB', 6 << 28, 460, 17, 64) + bytes.fromhex(
+    '20010db800000000000000000000000120010db8000000000000000000000002')
+raw6 += struct.pack('!4H', 1006, 2006, 460, 0)
+raw_samples.append(sflow_v5(1, agent_v4, 2, raw6, protocol=12, frame_length=504, stripped=4))
+write_pcap("raw", raw_samples)
+write_datagrams("raw", raw_samples)
 write_pcap("ipv6_identity", ipv6_identity_payloads)
 write_pcap("concurrent_left", concurrent_left_payloads)
 write_pcap("concurrent_right", concurrent_right_payloads)
@@ -184,6 +197,9 @@ data = open(sys.argv[1], "rb").read()
 label, live_start = sys.argv[5], int(sys.argv[6])
 
 def flow_signature(spec):
+    if '/' in spec:
+        src, sport, dst, dport = spec.split('/')
+        return ip_address(src).packed + ip_address(dst).packed + struct.pack('!IHH', 17 << 24, int(sport), int(dport))
     source, sport, destination, dport = spec.split(":")
     return (socket.inet_aton(source) + socket.inet_aton(destination) +
             bytes((17, 0)) + struct.pack("!HH", int(sport), int(dport)))
@@ -247,8 +263,11 @@ for fields in flow_dsrs(data):
     # The fixtures send short, one-way UDP flows (16-bit packet and byte counts).
     meter = fields[0x10]
     assert meter[2] in (6, 10), "expected one-way packet count"
+    if label in ('sflow_raw', 'sflow_live_raw'):
+        assert struct.unpack_from('!HH', meter, 4) == (1, 500), meter
     packets[f"{agent}/{sub_agent}"] += struct.unpack_from("!H", meter, 4)[0]
-    flows[fields[0x02][4:18]] += 1  # IPv4 addresses, protocol and ports
+    key = fields[0x02]
+    flows[key[4:44] if key[2] & 0x1f == 2 else key[4:18]] += 1
 
 expected_flows = Counter(flow_signature(spec) for spec in sys.argv[2].split(","))
 if flows != expected_flows:
@@ -426,6 +445,13 @@ capacity="sflow:$WORKDIR/capacity.pcap"
 accepted="10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,10.0.0.4:1004:10.0.1.4:2004"
 third="10.0.0.3:1003:10.0.1.3:2003"
 exporters="192.0.2.10/0=1,2001:db8::1/0=2"
+run_case "sflow_idle" "sflow:$WORKDIR/idle.pcap" 0 \
+    "10.0.0.1:1001:10.0.1.1:2001,10.0.0.2:1002:10.0.1.2:2002,$third" "" \
+    "192.0.2.10/0=1,2001:db8::1/0=1,192.0.2.11/0=1"
+raw_tuples="10.0.0.1:1001:10.0.1.1:2001,2001:db8::1/1006/2001:db8::2/2006"
+run_case "sflow_raw" "sflow:$WORKDIR/raw.pcap" 0 "$raw_tuples" "" "192.0.2.10/0=2"
+port=$(find_udp_ports) || exit 1
+run_live_case "sflow_live_raw" "$port=raw" 0 "$raw_tuples" "" "192.0.2.10/0=2"
 run_case "sflow_exporter_capacity" "$capacity" 1 "$accepted" "$third" "$exporters"
 run_case "sflow_exporter_realtime" "$capacity" 1 "$accepted" "$third" "$exporters" \
     -F "$WORKDIR/argus.conf" -T 1

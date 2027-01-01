@@ -100,7 +100,7 @@ int Uflag = 6, XMLflag = 0, pflag = 0, pidflag = 0;
 int Dflag = 0, daemonflag = 0;
 
 uid_t new_uid = 0;
-gid_t new_gid = 0;
+gid_t new_gid = (gid_t)-1;
 
 char *chroot_dir = NULL;
 

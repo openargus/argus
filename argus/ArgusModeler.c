@@ -206,6 +206,8 @@ ArgusNewModeler()
 
    retn->ArgusHashTableSize = ARGUS_HASHTABLESIZE;
    retn->ArgusCiscoSenderLimit = ARGUS_DEFAULT_CISCO_SENDER_LIMIT;
+   retn->ArgusCiscoExpansion = ARGUS_DEFAULT_CISCO_EXPANSION;
+   retn->ArgusCiscoQueueBytes = ARGUS_DEFAULT_CISCO_QUEUE_BYTES;
    ArgusSeedFlowHash(retn);
    setArgusFlowKey (retn, ARGUS_FLOW_KEY_CLASSIC5TUPLE);
    setArgusFlowType (retn, ARGUS_BIDIRECTIONAL);
@@ -246,7 +248,10 @@ ArgusInitModeler(struct ArgusModelerStruct *model)
                  model->ArgusUpdateInterval.tv_usec;
    ArgusModel->ArgusGlobalTime = model->ArgusGlobalTime;
 
-   if ((model->ArgusHashTable = ArgusNewHashTable(model->ArgusHashTableSize, debug)) == NULL)
+   int buckets = model->ArgusHashTableSize;
+   if ((model->ArgusSrc->trans.hdr.subtype & ARGUS_SFLOW_SUBAGENT) && buckets > ARGUS_SFLOW_MAX_BUCKETS)
+      buckets = ARGUS_SFLOW_MAX_BUCKETS;
+   if ((model->ArgusHashTable = ArgusNewHashTable(buckets, debug)) == NULL)
       ArgusLog(LOG_ERR, "%s () ArgusNewHashTable error %s\n",
                __func__, strerror(errno));
 
@@ -335,6 +340,18 @@ ArgusQueueOutput(struct ArgusListStruct *list, struct ArgusRecordStruct *record)
 #if defined(ARGUS_THREADS)
    pthread_mutex_lock(&list->lock);
 #endif
+   /* Check capacity and enqueue under the same lock: independent importers
+    * can finish records at the same time. Each can hold one record in flight. */
+   if ((record->hdr.type & 0xf0) == ARGUS_NETFLOW && ArgusOutputTask && list == ArgusOutputTask->ArgusInputList) {
+      unsigned int limit = ArgusOutputTask->ArgusModel->ArgusCiscoQueueBytes / sizeof(*record);
+#if defined(ARGUS_THREADS)
+      while (list->count >= limit)
+         pthread_cond_wait(&list->cond, &list->lock);
+#else
+      if (list->count >= limit)
+         ArgusOutputProcess(ArgusOutputTask);
+#endif
+   }
    ArgusPushBackList(list, (struct ArgusListRecord *)record, ARGUS_NOLOCK);
 #if defined(ARGUS_THREADS)
    /* One consumer drains the whole list. Only the first record in a
@@ -1931,8 +1948,10 @@ ArgusProcess80211Hdr (struct ArgusModelerStruct *model, char *p, int length)
             if (model->ArgusSrc->ArgusThisRadioTap.flags & IEEE80211_RADIOTAP_F_DATAPAD)
                hdrlen = ((hdrlen + 3) / 4) * 4;
 
-            if (FC_WEP(fc)) {
-            } else {
+            if (hdrlen > 0 && hdrlen <= ArgusAvailableBytes(model, (const unsigned char *)p) && !FC_WEP(fc)) {
+               model->ArgusThisUpHdr += hdrlen;
+               model->ArgusThisLength -= hdrlen;
+               model->ArgusSnapLength -= hdrlen;
                retn = ArgusProcessLLCHdr(model, p + hdrlen, length - hdrlen);
             }
          }
@@ -2143,46 +2162,32 @@ ArgusProcessPPPHdr (struct ArgusModelerStruct *model, char *p, int length)
 int
 ArgusProcessPPPoEHdr (struct ArgusModelerStruct *model, char *p, int length)
 {
-   const u_char *pload = (u_char *)p + PPPOE_HDRLEN;
+   const u_char *pload;
    int retn = 0, hdr_len = PPPOE_HDRLEN;
    u_int proto;
 
    model->ArgusThisEncaps |= ARGUS_ENCAPS_ETHER | ARGUS_ENCAPS_PPP;
 
-   /* F-22b fix: this function previously read p[1], EXTRACT_16BITS(p), *pload,
-    * and EXTRACT_16BITS(pload) unconditionally, with no check that any of those
-    * bytes were actually captured -- unlike every other protocol handler in this
-    * file. Require at least PPPOE_HDRLEN + 1 bytes captured before the first
-    * read (p[1]), matching the minimum this function unconditionally touches. */
-   if (!BYTESCAPTURED(model, *p, PPPOE_HDRLEN + 1))
+   /* PPPoE LENGTH covers the PPP protocol field and data, excluding Ethernet padding. */
+   int available = ArgusAvailableBytes(model, (unsigned char *)p);
+   if (available < PPPOE_HDRLEN || length < PPPOE_HDRLEN)
       return (retn);
 
-   if (!p[1]) {
-      switch(EXTRACT_16BITS(p)) {
-         case (PPP_WITHDIRECTION_IN  << 8 | PPP_CONTROL):
-            pload += 2;
-            hdr_len += 2;
-            break;
-         case (PPP_WITHDIRECTION_OUT << 8 | PPP_CONTROL):
-            pload += 2;
-            hdr_len += 2;
-            break;
-         case (PPP_ADDRESS << 8 | PPP_CONTROL):
-            pload += 2;                     /* ACFC not used */
-            hdr_len += 2;
-            break;
-         default:
-            break;
-      }
-      /* pload's offset from p has grown by up to 2 bytes in the switch above --
-       * re-check before dereferencing *pload / EXTRACT_16BITS(pload) below. */
-      if (!BYTESCAPTURED(model, *pload, 2))
+   if ((unsigned char)p[0] == 0x11 && p[1] == 0) {
+      int payload = EXTRACT_16BITS(p + 4);
+      if (payload < 1 || payload > length - PPPOE_HDRLEN ||
+          payload > model->ArgusThisLength - PPPOE_HDRLEN) return 0;
+      model->ArgusThisLength = PPPOE_HDRLEN + payload;
+      model->ArgusSnapLength = (available < model->ArgusThisLength) ? available : model->ArgusThisLength;
+      model->ArgusThisSnapEnd = (u_char *)p + model->ArgusSnapLength;
+      pload = (const u_char *)p + PPPOE_HDRLEN;
+      if (model->ArgusSnapLength < PPPOE_HDRLEN + 1)
          return (retn);
       if (*pload % 2) {
          proto = *pload;             /* PFC is used */
-         pload++;
          hdr_len++;
-        } else {
+      } else {
+         if (model->ArgusSnapLength < PPPOE_HDRLEN + 2) return 0;
          proto = EXTRACT_16BITS(pload);
          hdr_len += 2;
       }
@@ -2787,7 +2792,8 @@ ArgusCreateFlow (struct ArgusModelerStruct *model, void *ptr, int length)
 
                   case ARGUS_802_11_HDR: {
                      model->ArgusThisLength = length;
-                     retn = ArgusCreate80211Flow (model, ptr);
+                     /* LLC inspection may already have advanced the payload cursor. */
+                     retn = ArgusCreate80211Flow(model, model->ArgusThisPacket);
                      return (retn);
                   }
 
@@ -3290,12 +3296,12 @@ ArgusUpdateBasicFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *
          net->hdr.type              = ARGUS_NETWORK_DSR;
          net->hdr.subtype           = ARGUS_NETWORK_SUBTYPE_FRAG;
          net->hdr.argus_dsrvl8.qual = 0;
-         net->hdr.argus_dsrvl8.len  = ((sizeof(struct ArgusFragObject) + 3)/4) + 1;
+         net->hdr.argus_dsrvl8.len  = 1 + sizeof(struct ArgusFragSummary)/4;
       } else {
          net->hdr.type              = ARGUS_NETWORK_DSR;
          net->hdr.argus_dsrvl8.len  = 1;
-         flow->dsrindex |= 1 << ARGUS_NETWORK_INDEX;
       }
+      flow->dsrindex |= 1U << ARGUS_NETWORK_INDEX;
    }
    if (model->ArgusThisEncaps & ARGUS_ENCAPS_MPLS) {
       int value;
@@ -3518,7 +3524,7 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
             u_short ip_off = ntohs(iphdr->ip_off);
             int first = (ip_off & (IP_MF | 0x1fff)) == IP_MF &&
                         !(model->ArgusThisFlow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT);
-            int fragment_length = model->ArgusThisIPv4FragmentLength;
+            int fragment_length = model->ArgusThisFragmentLength;
 
             if (model->ArgusThisDir) {
                if (!(attr->hdr.argus_dsrvl8.qual & ARGUS_IPATTR_SRC)) {
@@ -3592,11 +3598,11 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                   frag->canon.net.hdr.type            = ARGUS_NETWORK_DSR;
                   frag->canon.net.hdr.subtype         = ARGUS_NETWORK_SUBTYPE_FRAG;
                   frag->canon.net.hdr.argus_dsrvl8.qual = 0;
-                  frag->canon.net.hdr.argus_dsrvl8.len  = ((sizeof(struct ArgusFragObject) + 3)/4) + 1;
+                  frag->canon.net.hdr.argus_dsrvl8.len  = 1 + sizeof(struct ArgusFragSummary)/4;
                   frag->dsrs[ARGUS_FRAG_INDEX] = (struct ArgusDSRHeader *) &frag->canon.net.hdr;
+                  frag->dsrindex |= 1U << ARGUS_FRAG_INDEX;
 
                   frag->canon.net.net_union.frag.parent = flow;
-                  frag->canon.net.net_union.frag.frag_id = iphdr->ip_id;
 
                   ArgusUpdateBasicFlow (model, frag, state);
 
@@ -3626,7 +3632,7 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                /* ICMP may have inspected an embedded IP header. Coverage and
                 * completion belong to the enclosing fragment, not that quote. */
                model->ArgusThisIpHdr = iphdr;
-               model->ArgusThisIPv4FragmentLength = fragment_length;
+               model->ArgusThisFragmentLength = fragment_length;
                if (ArgusUpdateFRAGState (model, frag, state, ETHERTYPE_IP))
                   ArgusDeleteObject (frag);
 
@@ -3642,7 +3648,8 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
             unsigned short ftos;
             unsigned char tos;
             unsigned char ttl;
-            struct ip6_frag *tfrag = NULL;
+            struct ip6_frag *tfrag = model->ArgusThisIpv6Frag;
+            int fragment_length = model->ArgusThisFragmentLength;
 
             if (!STRUCTCAPTURED(model, *iphdr))
                break;
@@ -3680,7 +3687,7 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
             retn = ArgusUpdateState (model, flow, state, update);
 
             if (model->ArgusFlowKey & ARGUS_FLOW_KEY_CLASSIC5TUPLE) {
-               if ((tfrag = model->ArgusThisIpv6Frag) != NULL) {
+               if (tfrag != NULL && retn != NULL) {
                   if ((tfrag->ip6f_offlg & IP6F_OFF_MASK) == 0) {
                      if ( tfrag->ip6f_offlg & IP6F_MORE_FRAG) {
 /*
@@ -3698,6 +3705,9 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                         struct ArgusFlowStruct *frag = NULL;
                         int tstate = model->state;
 
+                        model->ArgusThisIpHdr = iphdr;
+                        model->ArgusThisIpv6Frag = tfrag;
+                        model->ArgusThisFragmentLength = fragment_length;
                         if ((fflow = ArgusCreateFRAGFlow (model, iphdr, ETHERTYPE_IPV6)) != NULL) {
                            if (model->ArgusThisDir)
                               attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
@@ -3721,8 +3731,9 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
                               frag->canon.net.hdr.type             = ARGUS_NETWORK_DSR;
                               frag->canon.net.hdr.subtype          = ARGUS_NETWORK_SUBTYPE_FRAG;
                               frag->canon.net.hdr.argus_dsrvl8.qual = 0;
-                              frag->canon.net.hdr.argus_dsrvl8.len  = (sizeof(struct ArgusFragObject) + 3)/4 + 1;
+                              frag->canon.net.hdr.argus_dsrvl8.len  = 1 + sizeof(struct ArgusFragSummary)/4;
                               frag->dsrs[ARGUS_FRAG_INDEX] = (struct ArgusDSRHeader *) &frag->canon.net.hdr;
+                              frag->dsrindex |= 1U << ARGUS_FRAG_INDEX;
 
                               frag->canon.net.net_union.frag.parent = flow;
 
@@ -3739,8 +3750,10 @@ ArgusUpdateFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow,
    If not just ignore.
 */
                               if (frag->canon.net.hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG) {
-                                 if (frag->dsrs[ARGUS_FRAG_INDEX] != NULL)
-                                    frag->dsrs[ARGUS_FRAG_INDEX]->argus_dsrvl8.qual |= ARGUS_FRAG_OUT_OF_ORDER;
+                                 if (frag->status & ARGUS_RECORD_WRITTEN)
+                                    ArgusZeroRecord(frag);
+                                 frag->canon.net.hdr.argus_dsrvl8.qual |= ARGUS_FRAG_OUT_OF_ORDER;
+                                 frag->canon.net.net_union.frag.parent = flow;
 
                                  if (frag->qhdr.queue != &flow->frag) {
                                     ArgusRemoveFromQueue(frag->qhdr.queue, &frag->qhdr, ARGUS_LOCK);
@@ -4107,6 +4120,14 @@ ArgusUpdateState (struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow
          } else {
             switch (ip_p) {
                case IPPROTO_TCP: {
+                  struct tcphdr *tcp = (void *)model->ArgusThisUpHdr;
+                  int available = ArgusAvailableBytes(model, model->ArgusThisUpHdr);
+                  if (available < (int)sizeof(*tcp) || tcp->th_off * 4 < (int)sizeof(*tcp) ||
+                      tcp->th_off * 4 > available) {
+                     /* No verified application boundary; retain basic packet accounting. */
+                     model->ArgusThisLength = model->ArgusSnapLength = 0;
+                     break;
+                  }
                   if (model->ArgusKeyStroke.status)
                      ArgusTCPKeystroke(model, flowstr, &state);
 
@@ -4329,6 +4350,15 @@ ArgusGenerateRecord (struct ArgusModelerStruct *model, struct ArgusRecordStruct 
 
                      case ARGUS_NETWORK_INDEX: {
                         switch (dsr->subtype) {
+                           case ARGUS_NETWORK_SUBTYPE_FRAG: {
+                              const struct ArgusFragObject *frag = &rec->canon.net.net_union.frag;
+                              struct ArgusFragSummary summary = {frag->fragnum, frag->frag_id,
+                                 frag->totlen, frag->currlen, frag->maxfraglen, 0};
+                              memcpy(dsrptr, dsr, sizeof(*dsr));
+                              memcpy(dsrptr + 1, &summary, sizeof(summary));
+                              dsrptr += len;
+                              break;
+                           }
                            case ARGUS_TCP_INIT: {
                               struct ArgusNetworkStruct *net = (struct ArgusNetworkStruct *)rec->dsrs[i];
                               struct ArgusTCPObject *tobj = &net->net_union.tcp;
@@ -5107,6 +5137,7 @@ ArgusCopyRecordStruct (struct ArgusRecordStruct *rec)
                            case ARGUS_FLOW_HASH_INDEX: retn->dsrs[i] = &retn->canon.hash.hdr; break;
                            case ARGUS_METRIC_INDEX:    retn->dsrs[i] = &retn->canon.metric.hdr; break;
                            case ARGUS_NETWORK_INDEX:   retn->dsrs[i] = &retn->canon.net.hdr; break;
+                           case ARGUS_ASN_INDEX:       retn->dsrs[i] = &retn->canon.asn.hdr; break;
                            case ARGUS_IPATTR_INDEX:    retn->dsrs[i] = &retn->canon.attr.hdr; break;
                            case ARGUS_JITTER_INDEX:    retn->dsrs[i] = &retn->canon.jitter.hdr; break;
                            case ARGUS_ICMP_INDEX:      retn->dsrs[i] = &retn->canon.icmp.hdr; break;
@@ -5268,6 +5299,7 @@ ArgusGenerateListRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruc
                      case ARGUS_FLOW_INDEX:        retn->dsrs[i] = &retn->canon.flow.hdr; break;
                      case ARGUS_FLOW_HASH_INDEX:   retn->dsrs[i] = &retn->canon.hash.hdr; break;
                      case ARGUS_METRIC_INDEX:      retn->dsrs[i] = &retn->canon.metric.hdr; break;
+                     case ARGUS_ASN_INDEX:         retn->dsrs[i] = &retn->canon.asn.hdr; break;
                      case ARGUS_PSIZE_INDEX:       retn->dsrs[i] = &retn->canon.psize.hdr; break;
                      case ARGUS_IPATTR_INDEX:      retn->dsrs[i] = &retn->canon.attr.hdr; break;
                      case ARGUS_MAC_INDEX: {
@@ -5300,6 +5332,11 @@ ArgusGenerateListRecord (struct ArgusModelerStruct *model, struct ArgusFlowStruc
 
                      case ARGUS_NETWORK_INDEX: {
                         switch (retn->canon.net.hdr.subtype & 0x7F) {
+                           case ARGUS_NETWORK_SUBTYPE_FRAG:
+                              retn->canon.net.net_union.frag.parent = NULL;
+                              retn->canon.net.net_union.frag.offsets.nxt = NULL;
+                              retn->dsrs[i] = &retn->canon.net.hdr;
+                              break;
                            case ARGUS_TCP_STATUS:
                            case ARGUS_TCP_PERF:
                               ArgusTCPFlowRecord (&retn->canon.net, state);
@@ -5705,8 +5742,10 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
          } else {
             size = (cursor[1] + 1) * 8;
          }
-         if (size > captured)
-            return NULL;
+          if (size > captured)
+             return NULL;
+         if (nxt == IPPROTO_FRAGMENT)
+            model->ArgusThisFragmentLength = wire - size;
          nxt = cursor[0];
          /* The transport protocol may follow one or more extension headers. */
          ArgusMatchIPv6NextHeader(model, nxt);
@@ -5739,9 +5778,8 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
          tflow->ipv6_flow.ip_p        = nxt;
          tflow->ipv6_flow.flow        = 0;
 
-         if ((model->ArgusThisIpv6Frag) && ((ntohs(model->ArgusThisIpv6Frag->ip6f_offlg & IP6F_OFF_MASK)) != 0)) {
-            tflow->fragv6_flow.ip_id = model->ArgusThisIpv6Frag->ip6f_ident;
-            tflow->hdr.argus_dsrvl8.qual |= ARGUS_FRAGMENT;
+         if (frag && (frag->ip6f_offlg & IP6F_OFF_MASK)) {
+            return ArgusCreateFRAGFlow(model, ip, ETHERTYPE_IPV6);
          } else {
             switch (nxt) {
                case IPPROTO_TCP: {
@@ -5831,9 +5869,7 @@ ArgusCreateIPv6Flow (struct ArgusModelerStruct *model, struct ip6_hdr *ip)
                tflow->ipv6_flow.sport    = sport;
                tflow->ipv6_flow.dport    = dport;
             }
-         } else if (!(tflow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT)) {
-            /* Unidirectional transport tuples keep wire order. Fragment keys
-             * use the port slots for the fragment ID instead. */
+         } else {
             memcpy(tflow->ipv6_flow.ip_src, saddr, sizeof(saddr));
             memcpy(tflow->ipv6_flow.ip_dst, daddr, sizeof(daddr));
             tflow->ipv6_flow.sport = sport;
@@ -5903,7 +5939,7 @@ ArgusCreateIPv4Flow (struct ArgusModelerStruct *model, struct ip *ip)
       if (fragmented) {
          int captured = ArgusAvailableBytes(model, (unsigned char *)ip);
          len = ArgusIPv4FragmentLength(ip, model->ArgusThisLength);
-         model->ArgusThisIPv4FragmentLength = len;
+          model->ArgusThisFragmentLength = len;
          if (!len || hlen > captured || ((ip->ip_p == IPPROTO_UDP || ip->ip_p == IPPROTO_TCP) &&
                                          (captured - hlen < 4 || len < 4)))
             fragment_key = 1; /* No usable transport key; account by IPv4 ID. */

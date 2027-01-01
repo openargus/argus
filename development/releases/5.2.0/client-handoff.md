@@ -37,6 +37,28 @@ generator. During client qualification, record the reader version, command,
 observed output and follow-up issue. Check both older readers' handling of
 the stream and the new clients' decoding and aggregation.
 
+### December 31 Strix sensor changes
+
+Sensor `54b0709` retains v5 framing. [V044](verification.md#v044) records the
+local reader checks; repeat decoding, aggregation and relay round trips during
+the client cycle. Paths below are under `security-review/regression-tests/`.
+
+| Field or behavior | Reproducible input and expected client interpretation |
+| --- | --- |
+| NetFlow ASN DSR `0x32` | `test_netflow_datagram_bounds.sh`, `asn`: three words, two unsigned 32-bit ASNs. `ra -X -n -c , -s sas:12 das:12 -r FILE` returned `64512,64513` for v5 and `64512,4200000017` for v9. Historical records without this DSR do not carry these values. |
+| Fragment Network DSR `0x30/0x45` | `test_ipv4_fragment_capture.sh`, interleaved trackers at offsets 32 and 16. For the out-of-order IPv4 tracker expect qualifier `0x20`, count `2`, ID `0x1234`, total/current/max lengths `48/32/16` and zero padding. The IPv6 tracker has ID `0x10203040`. Do not interpret its flow-key ID as two transport ports. |
+| IS-IS LSP Flow DSR | `test_capture_wire_records.sh`, PDU types 18 and 20: LSP ID `ARGUS-ID`, sequence `0x12345678`, checksum `0x1248`, followed by other valid DSRs. Local `radsrs` retained the raw DSR but did not decode the IS-IS union. |
+| sFlow Flow, Transport and Meter DSRs | `test_sflow_exporter_registry.sh`, `raw` on both inputs: agent `192.0.2.10`, sub-agent `0` (`inf=0`), `10.0.0.1:1001 → 10.0.1.1:2001` and `[2001:db8::1]:1006 → [2001:db8::2]:2006`. `ra` displayed one packet and 500 bytes each (504 minus four stripped). Keep directions and sub-agents separate; the hash DSR still uses the configured size. |
+| Capture metadata and payload | `test_capture_wire_records.sh`: ARCNET, Cisco HDLC, Juniper, ATM and PPPoE recover the UDP ports 12000/13000. Prism/AVS preserve WLAN identity. A TCP segment with four payload bytes yields `data`; a snap ending in its options yields no user data. |
+| Collector and output lifecycle | `test_service_startup.sh`, `test_sasl_authentication.sh` and `test_netflow_datagram_bounds.sh`: use `/var/run/argus/argus.sock` for `-P -1`. Complete SASL login within five seconds. A stalled destination can be disconnected; expect the complete admitted stream through STOP on the healthy one. Dense v9 datagrams can reach the configured expansion budget. |
+
+**Open before client release: fragment byte order.** On macOS arm64, `radsrs`
+5.2.0 preserved the raw IPv4 DSR `30 45 20 05 00 00 00 02 00 00 12 34 00 30
+00 20 00 10 00 00` but displayed count `33554432` and ID `873594880`. For IPv6
+it displayed `1076895760` for the ID and split the flow-key ID into ports. Compare
+the raw and canonical views with `radsrs -X -r FILE`; verify the fix on both
+record families. No client source was changed in the sensor branch.
+
 ### Endpoint locality: client release action
 
 Track the [locality implementation and client acceptance checks](../../../docs/locality.md) during client qualification.

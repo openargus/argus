@@ -372,12 +372,15 @@ ArgusCreateSflowExporter(struct ArgusSourceStruct *stask,
    return src;
 }
 
+static void ArgusFreeSflowExporter(struct ArgusSourceStruct *);
+
 static struct ArgusSourceStruct *
 ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
                       unsigned int input_index,
-                      const SFLAddress *address, uint32_t sub_agent_id)
+                      const SFLAddress *address, uint32_t sub_agent_id, time_t now)
 {
    struct ArgusSourceStruct *src = NULL;
+   struct ArgusSourceStruct *retired = NULL;
    struct ArgusSflowExporterStruct *exporter;
    const void *address_ptr;
    size_t address_len;
@@ -417,6 +420,18 @@ ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
             limit = ARGUS_MAX_SFLOW_EXPORTERS;
 
          if (registry->count >= limit) {
+            for (i = 0; i < registry->count; i++) {
+               struct ArgusSourceStruct *idle = registry->exporters[i].source;
+               if (difftime(now, idle->lasttime.tv_sec) < ARGUS_SFLOW_EXPORTER_IDLE)
+                  continue;
+               registry->retiredFlows += idle->ArgusModel->ArgusTotalNewFlows - idle->ArgusModel->ArgusLastNewFlows;
+               registry->exporters[i] = registry->exporters[--registry->count];
+               retired = idle;
+               registry->limitLogged = 0;
+               break;
+            }
+         }
+         if (registry->count >= limit) {
             if (!registry->limitLogged) {
                ArgusLog(LOG_WARNING,
                         "%s: sFlow exporter limit %u reached; dropping unregistered exporter\n",
@@ -438,7 +453,8 @@ ArgusGetSflowExporter(struct ArgusSourceStruct *stask,
 #if defined(ARGUS_THREADS)
    pthread_mutex_unlock(&stask->lock);
 #endif
-
+   /* Flushing a retired model may service output, including a MAR snapshot. */
+   ArgusFreeSflowExporter(retired);
    return src;
 }
 
@@ -564,9 +580,8 @@ ArgusParseSflowRecord (struct ArgusModelerStruct *model, void *ptr)
    sptr->sysUpTime = SFGetData32 (sptr);
    count = SFGetData32 (sptr);
 
-   src = ArgusGetSflowExporter(stask, model->ArgusThisInterface, &sptr->agent_addr, sptr->agentSubId);
-   if (src == NULL)
-      return;
+   src = stask;
+   sptr->inputIndex = model->ArgusThisInterface;
 
    for (i = 0; i < count; i++) {
       if ((u_char *)sptr->datap < sptr->endp) {
@@ -666,9 +681,8 @@ ArgusProcessSflowDatagram (struct ArgusSourceStruct *stask, struct ArgusInterfac
    sptr->sysUpTime = SFGetData32 (sptr);
    count = SFGetData32 (sptr);
 
-   src = ArgusGetSflowExporter(stask, input_index, &sptr->agent_addr, sptr->agentSubId);
-   if (src == NULL)
-      return (retn);
+   src = stask;
+   sptr->inputIndex = input_index;
 
    for (i = 0; i < count; i++) {
       if ((u_char *)sptr->datap < sptr->endp) {
@@ -789,7 +803,27 @@ SFParseFlowSample_header(struct ArgusSourceStruct *src, struct timeval *tvp, SFS
    sptr->header = SFConsumeBytes(sptr, headerLen);
    sptr->headerLen = (int)headerLen;
 
-   ArgusSflowPacket (src, tvp, sptr->header, sptr->headerLen);
+   sptr->gotIPV4 = sptr->gotIPV6 = 0;
+   if (sptr->stripped > sptr->sampledPacketSize) return;
+   uint32_t wire = sptr->sampledPacketSize - sptr->stripped;
+   if (wire > INT_MAX || headerLen > wire) return;
+   int protocol = 0;
+   switch (sptr->headerProtocol) {
+      case SFLHEADER_ETHERNET_ISO8023:
+         if (headerLen >= sizeof(struct ether_header)) protocol = ARGUS_ETHER_HDR;
+         break;
+      case SFLHEADER_IPv4:
+         if (headerLen >= sizeof(struct ip) && (sptr->header[0] >> 4) == 4) protocol = ETHERTYPE_IP;
+         break;
+      case SFLHEADER_IPv6:
+         if (headerLen >= sizeof(struct ip6_hdr) && (sptr->header[0] >> 4) == 6) protocol = ETHERTYPE_IPV6;
+         break;
+   }
+   if (protocol) {
+      struct ArgusSourceStruct *exporter = ArgusGetSflowExporter(src, sptr->inputIndex,
+                                            &sptr->agent_addr, sptr->agentSubId, tvp->tv_sec);
+      if (exporter) ArgusSflowPacket(exporter, tvp, sptr->header, headerLen, wire, protocol);
+   }
    
    switch(sptr->headerProtocol) {
       case SFLHEADER_ETHERNET_ISO8023:

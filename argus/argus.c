@@ -199,6 +199,8 @@ char *ArgusResourceEnvStr [] = {
 
 
 static char ArgusPidFileName[MAXPATHNAMELEN];
+static int ArgusPidDir = -1, ArgusPidFd = -1;
+static gid_t ArgusUserGroup = (gid_t)-1;
 char * ArgusCreatePIDFile (struct ArgusSourceStruct *, char *, char *);
 void setArgusEventDataRecord (char *);
 extern void setArgusPcapBufSize (struct ArgusSourceStruct *, int);
@@ -214,90 +216,55 @@ extern void setArgusTunnelInformation (struct ArgusModelerStruct *, char *);
 char *
 ArgusCreatePIDFile (struct ArgusSourceStruct *src, char *pidpath, char *appname)
 {
-   FILE *fd;
-   char pidstrbuf[128], *pidstr;
-   char *retn = NULL, *dev = NULL, *devstr = NULL;
-   int i, pid;
-   struct stat statbuf;
-
-   if (pidpath == NULL)
-      if (stat ("/var/run", &statbuf) == 0)
-         pidpath = "/var/run";
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (1, "ArgusCreatePIDFile(%s, %s) pidpath is %s\n", pidpath, appname, pidpath);
-#endif 
-
-   dev = getArgusDevice(src);
-
-   if ((appname != NULL) && dev != NULL && (pidpath != NULL)) {
-      if ((devstr = strrchr(dev, (int)'/')) != NULL)
-         devstr++;
-      else
-         devstr = dev;
-
-      for (i = 0; i < ARGUS_MAX_INSTANCES; i++) {
-         snprintf (ArgusPidFileName, MAXPATHNAMELEN - 1, "%s/%s.%s.%d.pid", pidpath, appname, devstr, i);
-         retn = ArgusPidFileName;
-
-         if ((stat (retn, &statbuf)) == 0) {
-            if ((fd = fopen (ArgusPidFileName, "r")) != NULL) {
-               if ((pidstr = fgets (pidstrbuf, 128, fd)) != NULL) {
-                  if ((pid = (int) strtol(pidstr, (char **)NULL, 10)) > 0) {
-                     if (pid < 100000000) {
-                        if ((kill (pid, 0)) == 0) {
-#ifdef ARGUSDEBUG
-                           ArgusDebug (1, "ArgusCreatePIDFile(%s, %s) pid %d is running\n", pidpath, appname, pid);
-#endif 
-                           retn = NULL;
-                        } else {
-                           switch (errno) {
-                              case ESRCH: break;
-                              default: ArgusLog (LOG_ERR, "kill returned error: %s\n", strerror(errno));
-                           }
-                        }
-                     }
-                  }
-               }
-
-               fclose (fd);
-            } else {
-#ifdef ARGUSDEBUG
-               ArgusDebug (1, "ArgusCreatePIDFile(%s, %s) fopen error %s:%s\n", pidpath, appname, ArgusPidFileName, strerror(errno));
-#endif 
-            }
-         }
- 
-         if (retn != NULL)
-            break;
+   char *dev = getArgusDevice(src), *name, text[64];
+   struct stat st;
+   if (!dev || !appname || strchr(appname, '/')) goto done;
+   ArgusPidDir = open(pidpath ? pidpath : "/var/run", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+   if (ArgusPidDir < 0 || fstat(ArgusPidDir, &st) < 0 ||
+       (st.st_uid != 0 && st.st_uid != geteuid()) || (st.st_mode & 0022)) goto done;
+   name = strrchr(dev, '/');
+   name = name ? name + 1 : dev;
+   for (int i = 0; i < ARGUS_MAX_INSTANCES; i++) {
+      struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+      int n = snprintf(ArgusPidFileName, sizeof(ArgusPidFileName), "%s.%s.%d.pid", appname, name, i);
+      if (n < 0 || (size_t)n >= sizeof(ArgusPidFileName)) break;
+      int fd = openat(ArgusPidDir, ArgusPidFileName,
+                      O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+      if (fd < 0) break;
+      if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+          st.st_uid != geteuid() || (st.st_mode & 0022)) { close(fd); break; }
+      if (fcntl(fd, F_SETLK, &lock) < 0) {
+         int occupied = errno == EAGAIN || errno == EACCES;
+         close(fd);
+         if (occupied) continue;
+         break;
       }
-
-      if (retn && ((fd = fopen (retn, "w+")) != NULL)) {
-         pid = getpid();
-         fprintf (fd, "%d\n", pid);
-         fclose (fd);
-      } else {
-#ifdef ARGUSDEBUG
-         ArgusDebug (1, "ArgusCreatePIDFile(%s, %s) fopen error %s\n", pidpath, appname, strerror(errno));
-#endif 
-         retn = NULL;
+      struct stat slot;
+      if (fstatat(ArgusPidDir, ArgusPidFileName, &slot, AT_SYMLINK_NOFOLLOW) < 0 ||
+          slot.st_dev != st.st_dev || slot.st_ino != st.st_ino) {
+         /* A previous owner removed this slot between openat and F_SETLK. */
+         close(fd);
+         continue;
       }
-
-   } else {
-#ifdef ARGUSDEBUG
-      if (dev == NULL)
-         ArgusDebug (1, "ArgusCreatePIDFile(%s, %s) dev is null\n", pidpath, appname);
-#endif 
+      ssize_t count = pread(fd, text, sizeof(text) - 1, 0);
+      if (count < 0) { close(fd); break; }
+      text[count] = '\0';
+      long pid = strtol(text, NULL, 10);
+      if (pid > 0 && pid <= INT_MAX && (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) {
+         close(fd);
+         continue;
+      }
+      n = snprintf(text, sizeof(text), "%ld\n", (long)getpid());
+      if (ftruncate(fd, 0) < 0 || pwrite(fd, text, n, 0) != n) { close(fd); break; }
+      ArgusPidFd = fd; /* retain the slot lock until shutdown */
+      break;
    }
-
-   if (dev != NULL)
-      free(dev); /* allocated by strdup in getArgusDevice() */
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (1, "ArgusCreatePIDFile(%s, %s) returning %s\n", pidpath, appname, retn);
-#endif 
-
-   return (retn);
+done:
+   free(dev);
+   if (ArgusPidFd >= 0) return ArgusPidFileName;
+   if (ArgusPidDir >= 0) close(ArgusPidDir);
+   ArgusPidDir = -1;
+   return NULL;
 }
 
 
@@ -443,6 +410,10 @@ main (int argc, char *argv[])
 
    ArgusUid = getuid();
    ArgusGid = getgid();
+   if (geteuid() != ArgusUid || getegid() != ArgusGid) {
+      fputs("argus: setuid/setgid execution is unsupported; start the sensor as a managed service\n", stderr);
+      return 1;
+   }
    
    gettimeofday(&ArgusNowTime, 0L);
 
@@ -703,6 +674,7 @@ main (int argc, char *argv[])
             if ((pw = getpwnam(optarg)) == NULL)
                ArgusLog (LOG_ERR, "unknown user \"%s\"\n", optarg);
             new_uid = pw->pw_uid;
+            ArgusUserGroup = pw->pw_gid;
             endpwent();
             break;
          }
@@ -896,9 +868,9 @@ main (int argc, char *argv[])
    (void) signal (SIGUSR1, (void (*)(int)) ArgusUsr1Sig);
    (void) signal (SIGUSR2, (void (*)(int)) ArgusUsr2Sig);
 
+   if (new_gid == (gid_t)-1 && new_uid != 0)
+      new_gid = ArgusUserGroup;
    ArgusInitOutput(ArgusOutputTask);
-   if (!getArgusrfile(ArgusSourceTask) || getArgusRealTime(ArgusSourceTask))
-      ArgusInitEvents(ArgusEventsTask);
 
    ArgusSourceProcess(ArgusSourceTask);
 
@@ -1113,8 +1085,19 @@ ArgusShutDown (void)
 
    ArgusComplete ();
 
-   if (ArgusPidFile)
-      unlink (ArgusPidFile);
+   if (ArgusPidFile) {
+      /* A permanently dropped service may no longer be able to unlink in
+       * /var/run. Invalidate its PID through the still-locked descriptor. */
+      struct stat held, named;
+      int removed = fstat(ArgusPidFd, &held) == 0 &&
+          fstatat(ArgusPidDir, ArgusPidFile, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+          held.st_ino == named.st_ino && held.st_dev == named.st_dev &&
+          unlinkat(ArgusPidDir, ArgusPidFile, 0) == 0;
+      if (!removed && ftruncate(ArgusPidFd, 0) < 0)
+         ArgusLog(LOG_WARNING, "cannot clear pid file %s: %s", ArgusPidFile, strerror(errno));
+      close(ArgusPidFd);
+      close(ArgusPidDir);
+   }
 
    if (ArgusPidPath)
       free (ArgusPidPath);
@@ -1194,7 +1177,7 @@ getArguspidflag ()
    return (pidflag);
 }
 
-#define ARGUS_RCITEMS				76
+#define ARGUS_RCITEMS				78
 
 #define ARGUS_MONITOR_ID			0
 #define ARGUS_MONITOR_ID_INCLUDE_INF		1
@@ -1271,7 +1254,9 @@ getArguspidflag ()
 #define ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER  72
 #define ARGUS_GENERATE_LOCALITY                 73
 #define ARGUS_INTERFACE_ADDRESS                 74
-#define ARGUS_MAR_INTERFACE_REPORTING           75
+#define ARGUS_NETFLOW_MAX_EXPANSION             75
+#define ARGUS_NETFLOW_QUEUE_BYTES               76
+#define ARGUS_MAR_INTERFACE_REPORTING           77
 
 char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_MONITOR_ID=",
@@ -1349,6 +1334,8 @@ char *ArgusResourceFileStr [ARGUS_RCITEMS] = {
    "ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER=",
    "ARGUS_GENERATE_LOCALITY=",
    "ARGUS_INTERFACE_ADDRESS=",
+   "ARGUS_NETFLOW_MAX_EXPANSION=",
+   "ARGUS_NETFLOW_QUEUE_BYTES=",
    "ARGUS_MAR_INTERFACE_REPORTING="
 };
 
@@ -1974,6 +1961,7 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                            if ((pw = getpwnam(optarg)) == NULL)
                               ArgusLog (LOG_ERR, "unknown user \"%s\"\n", optarg);
                            new_uid = pw->pw_uid;
+                           ArgusUserGroup = pw->pw_gid;
                            endpwent();
                            break;
                         }
@@ -2129,6 +2117,12 @@ ArgusParseResourceFile (struct ArgusModelerStruct *model, char *file,
                               model->ArgusCiscoSenderLimit = (unsigned int)count;
                            break;
                         }
+                        case ARGUS_NETFLOW_MAX_EXPANSION:
+                           model->ArgusCiscoExpansion = ArgusConfigInteger(ArgusResourceFileStr[i], optarg, 1, INT_MAX);
+                           break;
+                        case ARGUS_NETFLOW_QUEUE_BYTES:
+                           model->ArgusCiscoQueueBytes = ArgusConfigInteger(ArgusResourceFileStr[i], optarg, sizeof(struct ArgusRecordStruct), INT_MAX);
+                           break;
                         case ARGUS_SFLOW_MAX_EXPORTERS: {
                            setArgusSflowExporterLimit(ArgusSourceTask, ArgusConfigInteger(ArgusResourceFileStr[i], optarg, INT_MIN, INT_MAX));
                            break;
@@ -2228,7 +2222,8 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
    daemonflag = ArgusDaemon = 0;
    ArgusGenerateStartRecords = 0;
    ArgusMinSsf = ArgusMaxSsf = 0;
-   new_uid = new_gid = 0;
+   new_uid = 0;
+   new_gid = ArgusUserGroup = (gid_t)-1;
    free(chroot_dir);
    chroot_dir = NULL;
    free(ArgusPidPath);
@@ -2267,6 +2262,8 @@ clearArgusConfiguration (struct ArgusModelerStruct *model)
    model->ArgusARPTimeout = model->ArgusOtherTimeout = 0;
    setArgusFlowLimit(ARGUS_DEFAULT_FLOW_LIMIT);
    model->ArgusCiscoSenderLimit = ARGUS_DEFAULT_CISCO_SENDER_LIMIT;
+   model->ArgusCiscoExpansion = ARGUS_DEFAULT_CISCO_EXPANSION;
+   model->ArgusCiscoQueueBytes = ARGUS_DEFAULT_CISCO_QUEUE_BYTES;
    setArgusSflowExporterLimit(ArgusSourceTask, ARGUS_DEFAULT_SFLOW_EXPORTERS);
    setArgusCreationTime(model, 1);
    setArgusID (ArgusSourceTask, 0, 0, 0);

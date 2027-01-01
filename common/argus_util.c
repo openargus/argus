@@ -439,6 +439,10 @@ ArgusHtoN (struct ArgusRecord *argus)
                               case ARGUS_TYPE_IPV4:
                                  flow->ip_flow.ip_src = htonl(flow->ip_flow.ip_src);
                                  flow->ip_flow.ip_dst = htonl(flow->ip_flow.ip_dst);
+                                 if (flow->hdr.argus_dsrvl8.qual & ARGUS_FRAGMENT) {
+                                    flow->frag_flow.ip_id = htons(flow->frag_flow.ip_id);
+                                    break;
+                                 }
                                  switch (flow->ip_flow.ip_p) {
                                     case IPPROTO_TCP:
                                     case IPPROTO_UDP:
@@ -489,7 +493,7 @@ ArgusHtoN (struct ArgusRecord *argus)
 
                               case ARGUS_TYPE_ISIS: {
                                  struct ArgusIsisFlow *isis = (struct ArgusIsisFlow *) &flow->isis_flow;
-                                 switch (isis->pdu_type = htonl(isis->pdu_type)) {
+                                 switch (isis->pdu_type) {
                                     case L1_LAN_IIH:
                                     case L2_LAN_IIH:
                                        break;
@@ -507,6 +511,7 @@ ArgusHtoN (struct ArgusRecord *argus)
                                        isis->isis_un.lsp.seqnum = htonl(isis->isis_un.lsp.seqnum);
                                        break;
                                  }
+                                 isis->pdu_type = htonl(isis->pdu_type);
                                  isis->chksum = htonl(isis->chksum);
                                  break;
                               }
@@ -793,9 +798,24 @@ ArgusHtoN (struct ArgusRecord *argus)
                      break;
                   }
 
+                  case ARGUS_ASN_DSR: {
+                     struct ArgusAsnStruct *asn = (void *)dsr;
+                     asn->src_as = htonl(asn->src_as);
+                     asn->dst_as = htonl(asn->dst_as);
+                     break;
+                  }
                   case ARGUS_NETWORK_DSR: {
                      struct ArgusNetworkStruct *net = (struct ArgusNetworkStruct *)dsr;
                      switch (net->hdr.subtype) {
+                        case ARGUS_NETWORK_SUBTYPE_FRAG: {
+                           struct ArgusFragSummary *frag = (void *)(dsr + 1);
+                           frag->fragnum = htonl(frag->fragnum);
+                           frag->frag_id = htonl(frag->frag_id);
+                           frag->totlen = htons(frag->totlen);
+                           frag->currlen = htons(frag->currlen);
+                           frag->maxfraglen = htons(frag->maxfraglen);
+                           break;
+                        }
                         case ARGUS_NETWORK_SUBTYPE_PRP:
                            if (net->hdr.argus_dsrvl8.len == ARGUS_PRP_SUPERVISION_DSR_LEN)
                               ArgusHtoNPrpSupervision(&net->net_union.prp);

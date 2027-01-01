@@ -440,3 +440,28 @@ including times, counters and scores. `/usr/bin/time -l`, one warm-up and five
 alternating measured runs: median peak RSS stayed at 94.7 MiB with labeling
 off; with labeling on it changed from 94.7 to 97.1 MiB. Median wall times
 were 0.15–0.16 s. The threaded live flow struct is still 2,016 bytes on this host.
+
+## 2026-12-31 — OpenCode — December 31 Strix sensor assessment
+
+`54b0709` on `strix_12_31` addresses the 23 findings in `argus_7a04`.
+[V044](releases/5.2.0/verification.md#v044) records platform, privilege,
+concurrent delivery, memory and wire checks. For sFlow, the maintainer kept
+sender access policy in the host firewall; the sensor bounds its own state.
+The [client handoff](releases/5.2.0/client-handoff.md#december-31-strix-sensor-changes)
+records a fragment byte-order display issue in `radsrs` 5.2.0. Independent review
+of [012](releases/5.2.0/findings.md#argus-520-012), hosted CI and release
+artifact qualification remain open.
+
+## 2027-01-01 — Codex — Update local `ragen` with `main`
+
+Integrated `main` at `2e9bd2e` with `ragen` at `9da5dbe`. The resource parser
+keeps the two NetFlow options at indices 75 and 76 and assigns index 77 to
+`ARGUS_MAR_INTERFACE_REPORTING`. All 78 names matched their parser indices.
+The fragment replay checks both locality and per-datagram identity and coverage.
+
+On macOS 27.2.1 arm64, a fresh default build passed all 37 deterministic
+scripts with local sockets available. The eight-source ASan/UBSan stress check
+passed 20/20 iterations. A second build with `--without-threads
+--without-nanoseconds` passed `test_interface_mar.sh` and
+`test_ipv4_fragment_capture.sh`. Linux and the root-to-service credential
+transition remain unverified on the combined revision.

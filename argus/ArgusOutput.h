@@ -92,6 +92,7 @@ struct ArgusClientData {
 
 #ifdef ARGUS_SASL
    sasl_conn_t *sasl_conn;
+   struct ArgusAuthExchange *auth;
    struct {
       char *ipremoteport;
       char *iplocalport;
@@ -100,6 +101,12 @@ struct ArgusClientData {
    } saslprops;
 #endif
 };
+
+#ifdef ARGUS_SASL
+int ArgusBeginAuthentication(struct ArgusClientData *);
+int ArgusAdvanceAuthentication(struct ArgusClientData *);
+void ArgusEndAuthentication(struct ArgusClientData *);
+#endif
 
 struct ArgusBindAddrStruct {
    struct ArgusListObjectStruct *nxt;
@@ -138,6 +145,9 @@ struct ArgusOutputStruct {
 #endif
 
    int ArgusPortNum;
+   int ArgusSocketDir;
+   dev_t ArgusSocketDev;
+   ino_t ArgusSocketIno;
    int ArgusLfd[ARGUS_MAXLISTEN];
    int ArgusListens, nflag;
  
@@ -170,7 +180,7 @@ struct ArgusOutputStruct *ArgusNewOutput (struct ArgusSourceStruct *, struct Arg
 void ArgusCloseOutput (struct ArgusOutputStruct *);
  
 void ArgusInitOutput (struct ArgusOutputStruct *);
-void ArgusInitOutputProcess(void);
+void ArgusInitOutputProcess(struct ArgusOutputStruct *);
 
 void *ArgusOutputProcess(void *);
 
@@ -222,7 +232,7 @@ extern struct ArgusOutputStruct *ArgusNewOutput (struct ArgusSourceStruct *, str
 extern void ArgusCloseOutput (struct ArgusOutputStruct *);
 
 extern void ArgusInitOutput (struct ArgusOutputStruct *);
-extern void ArgusInitOutputProcess(void);
+extern void ArgusInitOutputProcess(struct ArgusOutputStruct *);
 
 extern void ArgusSendOutputData(int, struct ArgusRecord *);
 extern int ArgusHandleData(struct ArgusSocketStruct *, unsigned char *, int, void *);

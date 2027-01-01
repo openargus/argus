@@ -198,6 +198,12 @@ struct ArgusFragObject {
    struct ArgusFragOffsetStruct offsets;
 };
 
+/* v5 fragment Network DSR payload; the range list stays in the model. */
+struct ArgusFragSummary {
+   uint32_t fragnum, frag_id;
+   uint16_t totlen, currlen, maxfraglen, pad;
+};
+
 struct ArgusIsisLspFlow {
    unsigned char  lspid[LSP_ID_LEN];
    unsigned int   seqnum;

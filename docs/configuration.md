@@ -73,11 +73,15 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | Variable | CLI equiv. | Purpose |
 |---|---|---|
 | `ARGUS_DAEMON` | `-d` | Run as background daemon. |
-| `ARGUS_SET_PID` | none | Whether to write a pid file (default: yes). |
-| `ARGUS_PID_PATH` | none | Directory for the pid file (default `/var/run`). |
+| `ARGUS_SET_PID` | none | Write a locked PID file when daemonized (compiled default: no). |
+| `ARGUS_PID_PATH` | none | PID directory (default `/var/run`). It must be owned by root or the starting account and must not be group- or other-writable. |
 | `ARGUS_CHROOT_DIR` | `-c <dir>` | `chroot(2)` after startup — **note: output file paths become relative to this directory afterward.** |
-| `ARGUS_SETUSER_ID` | `-u <user>` | `setuid()` after privileged resources are opened. |
-| `ARGUS_SETGROUP_ID` | `-g <group>` | `setgid()` after privileged resources are opened. |
+| `ARGUS_SETUSER_ID` | `-u <user>` | Permanently switch to this account after privileged capture setup, before opening output files or starting event programs. |
+| `ARGUS_SETGROUP_ID` | `-g <group>` | Primary runtime group. When selecting a non-root user, the default is its primary group. A root-started service clears supplementary groups when switching credentials. |
+
+Install the executable with mode `0755`. A privileged service must be started
+by an administrator; invocation with mismatched real and effective IDs is
+rejected before configuration is read.
 
 ### Interfaces / capture
 
@@ -86,8 +90,10 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | `ARGUS_INTERFACE` | `-i <interface>` | Interface(s) or live stream (`sflow://[host:]port`) to capture from. Supports rich syntax: `ind:` (independent tracking per interface), `dup:` (treat 2 interfaces as one half-duplex link), `bond:` (treat multiple interfaces as one source), grouping with `[...]`, and per-interface srcid override — see §4 below. |
 | `ARGUS_INTERFACE_SCAN_INTERVAL` | none | Fallback interface scan interval for `ind:all` (1–60 seconds, default 2). Decimal `10`, octal `010` and hexadecimal `0x10` mean 10, 8 and 16 seconds. Values outside 1–60 are clamped after integer validation. Threaded macOS and Linux sensors use kernel notifications when available. `ind:all` includes loopback and interfaces without IP addresses. |
 | `ARGUS_INTERFACE_ADDRESS` | none | Repeatable `source,address/prefix` fallback for [endpoint locality](#endpoint-locality). Does not configure an OS interface. |
-| `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). New pairs are dropped at capacity. The source ID's `inf` field carries the numeric sFlow sub-agent ID; this limit does not restrict its value. |
+| `ARGUS_SFLOW_MAX_EXPORTERS` | none | Maximum distinct (agent address, sub-agent ID) pairs per `sflow:<pcap>` or `sflow://` input (1–128, default 8). Ethernet and raw IPv4/IPv6 header samples can register a pair. At capacity, a new pair can replace one idle for at least 300 seconds of observation time. The `inf` field carries the numeric sub-agent ID. |
 | `ARGUS_NETFLOW_MAX_EXPORTERS_PER_SENDER` | none | Maximum active NetFlow v9 exporter entries per sender IP on each `cisco:` input (1–256, default 32). All source IDs, UDP ports and collector addresses from that sender share the quota. |
+| `ARGUS_NETFLOW_MAX_EXPANSION` | none | NetFlow v9 output allocation allowed per input datagram byte (default `512` bytes). The budget uses the in-memory record size, admits at least one record and retains the existing record-count ceilings. Dense datagrams may be partially reported. |
+| `ARGUS_NETFLOW_QUEUE_BYTES` | none | Pace NetFlow importers when pending records in the shared input queue reach this many bytes (default `8388608`). A stalled destination at this threshold is closed when queuing another NetFlow record. The minimum is one in-memory record. Budget separately for the batch being delivered, one record per producer, and each destination's queue. |
 | `ARGUS_GO_PROMISCUOUS` | (inverse of `-p`) | Whether to open interfaces in promiscuous mode. |
 | `ARGUS_BIND_IP` | `-B` | Select the local IP address or addresses for an enabled `ARGUS_ACCESS_PORT`, comma-separated. Without this setting, an enabled access port listens only on `::1` and `127.0.0.1`; specify a non-loopback address explicitly for external TCP access. |
 | `ARGUS_PCAP_BUF_SIZE` | none | libpcap capture buffer size; accepts `K`/`M`/`G` suffixes, e.g. `1G`. |
@@ -99,6 +105,11 @@ variable is not in this list, the sensor's config-file parser does not recognize
 | `ARGUS_PACKET_CAPTURE_ON_ERROR` | none | Trigger raw packet capture on error conditions. |
 
 Each `cisco:` input has 256 exporter slots. Existing sessions can refresh templates at capacity; a slot is reclaimed when all its templates have expired (30 minutes without a template refresh). Template count and byte limits still apply. Admission warnings distinguish sender and input-pool limits, with cumulative counts and a final summary when the input closes. NetFlow UDP sender addresses are not authenticated: restrict `cisco:` capture filters to expected exporters and enforce source-address filtering on the monitoring network. Exporters behind one NAT share a sender quota.
+
+An sFlow agent address and sub-agent ID identify a source; they do not authenticate
+it. Use the host firewall to restrict live collector traffic to the expected
+exporters. If every slot contains an active exporter, the sensor rejects new
+identities rather than displacing one.
 
 `bond`/`dup`/`ind` are Argus's own interface-combination keywords — they are unrelated to OS-level
 bonding or VLAN subinterfaces, which Argus treats as ordinary interface names if the OS exposes them
@@ -131,7 +142,9 @@ conflicting or repeated terms, and empty terms such as `CLASSIC_5_TUPLE++VLAN`
 stop startup with a configuration error.
 
 Size each table for the flows active **at the same time**. Each source model, including
-each sFlow exporter, has its own table. On a 64-bit sensor the default array reserves
+each sFlow exporter, has its own table. Exporter tables use at most 65,536 buckets
+(512 KiB on a 64-bit system); their exported hash index still uses the configured
+table size. For other source models on a 64-bit sensor the default array reserves
 128 MiB of address space per model. The allocator can supply zero-filled pages on demand;
 even a short capture with many distinct flows can touch most pages. Budget for the full
 array separately from `ARGUS_FLOW_CACHE_MAX_FLOWS`.
@@ -220,6 +233,7 @@ after rewriting.
 | `ARGUS_OUTPUT_FILE` | `-w <file>` | Write to file. Supports up to 5 concurrent files, each with its own optional filter: `ARGUS_OUTPUT_FILE=/path/to/file "filter expr"`. |
 | `ARGUS_OUTPUT_STREAM` | `-w argus-udp://host:port` | Write to a remote host over UDP (unregistered/unsolicited push), up to 5 concurrent streams, each with its own optional filter: `ARGUS_OUTPUT_STREAM="argus-udp://224.0.20.21:561 'filter'"`. |
 | `ARGUS_ACCESS_PORT` | `-P <port>` | Enables a **listening** TCP port for clients to pull data. `0` disables the listener. With a positive port and no `ARGUS_BIND_IP`, Argus listens only on `::1` and `127.0.0.1`; external TCP access requires both a positive port and an explicit non-loopback bind address. This is distinct from `ARGUS_OUTPUT_STREAM`'s sensor-push model. |
+| | `-P -1` | Listen on `/var/run/argus/argus.sock` inside the runtime root. Create the containing directory for the service account with mode `0700`, or allow traversal by intended clients. Group and other write permission on the directory are rejected. An occupied path stops startup. Orderly shutdown removes the socket; after an unclean exit confirm the service has stopped before removing a stale socket. |
 | `ARGUS_FLOW_STATUS_INTERVAL` | `-S <secs>` | Status interval for active flows. Default 5 seconds. Fractional seconds are supported. |
 | `ARGUS_MAR_STATUS_INTERVAL` | `-M <secs>` | Management/health record interval. Default 60 seconds. See `docs/data-model.md` §6. |
 | `ARGUS_MAR_INTERFACE_INTERVAL` | none | Seconds between full [interface status snapshots](data-model.md#interface-observations). Default `0` (no periodic snapshots). Independent of transition reporting. |
