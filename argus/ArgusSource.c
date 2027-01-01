@@ -4993,6 +4993,55 @@ ArgusFollowPacket(u_char *user, const struct pcap_pkthdr *header, const u_char *
    ArgusPcapPacket((u_char *)follow->src, header, packet);
 }
 
+#ifndef ARGUS_THREADS
+/* The inline sensor has no interface manager. Check its own deadlines at
+ * capture batch boundaries, including when the last packet already advanced
+ * the model's queue timer. Only a due scan needs the host inventory. */
+static void
+ArgusCheckInterfaceInventory(struct ArgusSourceStruct *src)
+{
+   int transitions = ArgusOutputTask->ArgusMarInfTransitions;
+   int periodic = ArgusInterfaceMarDue();
+   if (!periodic && !transitions && !src->ArgusGenerateLocality)
+      return;
+
+   time_t now = time(NULL);
+   int changed = transitions && src->ArgusCaptureChanged;
+   if (!periodic && !changed && now < src->ArgusNextLocalityScan)
+      return;
+
+   struct ArgusInterfaceList list;
+   char error[PCAP_ERRBUF_SIZE];
+   if (changed) src->ArgusCaptureChanged = 0;
+   if (argus_findalldevs(&list, error) == 0) {
+      if (src->ArgusGenerateLocality) ArgusRefreshLocalAddresses(src, list.devices);
+      if (transitions || periodic) {
+         int delayed = src->ArgusNextLocalityScan && now > src->ArgusNextLocalityScan + 2;
+         ArgusReportInterfaces(src, list.devices, periodic, transitions && delayed);
+      }
+      argus_freealldevs(&list);
+   } else
+      ArgusLog(LOG_WARNING, "%s: %s", __func__, error);
+   src->ArgusNextLocalityScan = time(NULL) + src->ArgusInterfaceScanInterval;
+}
+#endif
+
+void
+ArgusServiceLiveSource(struct ArgusSourceStruct *src)
+{
+#ifndef ARGUS_THREADS
+   if (!ArgusShutDownFlag)
+      ArgusCheckInterfaceInventory(src);
+#endif
+   if (ArgusUpdateTime(src->ArgusModel)) {
+      ArgusGetInterfaceStatus(src);
+      ArgusQueueManager(src->ArgusModel);
+#ifndef ARGUS_THREADS
+      ArgusOutputProcess(ArgusOutputTask);
+#endif
+   }
+}
+
 void *
 ArgusGetPackets (void *arg)
 {
@@ -5034,6 +5083,10 @@ ArgusGetPackets (void *arg)
 #define ARGUS_INTERFACE_TIMEOUT   500000
       wait.tv_sec = 0; wait.tv_usec = ARGUS_INTERFACE_TIMEOUT;
 
+#ifndef ARGUS_THREADS
+      if (!ArgusShutDownFlag && !src->ArgusReadingOffLine && !src->ArgusRfileList)
+         ArgusCheckInterfaceInventory(src);
+#endif
       ArgusGetInterfaceStatus(src);
 
       ArgusGetTimeOfDay(src, &src->ArgusStartTime);
@@ -5261,16 +5314,7 @@ ArgusGetPackets (void *arg)
 
                         wait.tv_sec = 0; wait.tv_usec = retry_pcap ? 0 : ARGUS_INTERFACE_TIMEOUT;
                      }
-/*
-#endif  
-*/
-                     if (ArgusUpdateTime (src->ArgusModel)) {
-                        ArgusGetInterfaceStatus(src);
-                        ArgusQueueManager(src->ArgusModel);
-#if !defined(ARGUS_THREADS)
-                        ArgusOutputProcess(ArgusOutputTask);
-#endif
-                     }
+                     ArgusServiceLiveSource(src);
 
                   } while (noerror && (src->eNflag != 0) && !ArgusShutDownFlag &&
                            !__atomic_load_n(&src->ArgusStopCapture, __ATOMIC_ACQUIRE));
@@ -5637,29 +5681,6 @@ ArgusGetInterfaceStatus (struct ArgusSourceStruct *src)
    if (ArgusShutDownFlag)
       return;
 
-#ifndef ARGUS_THREADS
-   if (src && !src->ArgusReadingOffLine && !src->ArgusRfileList) {
-      int report = ArgusInterfaceMarEnabled();
-      int periodic = report && ArgusInterfaceMarDue();
-      int transitions = ArgusOutputTask->ArgusMarInfTransitions;
-      time_t now = time(NULL);
-      int capture_changed = transitions && __atomic_exchange_n(&src->ArgusCaptureChanged, 0, __ATOMIC_ACQ_REL);
-      if (periodic || capture_changed || ((transitions || src->ArgusGenerateLocality) && now >= src->ArgusNextLocalityScan)) {
-         struct ArgusInterfaceList list;
-         char error[PCAP_ERRBUF_SIZE];
-         if (argus_findalldevs(&list, error) == 0) {
-            if (src->ArgusGenerateLocality) ArgusRefreshLocalAddresses(src, list.devices);
-            if (report) {
-               int delayed = src->ArgusNextLocalityScan && now > src->ArgusNextLocalityScan + 2;
-               ArgusReportInterfaces(src, list.devices, periodic, transitions && delayed);
-            }
-            argus_freealldevs(&list);
-         } else
-            ArgusLog(LOG_WARNING, "%s: %s", __func__, error);
-         src->ArgusNextLocalityScan = time(NULL) + src->ArgusInterfaceScanInterval;
-      }
-   }
-#endif
 #if defined(PCAP_IF_UP) && !defined(CYGWIN)
    if (src && src->ArgusManagedInterface) {
       struct ArgusInterfaceStruct *inf = &src->ArgusInterface[0];

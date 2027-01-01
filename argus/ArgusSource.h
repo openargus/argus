@@ -939,6 +939,7 @@ struct callback {
 };
 
 void ArgusSourceProcess (struct ArgusSourceStruct *);
+void ArgusServiceLiveSource(struct ArgusSourceStruct *);
 void *ArgusGetPackets (void *);
 struct ArgusDeviceStruct *ArgusCloneDevice(struct ArgusDeviceStruct *);
 

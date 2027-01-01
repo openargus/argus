@@ -21,8 +21,7 @@ packet(struct ArgusSourceStruct *src, time_t sec, unsigned char host)
 }
 
 static void
-ordering_fixture(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *device,
-                 struct ArgusInterfaceList *list, struct sockaddr_in *ipv4, FILE *file)
+init_capture(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *device)
 {
     struct ArgusModelerStruct *model = src->ArgusModel;
     ArgusDumpTask = ArgusNewDump(src, NULL);
@@ -34,6 +33,50 @@ ordering_fixture(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *device
     device->capture_open = 1;
     setArgusFarReportInterval(model, "10");
     ArgusInitModeler(model);
+}
+
+#ifndef ARGUS_THREADS
+/* A busy callback can service every model tick before returning to the
+ * capture loop. Expire just the interface deadline without sleeping. */
+static void
+busy_fixture(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *device)
+{
+    struct ArgusModelerStruct *model = src->ArgusModel;
+    init_capture(src, device);
+    setArgusMarInfReportInterval(ArgusOutputTask, "10");
+    time_t base = time(NULL) + 1;
+    for (int i = 0; i < 3; i++) {
+        packet(src, base + i, 1);
+        assert(!ArgusUpdateTime(model));
+        ArgusOutputTask->ArgusMarInfTime = (struct timeval){0};
+        ArgusServiceLiveSource(src);
+        ArgusServiceLiveSource(src); /* no second report before the next deadline */
+        assert(model->ArgusStatusQueue->count == i + 2); /* one flow plus snapshots */
+    }
+    ArgusModelerCleanUp(model);
+    int reports = 0, flows = 0;
+    struct ArgusRecordStruct *rec;
+    while ((rec = (void *)ArgusPopFrontList(model->ArgusOutputList, ARGUS_NOLOCK))) {
+        if ((rec->hdr.type & 0xf0) == ARGUS_FAR) {
+            assert(rec->canon.metric.src.pkts == 3);
+            flows++;
+        } else {
+            const struct ArgusInterfaceMarV2 *body = (const void *)(&rec->canon.hdr + 1);
+            assert(rec->hdr.cause == ARGUS_MAR_INTERFACE && body->state.reason == ARGUS_IF_PERIODIC);
+            reports++;
+        }
+        ArgusFreeListRecord(rec);
+    }
+    assert(reports == 3 && flows == 1);
+}
+#endif
+
+static void
+ordering_fixture(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *device,
+                 struct ArgusInterfaceList *list, struct sockaddr_in *ipv4, FILE *file)
+{
+    struct ArgusModelerStruct *model = src->ArgusModel;
+    init_capture(src, device);
     struct ArgusRecord *start = ArgusGenerateInitialMar(ArgusOutputTask);
     assert(fwrite(start, sizeof(*start), 1, file) == 1);
     ArgusFree(start);
@@ -236,6 +279,10 @@ main(int argc, char **argv)
     }
     assert(!ArgusOutputTask->ArgusInputList->count);
     assert(fclose(file) == 0);
+#ifndef ARGUS_THREADS
+    if (periodic && !transitions)
+        busy_fixture(src, &device);
+#endif
     if (transitions) {
         file = fopen(argv[2], "wb");
         assert(file);
