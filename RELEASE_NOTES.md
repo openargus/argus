@@ -4,7 +4,7 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 
 ---
 
-## Argus 5.2.0 (release candidate)
+## Argus 5.2.0
 
 **Argus 5.2.0** improves the cyber resilience of the Argus passive network audit sensor. Argus produces records for network operations, performance analysis and security monitoring. It preserves **Argus v5** wire-header compatibility (`ARGUS_VERSION_5`, MAR `5.2`) and adds IEC 62439-3 Parallel Redundancy Protocol (PRP) trailer and supervision telemetry, persistent flow creation-time tracking for long-lived flows and raw IPv6 (`DLT_IPV6`) capture support.
 
@@ -101,7 +101,7 @@ These changes help Argus continue producing accurate audit records under stress 
 - **Listener migration:** `-P -1` moves from `/tmp/argus.sock` to `/var/run/argus/argus.sock` inside the runtime root. Provision that directory for the service account and update client socket paths. The sensor refuses an occupied pathname. SASL negotiations advance independently with a five-second total login deadline.
 - **Flow import:** sFlow registers exporters on supported header samples, reuses idle slots at capacity, and caps each exporter table at 65,536 buckets. Raw IP samples retain their IP tuples; byte counts use frame length minus stripped bytes. NetFlow v9 now bounds datagram expansion and paces producers at a configurable queue threshold; see [configuration](docs/configuration.md#interfaces--capture) before replaying dense exports.
 - **Audit records:** imported NetFlow records can now carry source/destination AS numbers, fragment flows carry the compact five-word fragment Network DSR, and IS-IS LSP sequence numbers use network byte order. Regenerate affected historical records from the original inputs. ARCNET IP frames are classified by their network protocol; truncated link, TCP, PPPoE and UDT headers no longer contribute fields beyond their captured or declared boundaries.
-- **Reader compatibility:** `radsrs` 5.2.0 on macOS arm64 displayed the new fragment summary integers byte-swapped. The raw v5 fields are network order; see the [DSR table](docs/data-model.md#4-complete-dsr-type-table-v5-current) when validating readers.
+- **Reader compatibility:** Earlier `radsrs` builds displayed fragment summary integers byte-swapped on macOS arm64. Use a reader with the [fragment decoding fix](https://github.com/openargus/clients/commit/f6e558f0ffff1b04277a310c8ac0074fa74e6615). The raw v5 fields use network byte order; see the [DSR table](docs/data-model.md#4-complete-dsr-type-table-v5-current).
 
 - **Flow Cache Capacity**: `ARGUS_FLOW_CACHE_MAX_FLOWS` limits live flow objects across all sources (default 1,000,000). At capacity, Argus continues tracking existing flows and counts each refusal internally. It does not emit a flow-cache supplement. Other memory use is outside this limit.
 - **Interface discovery**: `ind:all` includes loopback and interfaces without IP addresses. Threaded Linux and macOS sensors use kernel notifications to follow interface changes, falling back to `ARGUS_INTERFACE_SCAN_INTERVAL` when notifications are unavailable. Configure explicit interfaces if you need to retain a narrower capture scope.
@@ -133,9 +133,9 @@ These changes help Argus continue producing accurate audit records under stress 
 - **Build & Portability**:
   - Top-level `Makefile` targets now propagate sub-make build and install failures immediately instead of masking exit codes.
   - Added a portable `strlcpy()` fallback when unavailable in system libc, and removed `DEF_WEAK()` macro usage for CentOS/RHEL compatibility.
-  - Updated `make dist` (`DISTFILES`), `docdir` (`share/doc/argus-5.2`), RPM spec (`lib/argus.spec`), `Dockerfile`, and `bin/argusbug` for `5.2.0`; replaced the legacy `ChangeLog` stub with `RELEASE_NOTES.md` (with full commit history tracked via `git log`).
+  - The source distribution is `argus-5.2.0.tar.gz`. Follow [INSTALL](INSTALL) to build it. `make install-doc` installs the README and release notes under `share/doc/argus-5.2`. The legacy RPM and Debian packaging files require distribution-specific updates before use.
 - **Automated Regression & Fuzz Testing**:
-  - Added deterministic sensor regressions and a separate ASan/UBSan concurrency stress test (`security-review/regression-tests/run_all.sh`). The packet harness (`security-review/fuzz/`) supports AFL++ and standalone sanitizer replay of saved inputs. See the [sensor evidence index](security-review/EVIDENCE.md) in the Git repository for coverage and limitations.
+  - Added deterministic sensor regressions and a separate ASan/UBSan concurrency stress test (`security-review/regression-tests/run_all.sh`). The packet harness (`security-review/fuzz/`) supports AFL++ and standalone sanitizer replay of saved inputs. See the [sensor evidence index](https://github.com/openargus/argus/blob/main/security-review/EVIDENCE.md) in the Git repository for coverage and limitations.
 - **Documentation Parity**:
   - Updated `man/man8/argus.8`, `man/man5/argus.conf.5`, sample `argus.conf` files, `README.md`, and `docs/` (`architecture.md`, `configuration.md`, `data-model.md`, `getting-started.md`, `troubleshooting.md`) for `5.2.0`.
 

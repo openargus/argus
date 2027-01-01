@@ -201,17 +201,21 @@ INSTALLATION
 
 QUICK INSTALL
 
-If all things are well at this point, and you will be using
-the installation strategy that we use, all you need do now
-is:
+After building, install the sensor and optionally the documentation:
 
    # make install
+   # make install-doc
 
-This will create the /usr/local/argus directory and move all
-the binaries, supporting programs, man pages and
-documenation into it.
+The default prefix is /usr/local. The sensor goes in sbin/argus,
+supporting programs in bin, and manual pages under share/man.
+The install-doc target installs README and RELEASE_NOTES.md under
+share/doc/argus-5.2. To stage both targets without modifying the
+running system, use a fresh directory:
 
-If you are unsure about the standard installtion, run
+   % stage=$(mktemp -d)
+   % make install install-doc DESTDIR="$stage"
+
+To preview the standard installation, run
 
    % make -n install
 
@@ -220,16 +224,10 @@ do something other than the standard install, then please
 continue to read through this file.
 
 
-If you are planning on running the argus as a persistant
-daemon on your machine, then one additional step is recommended,
-and that is setting up system wide argus configuration files;
-/etc/argus.conf.conf.
- 
-   # cp ./support/Config/argus.conf /etc
- 
-You must edit /etc/argus.conf file for argus to work, as
-the default configuration will have argus do a lot of work
-but not output anything.
+For a persistent daemon, review support/Config/argus.conf and set
+the capture interfaces and outputs for your deployment. The default
+system configuration path is /etc/argus.conf. Preserve any existing
+configuration when upgrading. Use -F to supply an alternative file.
 
 Argus writes its data either to an output file, or if you intend
 argus to monitor traffic in realtime, to a socket port that client
