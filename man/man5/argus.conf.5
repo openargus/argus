@@ -581,13 +581,34 @@ Commandline equivalent  -M
 
 .SH ARGUS_MAR_INTERFACE_INTERVAL
 
-Specify the interval in seconds at which Argus emits per-interface status
-management (MAR) records.  The default value is 60 seconds.
+A positive interval in seconds enables periodic v5 interface status snapshots
+for monitored live interfaces, including assigned IPv4 and IPv6 addresses.
+The default is 0 (no periodic snapshots). This setting does not enable
+asynchronous transition reporting.
 
 No commandline equivalent
 
 .nf
 \fBARGUS_MAR_INTERFACE_INTERVAL=\fP60
+.fi
+
+.SH ARGUS_MAR_INTERFACE_REPORTING
+Set to yes to report observed carrier transitions, configuration changes,
+removals and resynchronization after missed notifications. Default: no.
+This works with a zero interface status interval. Set both directives for
+periodic status and transition records. Either mode emits an initial baseline.
+Threaded macOS and Linux builds use kernel notifications when available.
+The kernel can combine rapid changes and omit a brief loss of carrier.
+Non-threaded builds scan at ARGUS_INTERFACE_SCAN_INTERVAL and at periodic
+snapshot deadlines. Brief transitions between scans can be missed.
+Changes are timestamped at observation. On a live capture model the marker is
+queued with pending flow reports and becomes due on the normal flow status
+interval. A continuing flow keeps its reporting interval across the marker.
+
+No commandline equivalent
+
+.nf
+\fBARGUS_MAR_INTERFACE_REPORTING=\fPyes
 .fi
 
 
@@ -820,8 +841,9 @@ Set to \fByes\fP to emit numeric source and destination locality in the v5
 An interface address scores 0, another address on a directly assigned subnet
 scores 1, and all other addresses score 2. With no assignment for the address
 family both endpoints score 2. Independent inputs use their own assignments;
-bond and duplex inputs use the union of their members. Each report uses the
-current assignments. Older client symbolic locality names use a different scale.
+bond and duplex inputs use the union of their members. Each packet-derived
+report uses the assignments known on its first observed packet. Later changes
+do not relabel that report. Older client symbolic locality names use a different scale.
 .PP
 Default direction correction in \fBralabel\fP 5.0.4 can swap IPv4 and IPv6
 endpoint scores even with \fBRALABEL_LOCALITY_OVERWRITE=no\fP.

@@ -363,6 +363,96 @@ Review all seven jobs on the candidate. When hosted arm64 capacity
 recovers, restore `macos-latest` at the shared `macos-runner` anchor
 and verify all three macOS jobs again.
 
+## 2026-12-24 — Codex — Argus project introduction
+
+Revised the [README](../README.md) on `main` at `47b2755`. The IETF
+sources distinguish the 1992 Internet Accounting talk from the 1994
+Argus 1.3 presentation during RMON 2 discussions. Verified all 17 local
+references in the checkout and a fresh RC archive. On macOS arm64,
+all 34 deterministic regression scripts passed after rerunning with
+local socket access. Skipped stress and Linux for this documentation
+change. The maintainer dates the project to 1983. Review the 1984 dates
+in the older [plain text](../README) and [reStructuredText](../README.rst)
+introductions before publication.
+
+## 2026-12-30 — OpenCode — Interface observations on local `ragen`
+
+Implemented opt-in native interface MARs on `47b2755` with matching clients
+based on `b0361395`. On macOS arm64, the native notification and producer
+fixtures passed with threaded/nanosecond and non-threaded/microsecond builds.
+The clients recovered ordered transitions and full assignments through rewrite,
+archive rotation and TCP relay. Linux qualification remains open. See the
+[client handoff](releases/5.2.0/client-handoff.md#local-ragen-branch-interface-mars).
+
+On the same local trees, interface MARs now share the live model's status queue
+and FAR deadline. The mixed UDP/notification fixture passed macOS threaded
+nanosecond and non-threaded microsecond builds: the down marker waited until
+its deadline, a spanning flow stayed intact, and shutdown preserved both parts
+of the final up. Both checkout inspectors verified source bytes and report
+order. Linux execution and a privileged live carrier-flap test remain open.
+
+The experimental compact interface MAR body started directly after the four-byte
+v5 header. Live `lo0` snapshots with three addresses measured 144 bytes. The
+same producer fixture and client archive checks passed, including compact
+and prefixed records in one stream, and C and Python readers attached to the
+TCP relay. The macOS sensor runner passed 35/35 scripts with concurrency stress
+skipped. Build flags, sizes and commands are in the linked handoff and client
+qualification report. Linux verification is still open.
+
+Separated periodic interface status from asynchronous transition reporting.
+On the same macOS `ragen` trees, the producer fixture exercised all four
+configurations in both build modes, including a configuration change coincident
+with a status deadline. Live `lo0` pause/resume with a 0.5-second interval
+produced periodic records only when the interval was positive, and a resync
+only with transitions enabled. `-X` restored both defaults, an invalid boolean
+was rejected, and offline replay emitted no interface observations. See the
+[configuration reference](../docs/configuration.md) for the two settings.
+
+Aligned the sensor ID, observation time and interface ID in the interface body
+with the v1 MAR offsets after reproducing a stale reader's 1971/1972 archive
+dates. On the same local revisions, the macOS producer fixture passed in both
+thread/time configurations and the default sensor runner passed 35/35 with
+stress skipped. The clients verified UUID/interface/date archive paths, older
+files, and mixed MAR/FAR readback through live TCP. See the [wire layout](../docs/data-model.md#interface-observations)
+and the [handoff](releases/5.2.0/client-handoff.md#local-ragen-branch-interface-mars).
+
+Assigned the aligned layout interface body version 2 after checking the
+published sensor and client branches and tags. The compact layout and the
+provisional tag 3 were workstation-only; neither is needed for compatibility.
+The version remains at byte 128, with the v1 identity and time offsets. See the
+client handoff above for the wire layout and fixture commands.
+
+### First-packet locality and fragment accounting
+
+On local `ragen` (sensor `47b2755`, clients `b0361395`, both with working-tree
+changes), packet-derived FARs now retain locality from the first observation of
+each reporting interval. The [renumbering case](releases/5.2.0/client-handoff.md#endpoint-locality-client-release-action)
+checks two consecutive reports on one flow. Fragment accounting stays active
+with locality and payload capture disabled. With locality enabled, an orphan
+fragment can supply the first observation for its later parent, and a fragment
+alone can supply it for the next report. Neither case changes report deadlines.
+
+On macOS arm64 27.2.1, `test_locality.sh`, `test_ipv4_fragment_capture.sh` and
+`test_interface_mar.sh` in `security-review/regression-tests/` passed on clean
+threaded/nanosecond and `--without-threads --without-nanoseconds` builds. The
+default build passed `SKIP_STRESS_TEST=1 sh security-review/regression-tests/run_all.sh`
+(35/35 scripts). The local `ra`/`ralabel` locality round trip and C/Python
+interface MAR checks passed. A TCP SYN-ACK observed before its SYN gave `1,0`
+on the immediate START and `0,1` in the corrected direction; both scores
+followed their addresses. Clang ASan/UBSan passed the standalone locality and
+timed interface fixtures with `halt_on_error=1`. Ethernet replay with alignment
+instrumentation enabled still reports the packet-header casts noted in [V004](releases/5.2.0/verification.md#v004).
+Linux and concurrency stress were not run for this change.
+
+Compared the retained report-time sensor with the candidate using the [V006
+capture and flags](releases/5.2.0/verification.md#v006), both non-threaded,
+microsecond, `-O`. With locality off, and again with `ARGUS_GENERATE_LOCALITY=yes`
+and the input assigned `192.0.2.1/24`, all 40,000 decoded UDP rows matched,
+including times, counters and scores. `/usr/bin/time -l`, one warm-up and five
+alternating measured runs: median peak RSS stayed at 94.7 MiB with labeling
+off; with labeling on it changed from 94.7 to 97.1 MiB. Median wall times
+were 0.15–0.16 s. The threaded live flow struct is still 2,016 bytes on this host.
+
 ## 2026-12-31 — OpenCode — December 31 Strix sensor assessment
 
 `54b0709` on `strix_12_31` addresses the 23 findings in `argus_7a04`.
@@ -373,3 +463,83 @@ The [client handoff](releases/5.2.0/client-handoff.md#december-31-strix-sensor-c
 records a fragment byte-order display issue in `radsrs` 5.2.0. Independent review
 of [012](releases/5.2.0/findings.md#argus-520-012), hosted CI and release
 artifact qualification remain open.
+
+## 2027-01-01 — Codex — Update local `ragen` with `main`
+
+Integrated `main` at `2e9bd2e` with `ragen` at `9da5dbe`. The resource parser
+keeps the two NetFlow options at indices 75 and 76 and assigns index 77 to
+`ARGUS_MAR_INTERFACE_REPORTING`. All 78 names matched their parser indices.
+The fragment replay checks both locality and per-datagram identity and coverage.
+
+On macOS 27.2.1 arm64, a fresh default build passed all 37 deterministic
+scripts with local sockets available. The eight-source ASan/UBSan stress check
+passed 20/20 iterations. A second build with `--without-threads
+--without-nanoseconds` passed `test_interface_mar.sh` and
+`test_ipv4_fragment_capture.sh`. Linux and the root-to-service credential
+transition remain unverified on the combined revision.
+
+## 2027-01-01 — OpenCode — `interfaceStatus` review
+
+On macOS 27.3 arm64, `bcec4c2` passed `test_interface_mar.sh` in all four
+threading and timestamp combinations. `run_all.sh` passed 38/38 by default
+(20/20 stress iterations) and 37/37 with `--without-threads
+--without-nanoseconds` and stress skipped. Live `lo0` checks covered both
+settings, `-X`, pause/resume and final STOP. Offline `babel.pcap` emitted
+no interface MARs. See the [client results](releases/5.2.0/client-handoff.md#interface-mar-review).
+
+**Open: periodic snapshots under continuous capture.** Use monitor ID `42`,
+`ARGUS_MONITOR_ID_INCLUDE_INF=yes`, `ARGUS_MAR_INTERFACE_INTERVAL=0.5`,
+`ARGUS_MAR_INTERFACE_REPORTING=yes` and `-i lo0 -S 1 -M 1`. Filter capture
+to one loopback UDP pair. Send eight-byte payloads for six seconds with a
+1 ms delay between sends, then allow 250 ms before SIGTERM. All four builds
+accounted for 3,696 packets in six FARs and in STATUS plus STOP, with zero
+reported drops. Threaded builds emitted 12–13 periodic observations after
+INITIAL. Both inline builds emitted zero. Packet callbacks can advance
+`ArgusUpdateTime()` before the capture loop checks it at `ArgusSource.c:5267`.
+Service the inline inventory independently and repeat under sustained input.
+
+**Open: corpus build.** `sh security-review/fuzz/build.sh plain` failed to
+link. Adding `argus/ArgusInterfaceMar.c` to the source list in a disposable
+copy allowed all 735 saved inputs to pass. Repeat on the corrected branch.
+Linux, live carrier changes and updated reader/relay qualification remain open.
+
+## 2027-01-01 — OpenCode — Inline interface reporting and corpus build
+
+Working tree on `interfaceStatus` at `bcec4c2`. The live loop now checks
+inventory deadlines after dispatch even when a packet has serviced the flow
+timer. The [fixture](../tests/interface-mar.c) forces three such deadlines
+while one flow stays open. Both non-threaded CI builds run it. The corpus
+build includes `ArgusInterfaceMar.c`. The installation sample leaves both
+options commented out pending [reader qualification](releases/5.2.0/client-handoff.md#interface-mar-review).
+
+**Local checks, macOS 27.3 arm64.** All four threading/precision combinations
+passed `test_interface_mar.sh` and the six-second UDP check above. Both
+inline builds emitted 12 periodic records. Repeating for 21 seconds with
+`ARGUS_MAR_INTERFACE_INTERVAL=10` and `-S 5 -M 5` gave INITIAL and two
+periodic observations at 10.01–10.08 and 20.07–20.15 seconds. The original
+inline microsecond build on the same input emitted one at 14.38 seconds.
+Each stream accounted for 13,063 packets in five FARs and STATUS plus STOP,
+with zero reported drops and one terminal STOP. Offline `babel.pcap` matched
+all 14 prior FARs by time, identity and directional counts in each build.
+
+`run_all.sh` passed 38/38 by default (20/20 stress) and 37/37 without threads
+or nanoseconds (stress skipped). Clang ASan/UBSan with alignment checks
+disabled passed the interface fixture in both threading modes. The default
+`sh security-review/fuzz/build.sh plain` build replayed 735/735 saved inputs.
+Run hosted CI, Linux live capture and real carrier changes on the candidate.
+
+## 2027-01-01 — OpenCode — Ubuntu qualification of `interfaceStatus`
+
+[V045](releases/5.2.0/verification.md#v045) covers the local fixes on
+`bcec4c2`. All four Linux arm64 builds passed regression, credential,
+sustained capture and live ordering checks. Both threaded builds passed
+100 veth cycles each. The corpus harness now uses configured TI-RPC flags;
+all 735 saved inputs passed on Linux and macOS. Brief outages can escape
+kernel notifications or polling. The [client handoff](releases/5.2.0/client-handoff.md#interface-mar-review)
+describes how to interpret the observed carrier fields.
+
+**Maintainer decision:** Qualify readers and relays during the clients
+release cycle. Keep sensor interface reporting opt-in.
+
+**Next:** Run hosted CI and independent review on the integrated revision
+including the timer fix (`6795855`) and corpus build fix (`c4bcd81`).

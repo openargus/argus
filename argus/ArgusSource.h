@@ -212,7 +212,8 @@ struct ArgusDeviceStruct {
    struct ArgusListStruct *list;
 
    struct ArgusSourceStruct *src;
-   struct ArgusMarInterfaceStruct *inf;
+   struct ArgusInterfaceSnapshot *published;
+   int capture_open;
 
 #if defined(ARGUS_TILERA)
    netio_input_config_t config;
@@ -816,6 +817,7 @@ struct ArgusSourceStruct {
    int ArgusInterfaceScanInterval;
    int ArgusMonitorAll, ArgusManagedInterface, ArgusStopCapture;
    unsigned int ArgusIfIndex, ArgusIfFlags;
+   int ArgusCaptureChanged;
    time_t ArgusNextOpen;
    char *ArgusAllDlt, *ArgusAllSrcid;
    struct ArgusInterfaceList ArgusInventory;
@@ -823,7 +825,8 @@ struct ArgusSourceStruct {
 #ifndef ARGUS_THREADS
    time_t ArgusNextLocalityScan;
 #endif
-   struct ArgusLocalAddress *ArgusLocalConfig, *ArgusLocalAddresses;
+   struct ArgusLocalAddress *ArgusLocalConfig;
+   struct ArgusLocalInventory *ArgusLocalInventory;
 
    struct timeval ArgusStartTime, ArgusEndTime, lasttime;
 
@@ -883,7 +886,11 @@ int setArgusListInterfaces (struct ArgusSourceStruct *, int);
 int ArgusParseLocalAddress(struct ArgusSourceStruct *, char *);
 void ArgusFreeLocalAddresses(struct ArgusLocalAddress **);
 void ArgusRefreshLocalAddresses(struct ArgusSourceStruct *, const pcap_if_t *);
-int ArgusRecordLocality(struct ArgusSourceStruct *, int, int, struct ArgusRecordStruct *);
+void ArgusReleaseLocalInventory(struct ArgusLocalInventory **);
+void ArgusObserveLocality(struct ArgusModelerStruct *, struct ArgusFlowStruct *);
+void ArgusClearFlowLocality(struct ArgusFlowStruct *);
+void ArgusMergeFragmentLocality(struct ArgusFlowStruct *parent, struct ArgusFlowStruct *fragment);
+int ArgusRecordLocality(struct ArgusSourceStruct *, const struct ArgusFlowStruct *, struct ArgusRecordStruct *);
 unsigned int ArgusCollectSourceCounters(struct ArgusSourceStruct *, struct ArgusSourceCounters *);
 void ArgusCountPacket(struct ArgusInterfaceStruct *, unsigned int);
 void setArgusSflowExporterLimit (struct ArgusSourceStruct *, int);
@@ -932,6 +939,7 @@ struct callback {
 };
 
 void ArgusSourceProcess (struct ArgusSourceStruct *);
+void ArgusServiceLiveSource(struct ArgusSourceStruct *);
 void *ArgusGetPackets (void *);
 struct ArgusDeviceStruct *ArgusCloneDevice(struct ArgusDeviceStruct *);
 

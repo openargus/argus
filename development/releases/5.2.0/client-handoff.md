@@ -63,6 +63,14 @@ record families. No client source was changed in the sensor branch.
 
 Track the [locality implementation and client acceptance checks](../../../docs/locality.md) during client qualification.
 
+On local `ragen`, each packet-derived FAR uses the assignments known on its first
+observed packet. Run `sh security-review/regression-tests/test_locality.sh` in
+the sensor checkout. For `192.0.2.10 → 192.0.2.77`, replacing `.10/24` with
+`.77/32` before export preserves `0,1` on that report. The next interval uses
+`2,0` for the same addresses (`0,2` if reported in reverse). The v5 locality
+DSR is unchanged. Optional interface MARs from the same sensor and capture
+interface provide a dated history of the assignments.
+
 **Open before client release.** Adopt the lower-is-more-local default: `0` = assigned
 address, `1` = on-link, `2` = elsewhere or unassigned. Revise `ralocality.conf`,
 manuals, examples and symbolic display (including `lan`, `man`, `wan`). The current
@@ -176,3 +184,77 @@ Read with `ra -F /dev/null -n -r counts.argus -c , -s spkts,dpkts,sbytes,dbytes`
 The IPv6 Metric DSR was `10 01 03 05 00 00 09 c4 00 03 95 f8 00 00 09 c4
 00 04 ce 78`. Check byte order for both short and 32-bit counters after
 an 11-word IPv6 Flow DSR. Byte-width echo counters decoded correctly.
+
+## Local `ragen` branch: interface MARs
+
+The opt-in [v5 interface observation](../../../docs/data-model.md#interface-observations)
+uses type `0x85`, cause `0xa0`, and a variable word count. The current body
+version is `2` at offset 128. Use the MAR `startime` and `now` slots at 24 and
+32 for the observation, the typed source ID at 108, and `inf` at 156. These
+are the v1 interface MAR offsets. Bytes 44–107 hold the OS name. The updated
+clients also read prefixed v1. The unpublished compact prototype and the
+provisional tag `3` were dropped before distribution.
+Install and restart readers and relays before starting the new producer.
+
+The sensor now selects periodic status (`ARGUS_MAR_INTERFACE_INTERVAL`,
+default `0`) and transition reports (`ARGUS_MAR_INTERFACE_REPORTING`, default
+`no`) independently. Either mode supplies an initial baseline. To reproduce the
+earlier combined live stream, set both a positive interval and
+`ARGUS_MAR_INTERFACE_REPORTING=yes`.
+
+After building, `sh security-review/regression-tests/test_interface_mar.sh "$PWD/observations.argus"`
+creates a packet-free fixture. Expect sensor `42`, interface ID `cap0`, ordered
+carrier down/up, IPv4 `192.0.2.1` replaced by `192.0.2.19`, and removal of
+`2001:db8::1` while `fe80::2/64` scope 9 remains. See the adjacent clients
+`development/releases/5.2.0/interface-mar.md` on its local `ragen` branch for
+rewrite, relay, archive and raw readback evidence.
+
+The fixture script's optional second path saves a mixed MAR/FAR stream. With
+a 10-second FAR interval, expect the two-packet UDP report spanning the flap,
+one earlier buffered flow, down at `t+2.250`, up at `t+3.750` with IPv4
+`192.0.2.27`, and the new flow starting at `t+4`. Here `t` is the first UDP
+packet time. A later 17-address up occupies one pending status-queue entry and
+is delivered in two wire records during normal shutdown. Compare `stime` for
+the marker with the flow's full `stime`–`ltime` range.
+
+### Interface MAR review
+
+**Maintainer decision, 2027-01-01:** Qualify interface MAR decoding, archive
+rotation, rewriting and `radium` relay delivery during the clients release
+cycle. Both interface reporting settings remain off by default in the sensor
+and installation sample. Enable them only on paths with compatible readers.
+
+Sensor `bcec4c2`, clients `ac435383`, macOS arm64: on the packet-free fixture
+above, `ra -F /dev/null -n -M man -r observations.argus -c , -s stime,srcid,inf,spkts`
+displayed `42.0.0.0`, an empty `inf` and `7310034288137823021` packets.
+`radsrs` also interpreted the interface name as ordinary counters. Expect
+`42/cap0`, the observation time and the interface inventory, with no packet
+counters. `ra -w` preserved all eight observation records and all six interface
+records in the mixed fixture byte for byte. Recheck decoding, archive paths
+and relay delivery with the matching clients.
+
+For live `-i lo0` without `-e`, compare an empty configuration with one
+containing only `ARGUS_MAR_INTERFACE_REPORTING=yes`. On both builds the
+FAR source ID reported by `ra` changed from empty to `0/lo0`. With
+`-i lo0 -e 43`, the inline build changed from empty to `43/lo0`; the threaded
+build reported `43/lo0` in both cases. Review the effect on grouping by
+source before enabling the feature.
+
+With the inline scheduling fix, use the [ten-second example](../../../docs/configuration.md#output)
+on `lo0` with monitor ID `42` and continuous UDP traffic for 21 seconds.
+Check for one INITIAL and two PERIODIC observations for `42/lo0`, using
+the observation times at offsets 24 and 32. Compare through STOP because
+the last snapshot may still be queued at shutdown. A separate macOS idle
+test paused the sensor for 5.4 seconds starting at 0.8 seconds. Both builds
+reported RESYNC near 6.2 seconds only with transitions enabled and retained
+the periodic deadline near 10 seconds.
+
+In the [Ubuntu veth checks](verification.md#v045), both CHANGE (reason `2`)
+and LINK_EVENT (`6`) could carry a new carrier state for `42/dyn0`. Compare
+byte 131 across complete observations for the same run, interface and
+kernel index. Count a down followed by a second down with updated flags
+as one loss of carrier. After RESYNC, use the new inventory as the baseline;
+the stream cannot reconstruct changes missed during the pause. For `99/dyn0`,
+verify that the 21-address inventory replaces the previous set only after
+both parts (offsets 0 and 16) arrive. Each pre-existing UDP flow spans the
+carrier change in a single FAR with 15 packets in each direction.

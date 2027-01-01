@@ -210,7 +210,9 @@ Live assignments (including aliases) take precedence over configured addresses
 for the same interface and family. `ind:` sources are separate; `bond:` and
 `dup:` use the union of their members' effective assignments.
 
-Labels use the assignments in effect when each report is generated. Live
+Labels use the assignments known on the first observed packet counted in each
+report. A later change does not relabel that interval. The first packet of the
+next interval is scored again, even for the same flow. Live
 inventory updates use interface notifications where available and
 `ARGUS_INTERFACE_SCAN_INTERVAL` for fallback scans. For `-r`, use the exact input
 path as the source name (without the `sflow:` or `cisco:` mode prefix). For a
@@ -234,7 +236,28 @@ after rewriting.
 | | `-P -1` | Listen on `/var/run/argus/argus.sock` inside the runtime root. Create the containing directory for the service account with mode `0700`, or allow traversal by intended clients. Group and other write permission on the directory are rejected. An occupied path stops startup. Orderly shutdown removes the socket; after an unclean exit confirm the service has stopped before removing a stale socket. |
 | `ARGUS_FLOW_STATUS_INTERVAL` | `-S <secs>` | Status interval for active flows. Default 5 seconds. Fractional seconds are supported. |
 | `ARGUS_MAR_STATUS_INTERVAL` | `-M <secs>` | Management/health record interval. Default 60 seconds. See `docs/data-model.md` §6. |
-| `ARGUS_MAR_INTERFACE_INTERVAL` | none | Interface-specific MAR interval. |
+| `ARGUS_MAR_INTERFACE_INTERVAL` | none | Seconds between full [interface status snapshots](data-model.md#interface-observations). Default `0` (no periodic snapshots). Independent of transition reporting. |
+| `ARGUS_MAR_INTERFACE_REPORTING` | none | `yes` reports observed interface transitions: carrier down/up, configuration changes and removal; it also reports the current inventory after missed notifications. Default `no`. Works with a zero status interval. |
+
+Either interface setting enables one initial baseline per monitored live interface.
+For example, to take a snapshot every ten seconds and report transitions between
+snapshots, use the following settings with readers and relays that support
+interface MAR body version 2:
+
+```conf
+ARGUS_MAR_INTERFACE_INTERVAL=10
+ARGUS_MAR_INTERFACE_REPORTING=yes
+```
+
+Threaded macOS and Linux builds use kernel notifications when available.
+The kernel can combine rapid changes, so even a threaded sensor can miss
+a brief loss of carrier.
+Non-threaded builds check the inventory at `ARGUS_INTERFACE_SCAN_INTERVAL`
+and at snapshot deadlines. A change that reverses between scans can go
+unobserved. A transition does not restart the periodic timer. If a change
+coincides with a periodic deadline, both reasons are reported. On a capture
+model the records travel with FARs on their normal status interval. Offline
+replay emits neither kind.
 
 **Note:** file output is `ARGUS_OUTPUT_FILE`, remote output is `ARGUS_OUTPUT_STREAM` — they are not
 interchangeable via a single variable. `-S`/`ARGUS_FLOW_STATUS_INTERVAL` sets the flow-status report

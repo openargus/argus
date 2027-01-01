@@ -18,8 +18,8 @@ BUILD_DIR="$FUZZ_DIR/build"
 
 mkdir -p "$BUILD_DIR"
 
-if [ ! -f include/argus_config.h ]; then
-   echo "error: include/argus_config.h not found -- run ./configure first" >&2
+if [ ! -f include/argus_config.h ] || [ ! -x ./config.status ]; then
+   echo "error: missing sensor configuration -- run ./configure first" >&2
    exit 1
 fi
 
@@ -31,14 +31,10 @@ else
    CC=clang
 fi
 
-CFLAGS="-O1 -g -fno-omit-frame-pointer -DHAVE_CONFIG_H -I. -Iargus -Iinclude -Icommon -I/opt/homebrew/include"
-# ArgusOutput.c uses the same libwrap headers and library as the daemon.
-WRAPLIBS=
-if grep -q '^#define HAVE_TCP_WRAPPER' include/argus_config.h; then
-   wrap_includes=$(echo '@WRAPINCLS@ @CPPFLAGS@' | ./config.status --file=-:-)
-   WRAPLIBS=$(echo '@LDFLAGS@ @WRAPLIBS@' | ./config.status --file=-:-)
-   CFLAGS="$wrap_includes $CFLAGS"
-fi
+# Match the sensor's configured dependencies, including Linux TI-RPC for XDR.
+includes=$(echo '@WRAPINCLS@ @CPPFLAGS@ @V_INCLS@ @XDR_INCLS@' | ./config.status --file=-:-)
+libs=$(echo '@LDFLAGS@ @WRAPLIBS@ @V_THREADS@ @LIB_SASL@ @LIB_XDR@' | ./config.status --file=-:-)
+CFLAGS="$includes -O1 -g -fno-omit-frame-pointer -DHAVE_CONFIG_H -I. -Iargus -Iinclude -Icommon -I/opt/homebrew/include"
 # AddressSanitizer is essential here -- most of the interesting bug classes from the static
 # analysis phase (F-6 UB shift, F-1/F-2 OOB array access, F-3 heap overflow) are exactly what
 # ASan is built to catch, and afl-clang-fast's default instrumentation alone won't flag them
@@ -84,6 +80,7 @@ argus/ArgusGre.c
 argus/ArgusL2TP.c
 argus/ArgusIfnam.c
 argus/ArgusInterfaceStatus.c
+argus/ArgusInterfaceMar.c
 argus/ArgusLocality.c
 argus/ArgusGeneve.c
 common/argus_util.c
@@ -119,7 +116,7 @@ $CC $CFLAGS -c "$FUZZ_DIR/fuzz_process_packet.c" -o "$BUILD_DIR/fuzz_process_pac
 echo "Linking..."
 $CC $CFLAGS \
    "$BUILD_DIR/fuzz_process_packet.o" $OBJS \
-   $WRAPLIBS -L/opt/homebrew/lib -lpcap -lz -lm \
+   $libs -L/opt/homebrew/lib -lpcap -lz -lm \
    -o "$FUZZ_DIR/fuzz_process_packet"
 
 echo "Built: $FUZZ_DIR/fuzz_process_packet"

@@ -692,6 +692,8 @@ ArgusUpdateParentFlow (struct ArgusModelerStruct *model, struct ArgusFlowStruct 
                      if (attr != NULL)
                         attr->hdr.argus_dsrvl8.qual |= ARGUS_IPATTR_SRC_FRAGMENTS;
                   }
+                  if (flowstr->locality)
+                     ArgusMergeFragmentLocality(parent, flowstr);
                   break;
                }
             }

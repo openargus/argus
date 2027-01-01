@@ -1,176 +1,96 @@
-# Argus - Network Flow Monitoring System
+# Welcome to the Argus Project
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Version](https://img.shields.io/badge/version-5.2.0-green.svg)](https://github.com/openargus/argus/releases)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20BSD%20%7C%20Solaris-lightgrey.svg)](https://openargus.com)
+[![Argus](logo/argus_logo_medium-6aac34a9.png)](https://openargus.org/)
 
-**Argus** (Audit Record Generation and Utilization System) is the original network flow monitoring technology, developed since 1984. It generates comprehensive network flow data from raw packet captures for network operations, security analysis, performance monitoring, and forensics.
+**Argus is the first data network audit system.** Carter Bullard began
+developing Argus at Georgia Tech in 1983. From the Georgia Tech campus,
+its use spread to the backbone of the National Science Foundation Network
+(NSFNET). There, Argus measured traffic and performance on a critical part
+of the early Internet using packet taps on the backbone's core routers.
 
-![Argus Logo](logo/argus_logo_medium-6aac34a9.png)
+In 1988, Argus recorded network activity during the spread of the Morris
+worm. When Carter joined the Computer Emergency Response Team (CERT) at
+Carnegie Mellon University's Software Engineering Institute, he and his
+colleagues [adapted Argus for incident response and network forensics](https://openargus.org/argus-ids).
 
-## Overview
+In 1992, Cyndi Mills described how to account for traffic by flow in her
+[Internet Accounting presentation](https://www.ietf.org/proceedings/25.pdf#page=594)
+to the Internet Engineering Task Force (IETF). Two years later, at IETF 31
+in San Jose, Chas DiFatta [presented Argus 1.3](https://www.ietf.org/proceedings/31/area.and.wg.reports/mgt/rmonmib/rmonmib-minutes-94dec.txt)
+to the Remote LAN Monitoring working group. As the group considered
+features for RMON 2, he showed how Argus tracked individual TCP connections
+and recorded their history. By then, the Software Engineering Institute
+was making Argus freely available.
 
-Argus is a comprehensive network transaction auditing tool that:
-- Processes raw packet data from network interfaces or capture files
-- Generates detailed network flow records with extensive metrics
-- Supports bi-directional and uni-directional flow tracking
-- Accounts for all network activity (not just IP traffic)
-- Provides data suitable for real-time analysis and historical forensics
-- Enables AI/ML-based network analysis with rich feature sets
+## Auditing network activity
 
-### Key Features
+Argus stands for *Audit Record Generation and Utilization System*. Its
+design draws on the telephone industry's call detail records. A telephone
+company could account for a call by recording who called whom, when the
+call began, and how long it lasted. Argus extends that idea to data
+networks.
 
-- **Comprehensive Protocol Support**: Layer 2-7 protocol analysis including IPv4/IPv6, TCP, UDP, ICMP, ARP, routing protocols (ISIS), and encapsulation protocols (VXLAN, GRE, Geneve, MPLS, VLAN)
-- **Advanced Metrics**: Packet dynamics, jitter, throughput, application byte metrics, keystroke detection
-- **Flexible Flow Keys**: Configurable flow aggregation strategies (5-tuple, Layer 2 matrix, custom keys)
-- **Scalable Deployment**: Proven at scale from 1G to 100G+ networks
-- **Cross-Platform**: Ported to Linux, macOS, BSD, Solaris, AIX, HPUX, VxWorks, and more
-- **Secure**: Supports SASL authentication and TCP wrappers for access control
+This repository contains the **Argus sensor** (`argus`). It passively
+observes packets on network interfaces, reads saved packet captures, and
+processes data from NetFlow and sFlow exporters.
 
-## Quick Start
+The sensor groups related packets into **flows**, from a brief ARP exchange
+on a local network to a TCP connection that lasts for days. By default,
+Argus tracks both sides of a conversation together, recording the timing,
+protocol state, and number of packets and bytes in each direction.
 
-### Installation
+For long-lived flows, Argus reports activity at regular intervals. In
+Argus 5.2.0, each report can also carry the time the sensor first saw the
+flow. A single record can tell you both how long the sensor has tracked
+a connection and how much data moved during the latest interval.
 
-**Prerequisites:**
-- libpcap (packet capture library)
-- flex and bison (parser generators)
-- C compiler (gcc/clang)
-- zlib development libraries
-
-**Build from source:**
-
-```bash
-# Install dependencies (Ubuntu/Debian)
-sudo apt-get install build-essential libpcap-dev flex bison zlib1g-dev
-
-# Install dependencies (Fedora/RHEL)
-sudo dnf install gcc make libpcap-devel flex bison zlib-devel
-
-# Build Argus
-./configure
-make
-sudo make install
-```
-
-See [INSTALL](INSTALL) for detailed installation instructions.
-
-### Basic Usage
-
-```bash
-# Monitor a network interface
-sudo argus -i eth0 -w /var/log/argus/data.argus
-
-# Read from pcap file
-argus -r capture.pcap -w output.argus
-
-# View flow data with ra (from argus-clients package)
-ra -r /var/log/argus/data.argus | head
-
-# Filter specific traffic
-argus -i eth0 proto tcp -w tcp.flow.argus
-```
-
-### Configuration
-
-Create `/etc/argus.conf`:
-
-```conf
-# Basic configuration
-ARGUS_MONITOR_ID="argus-probe-01"
-ARGUS_FLOW_TYPE="Bidirectional"
-ARGUS_FLOW_KEY="CLASSIC_5_TUPLE"
-
-# Interface monitoring
-ARGUS_INTERFACE="eth0"
-ARGUS_INTERFACE="eth1"
-
-# Output configuration
-ARGUS_OUTPUT_FILE="/var/log/argus/data.argus"
-```
-
-See [argus.conf.5](man/man5/argus.conf.5) for complete configuration options.
+The sensor writes these records to files or streams them to the
+[Argus clients](https://github.com/openargus/clients). The clients include
+`ra` for reading and filtering records, `racluster` for aggregating flows,
+and `radium` for distributing live records. Together, the sensor and
+clients support network operations, performance measurement, security
+monitoring, and [research](https://openargus.org/publications).
 
 ## Documentation
 
-- [Release Notes](RELEASE_NOTES.md) - What's new and upgrade notes for Argus 5.2.0
-- [Getting Started Guide](docs/getting-started.md) - First-time setup and basic usage
-- [Installation Instructions](INSTALL) - Detailed build and platform dependency notes
-- [Architecture Overview](docs/architecture.md) - System design and components
-- [Data Model & DSR Reference](docs/data-model.md) - Wire format and DSR reference
-- [Configuration Reference](docs/configuration.md) - Complete configuration guide
-- [Troubleshooting](docs/troubleshooting.md) - Common issues and solutions
-- [Man Pages](man/) - Detailed command reference
+- [Getting started](docs/getting-started.md) and [installation](INSTALL)
+  cover building the sensor and running your first capture.
+- [Argus 5.2.0 release notes](RELEASE_NOTES.md) describe new measurements,
+  configuration changes, and client compatibility.
+- [Configuration guide](docs/configuration.md) and
+  [sample configuration](support/Config/argus.conf) cover capture sources,
+  flow definitions, reporting intervals, and outputs.
+- [argus(8)](man/man8/argus.8) and [argus.conf(5)](man/man5/argus.conf.5)
+  document command-line options and configuration settings.
+- [Troubleshooting](docs/troubleshooting.md) covers common build, capture,
+  and output problems.
+- [Sensor architecture](docs/architecture.md) follows packets from capture
+  through flow classification to record delivery.
+- [Data model](docs/data-model.md) describes the v5 record format.
+  [Endpoint locality](docs/locality.md) explains how the sensor relates
+  addresses to the capture interface.
 
-## History
+The [Argus authors](AUTHORS) at QoSient, LLC maintain the open source
+project under the [GNU General Public License, version 3 or later](COPYING).
+Other licensing options are available from QoSient.
 
-Argus was developed by Carter Bullard in 1984 at Georgia Tech and became a critical tool during:
-- 1985: NSFnet backbone monitoring
-- 1986-1987: Detection of Legion of Doom break-ins
-- 1988: Morris Worm analysis at ArpaNet/NSFnet
-- 1989-1991: Cyber security operations at CERT/SEI
-- 1994: Open source release
+## Join the Argus community
 
-Argus pioneered many flow monitoring concepts and continues to be the most comprehensive network flow system available.
+Since the early days at Georgia Tech, [contributors](CREDITS) have brought
+ideas to Argus from the networks they operate and the research they do.
+We'd love to hear what you're measuring with Argus and what you'd like to
+measure next.
 
-## Related Projects
+Share your experience or ask a question on
+[argus-info](mailto:argus-info@lists.andrew.cmu.edu). For design ideas
+and development discussions, write to
+[argus-dev](mailto:argus-dev@lists.andrew.cmu.edu).
 
-- **[argus-clients](https://github.com/openargus/clients)** - Client tools for processing and analyzing Argus data
-  - `ra` - Print and filter Argus flow records
-  - `rasum` - Summarize Argus data
-  - `racluster` - Cluster and aggregate flows
-  - `radump` - Dump Argus file format
-  - `raprofiler` - Profile network behavior
+You can [report a bug or suggest a feature](https://github.com/openargus/argus/issues).
+The `argusbug` script can help you prepare a bug report. Please
+[report suspected vulnerabilities privately](SECURITY.md).
 
-## Support
-
-### Mailing Lists
-
-- **argus-info@lists.andrew.cmu.edu** - General discussion and support
-- **argus-dev@lists.andrew.cmu.edu** - Development discussions
-
-### Bug Reports
-
-Please use the `./bin/argusbug` script to report issues:
-
-```bash
-./bin/argusbug
-```
-
-This collects system information and formats your report properly.
-
-**Important**: Bug reports not generated with `argusbug` may be silently ignored. Please provide detailed information about your environment and the problem.
-
-### Community
-
-- [OpenArgus Website](https://openargus.com)
-- [QoSient](http://qosient.com/argus) - Project homepage
-
-## Contributing
-
-Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
-## License
-
-Argus is released under the **GNU General Public License v3.0** (GPL-3.0).
-
-- See [COPYING](COPYING) for the complete license text
-- Other licensing options available through QoSient, LLC
-
-## Acknowledgments
-
-Argus has been supported and used by:
-- US Department of Defense
-- National Science Foundation (GLORIAD network)
-- Carnegie Mellon University CERT
-- Government and enterprise networks worldwide
-
-## Authors
-
-- **Carter Bullard** - Original creator and lead developer
-- **QoSient, LLC** - Current development and maintenance
-
-For questions: argus@qosient.com
-
----
-
-*Comprehensive network transaction auditing - 40 years of innovation*
+We welcome contributions of all sizes, from a clearer example in the
+documentation to a test for a protocol you use or a port to a new
+platform. Read the [contributing guide](CONTRIBUTING.md) and send us a
+pull request.

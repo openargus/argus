@@ -19,6 +19,20 @@ struct ArgusLocalAddress {
     char name[]; /* only configuration entries carry a source name */
 };
 
+/* An orphan fragment can predate its transport flow. Keep the assignments
+ * it observed until its packets have been attributed to the parent. */
+struct ArgusLocalInventory {
+    atomic_uint references;
+    struct ArgusLocalAddress *addresses;
+};
+
+struct ArgusLocalityObservation {
+    long long packet; /* arrival order within this model, irrespective of pcap timestamps */
+    struct ArgusLocalInventory *fragmentInventory;
+    unsigned int group;
+    int8_t sloc, dloc; /* in flow-key order */
+};
+
 static struct ArgusLocalAddress *
 ArgusAddLocalAddress(struct ArgusLocalAddress **head, const char *name)
 {
@@ -40,6 +54,17 @@ ArgusFreeLocalAddresses(struct ArgusLocalAddress **head)
         struct ArgusLocalAddress *a = *head;
         *head = a->next;
         ArgusFree(a);
+    }
+}
+
+void
+ArgusReleaseLocalInventory(struct ArgusLocalInventory **slot)
+{
+    struct ArgusLocalInventory *inventory = *slot;
+    *slot = NULL;
+    if (inventory && atomic_fetch_sub_explicit(&inventory->references, 1, memory_order_acq_rel) == 1) {
+        ArgusFreeLocalAddresses(&inventory->addresses);
+        ArgusFree(inventory);
     }
 }
 
@@ -84,7 +109,10 @@ ArgusSockAddress(const struct sockaddr *sa)
 void
 ArgusRefreshLocalAddresses(struct ArgusSourceStruct *src, const pcap_if_t *devices)
 {
-    struct ArgusLocalAddress *next = NULL;
+    struct ArgusLocalInventory *next = ArgusCalloc(1, sizeof(*next));
+    if (!next)
+        ArgusLog(LOG_ERR, "%s: out of memory", __func__);
+    atomic_init(&next->references, 1);
     for (int i = 0; i < src->ArgusInterfaces; i++) {
         const struct ArgusInterfaceStruct *inf = &src->ArgusInterface[i];
         const struct ArgusDeviceStruct *dev = inf->ArgusDevice;
@@ -98,7 +126,7 @@ ArgusRefreshLocalAddresses(struct ArgusSourceStruct *src, const pcap_if_t *devic
             for (const pcap_addr_t *p = d ? d->addresses : NULL; p; p = p->next) {
                 if (!p->addr || (p->addr->sa_family != AF_INET && p->addr->sa_family != AF_INET6))
                     continue;
-                struct ArgusLocalAddress *a = ArgusAddLocalAddress(&next, NULL);
+                struct ArgusLocalAddress *a = ArgusAddLocalAddress(&next->addresses, NULL);
                 if (p->addr->sa_family == AF_INET) {
                     a->width = 4;
                     has4 = 1;
@@ -123,7 +151,7 @@ ArgusRefreshLocalAddresses(struct ArgusSourceStruct *src, const pcap_if_t *devic
         for (const struct ArgusLocalAddress *c = ArgusSourceTask->ArgusLocalConfig; c; c = c->next) {
             if (strcmp(c->name, dev->name))
                 continue;
-            struct ArgusLocalAddress *a = ArgusAddLocalAddress(&next, NULL);
+            struct ArgusLocalAddress *a = ArgusAddLocalAddress(&next->addresses, NULL);
             a->width = c->width;
             memcpy(a->address, c->address, c->width);
             memcpy(a->mask, c->mask, c->width);
@@ -136,12 +164,12 @@ ArgusRefreshLocalAddresses(struct ArgusSourceStruct *src, const pcap_if_t *devic
 #ifdef ARGUS_THREADS
     pthread_mutex_lock(&src->lock);
 #endif
-    struct ArgusLocalAddress *old = src->ArgusLocalAddresses;
-    src->ArgusLocalAddresses = next;
+    struct ArgusLocalInventory *old = src->ArgusLocalInventory;
+    src->ArgusLocalInventory = next;
 #ifdef ARGUS_THREADS
     pthread_mutex_unlock(&src->lock);
 #endif
-    ArgusFreeLocalAddresses(&old);
+    ArgusReleaseLocalInventory(&old);
 }
 
 static int
@@ -164,10 +192,10 @@ ArgusEndpointLocality(const struct ArgusLocalAddress *list, unsigned int group, 
     return score;
 }
 
-int
-ArgusRecordLocality(struct ArgusSourceStruct *src, int input, int imported, struct ArgusRecordStruct *rec)
+static int
+ArgusScoreLocality(const struct ArgusFlow *flow, const struct ArgusLocalInventory *inventory,
+                   unsigned int usage, struct ArgusLocalityObservation *observation)
 {
-    const struct ArgusFlow *flow = (const void *)rec->dsrs[ARGUS_FLOW_INDEX];
     uint32_t src4, dst4;
     const void *saddr = &src4, *daddr = &dst4;
     unsigned int width = 4;
@@ -192,29 +220,103 @@ ArgusRecordLocality(struct ArgusSourceStruct *src, int input, int imported, stru
     } else
         return 0;
 
+    const struct ArgusLocalAddress *addresses = inventory ? inventory->addresses : NULL;
+    observation->sloc = ArgusEndpointLocality(addresses, observation->group, usage, saddr, width);
+    observation->dloc = ArgusEndpointLocality(addresses, observation->group, usage, daddr, width);
+    return 1;
+}
+
+static int
+ArgusReadLocality(struct ArgusSourceStruct *src, const struct ArgusFlow *key, unsigned int usage, int fragment,
+                  struct ArgusLocalityObservation *observation)
+{
+    int input = src->ArgusThisIndex;
+    observation->group = input >= 0 && input < ARGUS_MAXINTERFACE ?
+                         src->ArgusInterface[input].ArgusLocalityGroup : ARGUS_MAXINTERFACE;
+#ifdef ARGUS_THREADS
+    pthread_mutex_lock(&src->lock);
+#endif
+    struct ArgusLocalInventory *inventory = src->ArgusLocalInventory;
+    int scored = ArgusScoreLocality(key, inventory, usage, observation);
+    if (scored && inventory && fragment) {
+        atomic_fetch_add_explicit(&inventory->references, 1, memory_order_relaxed);
+        observation->fragmentInventory = inventory;
+    }
+#ifdef ARGUS_THREADS
+    pthread_mutex_unlock(&src->lock);
+#endif
+    return scored;
+}
+
+static void
+ArgusSaveLocality(struct ArgusFlowStruct *flow, const struct ArgusLocalityObservation *observation)
+{
+    if (flow->locality)
+        ArgusReleaseLocalInventory(&flow->locality->fragmentInventory);
+    else {
+        flow->locality = ArgusMalloc(sizeof(*observation));
+        if (!flow->locality)
+            ArgusLog(LOG_ERR, "%s: out of memory", __func__);
+    }
+    *flow->locality = *observation;
+}
+
+void
+ArgusObserveLocality(struct ArgusModelerStruct *model, struct ArgusFlowStruct *flow)
+{
+    struct ArgusLocalityObservation first = {.packet = model->ArgusTotalPacket};
+    int fragment = flow->canon.net.hdr.subtype == ARGUS_NETWORK_SUBTYPE_FRAG;
+    if (ArgusReadLocality(model->ArgusSrc, (const void *)flow->dsrs[ARGUS_FLOW_INDEX], LOCAL_CAPTURE, fragment, &first))
+        ArgusSaveLocality(flow, &first);
+}
+
+void
+ArgusClearFlowLocality(struct ArgusFlowStruct *flow)
+{
+    ArgusReleaseLocalInventory(&flow->locality->fragmentInventory);
+    ArgusFree(flow->locality);
+    flow->locality = NULL;
+}
+
+void
+ArgusMergeFragmentLocality(struct ArgusFlowStruct *parent, struct ArgusFlowStruct *fragment)
+{
+    struct ArgusLocalityObservation *first = fragment->locality;
+    if (!parent->locality || first->packet < parent->locality->packet) {
+        /* Its parent can have a different endpoint order or an IGMP group address. */
+        struct ArgusLocalityObservation parentFirst = {.packet = first->packet, .group = first->group};
+        if (ArgusScoreLocality((const void *)parent->dsrs[ARGUS_FLOW_INDEX], first->fragmentInventory,
+                               LOCAL_CAPTURE, &parentFirst))
+            ArgusSaveLocality(parent, &parentFirst);
+    }
+    if (!fragment->canon.metric.src.pkts && !fragment->canon.metric.dst.pkts)
+        ArgusClearFlowLocality(fragment);
+}
+
+int
+ArgusRecordLocality(struct ArgusSourceStruct *src, const struct ArgusFlowStruct *flow, struct ArgusRecordStruct *rec)
+{
+    const struct ArgusFlow *key = (const void *)rec->dsrs[ARGUS_FLOW_INDEX];
+    const struct ArgusLocalityObservation *first = flow->locality;
+    struct ArgusLocalityObservation imported = {0};
+    if ((flow->canon.hdr.type & 0xf0) == ARGUS_NETFLOW) {
+        /* An exporter supplies completed observations, not the underlying packets. */
+        if (!ArgusReadLocality(src, key, LOCAL_IMPORT, 0, &imported))
+            return 0;
+        first = &imported;
+    }
+    if (!first)
+        return 0;
+
     struct ArgusNetspatialStruct *local = &rec->local;
     memset(local, 0, sizeof(*local));
     local->hdr.type = ARGUS_LOCAL_DSR;
     local->hdr.argus_dsrvl8.qual = ARGUS_SRC_LOCAL | ARGUS_DST_LOCAL;
     local->hdr.argus_dsrvl8.len = sizeof(*local) / 4;
-    /* Like directional meters, locality follows reported direction rather
-     * than the canonical order of the bidirectional lookup key. */
-    if (flow->hdr.subtype & ARGUS_REVERSE) {
-        const void *tmp = saddr;
-        saddr = daddr;
-        daddr = tmp;
-    }
-    unsigned int group = input >= 0 && input < ARGUS_MAXINTERFACE ?
-                         src->ArgusInterface[input].ArgusLocalityGroup : ARGUS_MAXINTERFACE;
-    unsigned int usage = imported ? LOCAL_IMPORT : LOCAL_CAPTURE;
-#ifdef ARGUS_THREADS
-    pthread_mutex_lock(&src->lock);
-#endif
-    local->sloc = ArgusEndpointLocality(src->ArgusLocalAddresses, group, usage, saddr, width);
-    local->dloc = ArgusEndpointLocality(src->ArgusLocalAddresses, group, usage, daddr, width);
-#ifdef ARGUS_THREADS
-    pthread_mutex_unlock(&src->lock);
-#endif
+    /* Protocol processing may correct direction after the first packet. */
+    int reverse = key->hdr.subtype & ARGUS_REVERSE;
+    local->sloc = reverse ? first->dloc : first->sloc;
+    local->dloc = reverse ? first->sloc : first->dloc;
     rec->dsrs[ARGUS_LOCAL_INDEX] = &local->hdr;
     rec->dsrindex |= 1U << ARGUS_LOCAL_INDEX;
     return local->hdr.argus_dsrvl8.len;
