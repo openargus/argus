@@ -2130,6 +2130,139 @@ Scope follows [V040](#v040) for virtual links. No physical device, new
 24-hour soak, hosted CI, updated client/relay, final archive or independent
 release verification was exercised here.
 
+## V046
+
+**2027-01-01 · OpenCode · Integrated sensor and December 31 Strix regression checks**
+
+The [PR #63 merge](https://github.com/openargus/argus/pull/63)
+`c906314a3fc23624703c6c967494e9a283e8df4f` passed [seven hosted CI jobs](https://github.com/openargus/argus/actions/runs/53183256512)
+and [three CodeQL analyses](https://github.com/openargus/argus/actions/runs/53183255951).
+No code scanning alerts were open on `main` at review. Alert #22 was dismissed
+as used in tests: on Ubuntu the P3a/P3b UDP sockets existed only in the
+isolated peer namespace before and after adding the virtual links.
+
+`5425f9b7d21d4f235a125f255290a47c07293b30` changes only `VERSION`, the top-level
+Makefile version, `INSTALL` and the release notes. Use separate `git archive`
+exports and `CFLAGS='-O2 -g' ./configure`, `make -j4` (Ubuntu: `-j2`), then
+`sh security-review/regression-tests/run_all.sh`. The results below are
+implementation-side checks for [012](findings.md#argus-520-012). The
+independent review and release PR checks are still open.
+
+| Build at `5425f9b` | Result |
+| --- | --- |
+| macOS 27.3 arm64, Apple Clang 21; Ubuntu 24.04.5 arm64, GCC 13.3, libpcap 1.10.4 | Default threaded nanoseconds: 38/38 scripts per host, including 20/20 concurrent SLL iterations each. The unprivileged runs skip the credential change. |
+| Ubuntu, `--without-threads --without-nanoseconds --with-sasl=PREFIX --with-wrappers=PREFIX` | SASL, TCP wrappers, capture wire records, protocol read bounds, fragment capture, interface MAR, sFlow exporter registry and NetFlow datagrams passed (8/8). Both optional features confirmed in `argus_config.h`. |
+| macOS, Clang ASan/UBSan with [CI flags](../../../.github/workflows/ci.yml) | The same six sensor tests excluding SASL and wrappers passed. `sh security-review/fuzz/build.sh plain` and all 735 inputs under `corpus`, `crashes` and `regression-corpus` passed. Alignment checks excluded; `detect_leaks=0` on sensor scripts. |
+
+Use `sh security-review/regression-tests/test_NAME.sh` for the scripts below.
+Finding numbers refer to Strix `argus_7a04` as in [V044](#v044).
+
+| Numbers | Checks and observations |
+| --- | --- |
+| 1, 2, 3, 6, 7, 9 | `capture_wire_records` recovered the UDP key or WLAN identity. With each [V047](#v047) staged binary, saved the complete UDP frames from the same fixture as separate `input.pcap` files at second 1000, `ARGUS_PACKET_CAPTURE_FILE=saved.pcap`, `-X -F dump.conf -P 0 -H 16 -e 99 -r input.pcap -w -`. Eight original link types/lengths and frame bodies matched per host: Juniper 178/46, HDLC 104/32, ARCNET 7/31 and 7/34, ATM 100/36, Prism 119/204, AVS 119/128 and 163/128. Each stream ended in STOP. |
+| 4, 14 | `sflow_exporter_registry` preserved active identities at capacity and admitted the third sampled exporter after idle reclamation. On macOS, `touch .debug` before configure; replay its `idle.pcap` with `-X -F LIMIT.conf -H 131072 -P 0 -M 0 -D 4 -r sflow:idle.pcap -w OUT`. `ARGUS_SFLOW_MAX_EXPORTERS=2` and `3` each yielded one 131,072-bucket main table, 65,536 buckets per exporter, three packets, 546 bytes, four creations, five FARs, zero drops and one terminal STOP. |
+| 5, 11, 21 | `capture_wire_records` and `protocol_read_bounds` passed TCP options and payload, PPPoE declared length and both UDT ACK paths. |
+| 8, 19, 23 | `netflow_datagram_bounds` verified 12 instances each of ASN pairs 64512/64513 and 64512/4200000017. `ipv4_fragment_capture` and `capture_wire_records` checked the interleaved trackers, qualifiers, IS-IS L1/L2 values and following DSRs described in the [handoff](client-handoff.md#december-31-strix-sensor-changes). |
+| 10 | Ubuntu `sasl_authentication` passed credential success, rejection, second-client progress and expiry of a pending login. `tcp_wrappers` passed. Also passed in an optional-library threaded build at `c906314`. |
+| 12, 13, 15, 16, 22 | Ubuntu root, `umask 022` then `unshare --net sh security-review/regression-tests/test_service_startup.sh` on both builds. Mismatched IDs were refused; listener collision, ownership, rotation, restart, PID locking and STOP passed. Threaded events ran as the service user with the expected groups. The first threaded run with the guest's `0077` umask prevented the dropped-UID subprocess from executing the temporary test binary. The rerun changed only the test shell's umask. |
+| 17 | `netflow_datagram_bounds` admitted 674 records at the default expansion budget and 1,024 at the raised budget on both hosts. With a 65,536-byte queue threshold and unread stdout, the healthy file received 4,096 imports and one terminal STOP. The failed output produced the expected exit 1. |
+| 18, 20 | `sflow_exporter_registry` confirmed both raw IP tuples, one packet and 500 bytes each (504 minus four stripped), offline and over loopback UDP. |
+
+These checks do not repeat the original Strix scan, big-endian run or full
+memory measurements from [V044](#v044). See [V045](#v045) for the four
+threading and timestamp configurations on the interface changes.
+
+## V047
+
+**2027-01-01 · OpenCode · Source archive and installed sensor at `5425f9b`**
+
+`argus-5.2.0.tar.gz`, 765,169 bytes, SHA-256
+`5b853ce2963eac60bcc2af4766e363315933ead86f184d7c5cc90b9aaf994e75`.
+On macOS, unpack `git archive 5425f9b` in a fresh directory, run
+`./configure` and `COPYFILE_DISABLE=1 make dist`. All 205 regular files
+matched the corresponding Git export byte for byte. `.threads` and executable
+`configure` were present. No build products, engineering records or tests
+were included. The hash identifies the saved archive; another `make dist`
+can change tar metadata. Check the same bytes on both hosts.
+
+```sh
+shasum -a 256 -c argus-5.2.0.tar.gz.sha256
+tar xzf argus-5.2.0.tar.gz
+cd argus-5.2.0
+./configure
+make -j3
+stage=$(mktemp -d)
+make install install-doc DESTDIR="$stage"
+export ARGUS_BIN="$stage/usr/local/sbin/argus"
+"$ARGUS_BIN" -X -h
+```
+
+Both [V046](#v046) hosts reported `Argus Version 5.2.0`, threaded nanoseconds,
+15 installed files and identical source/staged copies of both manuals, README
+and release notes. Use a separate directory containing the regression tree
+from `5425f9b`, `bin/argus` linked to `$ARGUS_BIN`, `argus` linked to the
+archive's built `argus/`, and `security-review` linked back from the archive
+root for the C fixture. The first attempt without the build links stopped
+before `sensor_configuration` could link its helper. With the links in place
+both hosts passed `sensor_configuration`, `resource_file_parser`,
+`capture_wire_records`, `ipv4_fragment_capture`, `replay_batches`,
+`sflow_datagram_bounds`, `sflow_exporter_registry` and `netflow_datagram_bounds`.
+
+Replay `security-review/regression-tests/fixtures/babel.pcap` with `-X -r`
+and a fresh `-w` file. Defaults gave 1,840 bytes; adding `-F` with the three
+options below and `-P 0` gave 2,008 bytes. Repeating with `-X -F FILE -P 0
+-e 99` and the archive's `support/Config/argus.conf` and `pkg/argus.conf`
+gave 2,512 and 3,740 bytes respectively. All four cases on each host:
+14 FARs, 25 packets, 2,896 bytes, zero drops, no offline interface MARs
+and one final STOP. The macOS and Windows package samples were inspected
+only. All four samples leave interface reporting and locality disabled.
+
+```ini
+ARGUS_MAR_INTERFACE_INTERVAL=10
+ARGUS_MAR_INTERFACE_REPORTING=yes
+ARGUS_GENERATE_LOCALITY=yes
+```
+
+**Ubuntu live check of the installed binary.** Follow [V039](#v039) in a
+fresh namespace. In a copy of `p3b-linux.py` add the first two options above
+to `sensor.conf` before `ARGUS_INTERFACE_SCAN_INTERVAL`; locality and
+creation time are already enabled. Pass `150` as the duration. The staged
+sensor (SHA-256 `8cabad6cdca841f21bff9e4efab99d81295994953385bb89e8ec5ae9adc76ec0`)
+exited 0 after 15,000 exchanges. File and socket matched through STOP:
+419,776 bytes each, SHA-256
+`6e06635a418c32d75e432fd9d1b6d29cb7761a82509a1eec501f33fcb07e7c44`.
+While a third client paused for 90 seconds, its send queue reached 236,784
+bytes and both healthy outputs grew by 237,808 bytes.
+
+A separate file parser matched all 1,202 sender tuples, per-interface
+sequences, locality `0,1` and non-overlapping report times. Each continuous
+flow retained one creation timestamp over 30 reports. `lo`, `ctl0` and
+`dyn0` each had one INITIAL and 15 PERIODIC v2 observations, 10.017–10.085 s
+apart. STATUS plus STOP accounted for 30,000 packets, 3,000,000 bytes,
+3,002 creations, 3,060 FARs and zero drops. STOP included 44 packets,
+4,320 bytes and 102 FARs; both queues were empty.
+
+**Distribution scope.** Source only. The RPM spec expects a `.3.8` suffix
+and missing `pkg/rhel` files. The Debian changelog still names `3.0.8-1ppa1`.
+RPM, Debian, Docker, physical devices and client/relay acceptance were not
+tested. Publication date and release decision remain with the maintainer.
+Verify the approved revision against this archive and repeat qualification
+for any replacement.
+
+## V048
+
+**2027-01-01 · OpenCode · 24-hour Ubuntu soak in progress**
+
+Started 19:02:58 UTC on `c906314` using the allocation-tracked threaded
+nanosecond build from [V039](#v039)'s procedure, GCC 13.3, Ubuntu 24.04.5
+arm64. Binary SHA-256
+`aa9bccdd85863dd54de887aab482245edb8d9ab13c18b05f1ad425656dccabe2`.
+Use the [V047](#v047) fixture settings and duration `86400`. This run uses
+the merged sensor with the RC version string. At ten minutes, 60,000
+exchanges, 1,661,728 bytes on each output, one completed stall, zero drops
+and zero wire errors. The final drain, interface observations, resource
+trends and complete stream comparison are pending.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

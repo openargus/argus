@@ -4,7 +4,7 @@
 
 The sensor retains v5 framing. The following are expected behaviors for the
 subsequent [client](https://github.com/openargus/clients) release cycle.
-**Client verification is pending for every row.** The examples reference
+**Recheck every row against the release pair.** The examples reference
 sensor tests and inputs. Passing those tests alone cannot establish client
 compatibility.
 
@@ -52,12 +52,13 @@ the client cycle. Paths below are under `security-review/regression-tests/`.
 | Capture metadata and payload | `test_capture_wire_records.sh`: ARCNET, Cisco HDLC, Juniper, ATM and PPPoE recover the UDP ports 12000/13000. Prism/AVS preserve WLAN identity. A TCP segment with four payload bytes yields `data`; a snap ending in its options yields no user data. |
 | Collector and output lifecycle | `test_service_startup.sh`, `test_sasl_authentication.sh` and `test_netflow_datagram_bounds.sh`: use `/var/run/argus/argus.sock` for `-P -1`. Complete SASL login within five seconds. A stalled destination can be disconnected; expect the complete admitted stream through STOP on the healthy one. Dense v9 datagrams can reach the configured expansion budget. |
 
-**Open before client release: fragment byte order.** On macOS arm64, `radsrs`
+**Fragment byte order: recheck the release pair.** On macOS arm64, `radsrs`
 5.2.0 preserved the raw IPv4 DSR `30 45 20 05 00 00 00 02 00 00 12 34 00 30
 00 20 00 10 00 00` but displayed count `33554432` and ID `873594880`. For IPv6
 it displayed `1076895760` for the ID and split the flow-key ID into ports. Compare
-the raw and canonical views with `radsrs -X -r FILE`; verify the fix on both
-record families. No client source was changed in the sensor branch.
+the raw and canonical views with `radsrs -X -r FILE` on both record families.
+The [client verification](https://github.com/openargus/clients/blob/ac435383/development/releases/5.2.0/compatibility.md#december-31-fragment-verification)
+documents the correction in `f6e558f0` against sensor `54b0709`.
 
 ### Endpoint locality: client release action
 

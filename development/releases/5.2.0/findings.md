@@ -304,8 +304,9 @@ The assessment identified 23 findings (one High, 17 Medium and five Low).
 `54b0709` on `strix_12_31`, based on `47b2755`, addresses the sensor changes.
 The numbers below are the original finding numbers from Strix run `argus_7a04`.
 That run was marked stopped. [V044](verification.md#v044) records implementation
-checks; independent closure or an explicit maintainer disposition is pending for
-each number.
+checks. [V046](verification.md#v046) maps the integrated regression results to
+each number. Independent closure or an explicit maintainer disposition is
+pending for each number.
 
 | Strix finding | Acceptance on the candidate |
 | --- | --- |

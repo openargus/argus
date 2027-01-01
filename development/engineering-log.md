@@ -543,3 +543,15 @@ release cycle. Keep sensor interface reporting opt-in.
 
 **Next:** Run hosted CI and independent review on the integrated revision
 including the timer fix (`6795855`) and corpus build fix (`c4bcd81`).
+
+## 2027-01-01 — OpenCode — Sensor 5.2.0 source distribution
+
+The [merged sensor checks](releases/5.2.0/verification.md#v046) passed on
+`c906314`. Release preparation `5425f9b` sets version 5.2.0 and updates
+installation and reader guidance. The [same source archive](releases/5.2.0/verification.md#v047)
+passed staged tests on macOS and Ubuntu, including a 150-second live Ubuntu
+check. Legacy native packages remain unqualified. The [24-hour run](releases/5.2.0/verification.md#v048)
+started on `c906314` with both interface reporting modes and locality enabled.
+Review final output and resource trends, obtain independent review of
+[012](releases/5.2.0/findings.md#argus-520-012) and the interface changes,
+and confirm release PR checks and maintainer approval before publication.
