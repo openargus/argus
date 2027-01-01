@@ -16,7 +16,7 @@ whole scope. Everything else — correlation across records, enrichment from ext
 (GeoIP, DNS, ASN lookups), clustering/aggregation across many flows — is a client-side capability and is
 architecturally excluded from the sensor by design (it requires data the sensor doesn't have access to at
 packet-capture time). Optional endpoint locality uses the capture source's own
-interface assignments and is computed when a flow report is queued.
+interface assignments when the modeler observes the first packet of each reporting interval.
 
 ## 2. Process Structure
 

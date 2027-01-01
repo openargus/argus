@@ -101,6 +101,7 @@ jobs:
           sh security-review/regression-tests/test_sensor_configuration.sh
           sh security-review/regression-tests/test_flow_cache_limit.sh
           sh security-review/regression-tests/test_locality.sh
+          sh security-review/regression-tests/test_interface_mar.sh
 
   fuzz-regression:
     name: Fuzz corpus regression

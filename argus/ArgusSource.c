@@ -98,6 +98,7 @@
 
 #include "ArgusIfnam.h"
 #include "ArgusGetTimeOfDay.h"
+#include <argus_interface_mar.h>
 
 void ArgusGetInterfaceStatus (struct ArgusSourceStruct *src);
 void setArgusPcapBufSize (struct ArgusSourceStruct *, int);
@@ -114,7 +115,6 @@ extern atomic_int ArgusShutDownFlag;
 
 void setArgusInterfaceScanInterval (struct ArgusSourceStruct *, int);
 int ArgusCloseOneSource(struct ArgusSourceStruct *);
-struct ArgusMarInterfaceStruct *ArgusGenerateMarInfStruct(struct ArgusDeviceStruct *, pcap_if_t *);
 
 static void
 ArgusGetPcapPkthdrTime(const struct ArgusSourceStruct * const src,
@@ -837,6 +837,8 @@ ArgusOpenInterface(struct ArgusSourceStruct *src, struct ArgusDeviceStruct *devi
       }
    }
 
+   if (!device->mode && __atomic_exchange_n(&device->capture_open, retn > 0, __ATOMIC_ACQ_REL) != (retn > 0))
+      __atomic_store_n(&src->ArgusCaptureChanged, 1, __ATOMIC_RELEASE);
 #ifdef ARGUSDEBUG
    ArgusDebug (1, "ArgusOpenInterface(%p, '%s') type %s returning %d\n", src, inf->ArgusDevice->name, protoStr, retn);
 #endif
@@ -1096,7 +1098,7 @@ ArgusCloseOneSource(struct ArgusSourceStruct *src)
          src->ArgusModel = NULL;
       }
 
-      ArgusFreeLocalAddresses(&src->ArgusLocalAddresses);
+      ArgusReleaseLocalInventory(&src->ArgusLocalInventory);
       ArgusFreeLocalAddresses(&src->ArgusLocalConfig);
       src->status |= ARGUS_SHUTDOWN;
 
@@ -1477,151 +1479,6 @@ getArgusDevice (struct ArgusSourceStruct *src)
  * 
 */
 
-#define ARGUS_INTERFACE_TYPE   0x01
-
-struct ArgusMarInterfaceStruct *
-ArgusGenerateMarInfStruct(struct ArgusDeviceStruct *dev, pcap_if_t *d)
-{
-   struct ArgusMarInterfaceStruct *retn = NULL;
-   pcap_addr_t *dev_addr;
-#if !defined(CYGWIN)
-   struct ifreq ifr;
-#endif
-
-   char *tptr;
-
-   if ((dev_addr = d->addresses) != NULL) {
-      if ((retn = (struct ArgusMarInterfaceStruct *) ArgusCalloc(1, 4096)) == NULL)
-         ArgusLog (LOG_ERR, "ArgusGenerateMarInfStruct ArgusCalloc %s\n", strerror(errno));
-
-      retn->type = ARGUS_INTERFACE_TYPE;
-      retn->length = sizeof(*retn) / 4;
-      bcopy(dev->trans.srcid.inf, retn->inf, sizeof(retn->inf));
-      tptr = (char *)&retn->addr;
-
-      while (dev_addr != NULL) {
-        struct sockaddr *sa = dev_addr->addr;
-        struct ArgusAddressStruct taddrbuf, *taddr = &taddrbuf;
-        int len = 0;
-
-        bzero(taddr, sizeof(*taddr));
-/*
-struct ArgusAddressStruct {
-   unsigned char type, length;
-   unsigned short status;
-
-   union {
-      struct ArgusHAddr    l2addr;
-      struct ArgusIPv4Addr ipv4;
-      struct ArgusIPv6Addr ipv6;
-   } addr;
-};
-
-*/
-
-        if (sa != NULL) {
-           switch (sa->sa_family) {
-#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__APPLE__) || defined(__sun__)
-              case AF_LINK: {
-                 struct sockaddr_dl *dl = (struct sockaddr_dl *) sa;
-                 char *addr = (char *)&taddr->addr.l2addr;
-                 taddr->type = IANA_AF_802;
-                  len = dl->sdl_alen;
-                  if ((size_t)len > sizeof(taddr->addr.l2addr)) { len = 0; break; }
-                 memcpy(addr, LLADDR(dl), len);
-                 break;
-              }
-#else
-# if !defined(CYGWIN)
-              case AF_PACKET: {
-                 struct sockaddr_ll *ll = (struct sockaddr_ll *) sa;
-                 char *addr = (char *)&taddr->addr.l2addr;
-                 taddr->type = IANA_AF_802;
-                  len = ll->sll_halen;
-                  if ((size_t)len > sizeof(ll->sll_addr) || (size_t)len > sizeof(taddr->addr.l2addr)) { len = 0; break; }
-                 bcopy(&ll->sll_addr, addr, len);
-                 break;
-              }
-# endif
-#endif
-              case AF_INET: {
-                 struct sockaddr_in *sin = (struct sockaddr_in *)sa;
-                 char *addr = (char *)&taddr->addr.ipv4.addr;
-                 char *mask = (char *)&taddr->addr.ipv4.mask;
-                 taddr->type = IANA_AF_IP;
-                 len = sizeof(sin->sin_addr.s_addr);
-
-                 if (dev_addr->addr) {
-                    bcopy(&((struct sockaddr_in *)dev_addr->addr)->sin_addr.s_addr, addr, len);
-                 }
-                 if (dev_addr->netmask) {
-                    bcopy(&((struct sockaddr_in *)dev_addr->netmask)->sin_addr.s_addr, mask, len);
-                 }
-                 len = 2 * len;
-                 break;
-              }
-              case AF_INET6: {
-                 struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)dev_addr->addr;
-                 struct sockaddr_in6 *mask6 = (struct sockaddr_in6 *)dev_addr->netmask;
-                 char *addr = (char *)&taddr->addr.ipv6.addr;
-                  const unsigned char *c = mask6 ? mask6->sin6_addr.s6_addr : NULL;
-                 unsigned char n = 0;
-                 int i = 0, j = 0;
-
-                 taddr->type = IANA_AF_IP6;
-                 len = sizeof(sin6->sin6_addr.s6_addr);
-                 bcopy((char *)sin6->sin6_addr.s6_addr, addr, len);
-
-                  while (c && i < 16) {
-                    n = c[i];
-                    while (n > 0) {
-                      if (n & 1) j++;
-                      n = n/2;
-                    }
-                    i++;
-                 }
-                 taddr->addr.ipv6.prefixlen = j;
-                 len += sizeof(taddr->addr.ipv6.prefixlen);
-                 break;
-              }
-           }
-           taddr->length = ((len + 3) / 4) + 1;
-           if (retn->length + taddr->length > UCHAR_MAX) break;
-           bcopy(taddr, tptr, taddr->length * 4);
-           tptr += taddr->length * 4;
-           retn->length += taddr->length;
-        }
-        dev_addr = dev_addr->next;
-      }
-
-#if !defined(CYGWIN)
-      if (strlen(dev->name) < sizeof(ifr.ifr_name)) {
-         int fd;
-
-         if (ArgusGetInterfaceFD < 0)
-            if ((ArgusGetInterfaceFD = socket(PF_INET, SOCK_DGRAM, 0)) < 0)
-               ArgusLog(LOG_ERR, "ArgusGetInterfaceStatus: socket %s", strerror(errno));
- 
-         fd = ArgusGetInterfaceFD;
-
-         strlcpy(ifr.ifr_name, dev->name, sizeof(ifr.ifr_name));
-
-         if ((ioctl(fd, SIOCGIFFLAGS, (char *)&ifr)) == 0) {
-            retn->flags = ifr.ifr_flags;
-         }
-         if ((ioctl(fd, SIOCGIFMTU, (char *)&ifr)) == 0) {
-            retn->mtu = ifr.ifr_mtu;
-         }
-      }
-#endif
-   }
-
-#ifdef ARGUSDEBUG
-   ArgusDebug (2, "ArgusGenerateMarInfStruct(%p, %p) returning %p\n", dev, d, retn);
-#endif
-   return (retn);
-}
-
 // The syntax for specifying this either on the command line or in this file:
 //    -i ind:all
 //    -i dup:en0,en1/srcid
@@ -1793,7 +1650,6 @@ setArgusDevice (struct ArgusSourceStruct *src, char *cmd, int type, int mode)
                                        ArgusLog(LOG_INFO, "%s\n", buffer);
                                     }
                                  }
-                                 dev->inf = ArgusGenerateMarInfStruct(dev, d);
                               }
 
                               switch (status) {
@@ -4744,6 +4600,7 @@ ArgusFinishCaptureStartup(void)
 struct ArgusSourceManager {
    struct ArgusSourceStruct *task;
    unsigned int count;
+   struct ArgusInterfaceEvents events;
 };
 
 static void
@@ -4819,9 +4676,11 @@ ArgusAddSource(struct ArgusSourceManager *manager, struct ArgusDeviceStruct *dev
 }
 
 static void
-ArgusRetireInterface(void *context, unsigned int index, const char *name)
+ArgusInterfaceEdge(void *context, unsigned int index, const char *name, int link)
 {
    struct ArgusSourceManager *manager = context;
+   if (ArgusOutputTask->ArgusMarInfTransitions) ArgusSaveInterfaceEdge(&manager->events, index, name, link);
+   if (link >= 0) return;
    for (unsigned int i = 0; i < manager->count; i++) {
       struct ArgusSourceStruct *src = manager->task->srcs[i];
       if (src->ArgusManagedInterface && ((index && src->ArgusIfIndex == index) ||
@@ -4848,27 +4707,33 @@ ArgusReapSources(struct ArgusSourceManager *manager)
 }
 
 static int
-ArgusRefreshInterfaces(struct ArgusSourceManager *manager)
+ArgusRefreshInterfaces(struct ArgusSourceManager *manager, int periodic, int resync)
 {
    struct ArgusSourceStruct *task = manager->task;
    struct ArgusInterfaceList next;
    char error[PCAP_ERRBUF_SIZE];
-   if (argus_findalldevs(&next, error) < 0) {
+   int failed = argus_findalldevs(&next, error) < 0;
+   if (failed)
       ArgusLog(LOG_WARNING, "%s: %s", __func__, error);
-      return -1;
-   }
    /* Publish the complete snapshot, including addresses of existing devices. */
    pthread_mutex_lock(&task->lock);
    for (unsigned int i = 0; i < manager->count; i++) {
       struct ArgusSourceStruct *src = task->srcs[i];
-      if (src->ArgusGenerateLocality)
-         ArgusRefreshLocalAddresses(src, next.devices);
-      if (!src->ArgusManagedInterface) continue;
-      pcap_if_t *d = next.devices;
+      pcap_if_t *d = failed ? NULL : next.devices;
       while (d && strcmp(src->ArgusDeviceStr, d->name)) d = d->next;
+      int replaced = !failed && src->ArgusManagedInterface && (!d || src->ArgusIfIndex != argus_interface_index(d));
+      if (ArgusInterfaceMarEnabled()) {
+         struct ArgusInterfaceList absent = {0};
+         const struct ArgusInterfaceList *inventory = failed ? NULL : &next;
+         if (replaced) inventory = &absent;
+         ArgusReportInterfaceBatch(src, &manager->events, inventory, periodic, resync);
+      }
+      if (!failed && src->ArgusGenerateLocality)
+         ArgusRefreshLocalAddresses(src, next.devices);
+      if (failed || !src->ArgusManagedInterface) continue;
       /* libpcap also uses the original device name after activation. Reopen
        * on rename or replacement, retaining the model on address/link changes. */
-      if (!d || src->ArgusIfIndex != argus_interface_index(d)) {
+      if (replaced) {
          __atomic_store_n(&src->ArgusStopCapture, 1, __ATOMIC_RELEASE);
       } else {
          unsigned int previous = __atomic_exchange_n(&src->ArgusIfFlags, d->flags, __ATOMIC_RELEASE);
@@ -4889,13 +4754,16 @@ ArgusRefreshInterfaces(struct ArgusSourceManager *manager)
          }
       }
    }
-   argus_freealldevs(&task->ArgusInventory);
-   task->ArgusInventory = next;
+   manager->events.count = 0;
+   if (!failed) {
+      argus_freealldevs(&task->ArgusInventory);
+      task->ArgusInventory = next;
+   }
    pthread_mutex_unlock(&task->lock);
 #ifdef ARGUSDEBUG
    ArgusDebug(3, "%s: updated interface flags and addresses", __func__);
 #endif
-   return 0;
+   return failed ? -1 : 0;
 }
 
 static void
@@ -4927,6 +4795,33 @@ ArgusAddDiscoveredInterfaces(struct ArgusSourceManager *manager)
 }
 #endif
 
+/* Parsing a named interface can precede -e (or there may be no -e).
+ * Use the same final transport for its flows and its interface observations,
+ * including members of a capture group and non-threaded inputs. */
+static void
+ArgusResolveInterfaceIDs(struct ArgusListStruct *devices, const struct ArgusTransportStruct *sensor)
+{
+   for (struct ArgusDeviceStruct *dev = (void *)devices->start; dev; dev = (void *)dev->nxt) {
+      if (dev->list) {
+         ArgusResolveInterfaceIDs(dev->list, sensor);
+      } else if (dev->type == ARGUS_LIVE_DEVICE && !dev->mode && !dev->trans.hdr.type &&
+                 (dev->idtype & ARGUS_TYPE_INTERFACE)) {
+         struct ArgusTransportStruct trans = *sensor;
+         if (!trans.hdr.type) {
+            trans.hdr.type = ARGUS_TRANSPORT_DSR;
+            trans.hdr.subtype = ARGUS_SRCID | ARGUS_SEQ;
+            trans.hdr.argus_dsrvl8.qual = ARGUS_TYPE_INT;
+            trans.hdr.argus_dsrvl8.len = 2;
+         }
+         if (!(trans.hdr.argus_dsrvl8.qual & ARGUS_TYPE_INTERFACE)) trans.hdr.argus_dsrvl8.len++;
+         trans.hdr.argus_dsrvl8.qual |= ARGUS_TYPE_INTERFACE;
+         memcpy(trans.srcid.inf, dev->trans.srcid.inf, sizeof(trans.srcid.inf));
+         dev->trans = trans;
+         dev->idtype = trans.hdr.argus_dsrvl8.qual;
+      }
+   }
+}
+
 void
 ArgusSourceProcess(struct ArgusSourceStruct *task)
 {
@@ -4941,13 +4836,17 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
    } else if (!task->ArgusDeviceList || (!task->ArgusDeviceList->count && !task->ArgusMonitorAll)) {
       setArgusDevice(task, "any", ARGUS_LIVE_DEVICE, 0);
    }
+   if (!task->ArgusRfileList && ArgusInterfaceMarEnabled())
+      ArgusResolveInterfaceIDs(task->ArgusDeviceList, &task->trans);
    if (daemonflag && getArguspidflag() && !(ArgusPidFile = ArgusCreatePIDFile(task, ArgusPidPath, ArgusProgramName)))
       ArgusLog(LOG_ERR, "daemon cannot create pid file");
 
 #ifdef ARGUS_THREADS
    struct ArgusSourceManager manager = { .task = task };
-   int watch = task->ArgusMonitorAll || (task->ArgusGenerateLocality && !task->ArgusRfileList);
-   int monitor = -1, refresh = watch, inventory_valid = 0;
+   int report_interfaces = ArgusInterfaceMarEnabled() && !task->ArgusRfileList;
+   int transitions = ArgusOutputTask->ArgusMarInfTransitions && !task->ArgusRfileList;
+   int watch = task->ArgusMonitorAll || ((task->ArgusGenerateLocality || transitions) && !task->ArgusRfileList);
+   int monitor = -1, refresh = watch || report_interfaces, inventory_valid = 0;
    time_t next_scan = 0;
    if (watch) {
       /* Subscribe first: changes during startup are queued by the kernel. */
@@ -4962,18 +4861,32 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
       ArgusAddSource(&manager, dev, NULL);
 
    int startup = 1;
+   int resync = 0;
    while (!ArgusShutDownFlag && !(task->status & ARGUS_SHUTDOWN)) {
       time_t now = time(NULL);
-      if (watch && (refresh || (next_scan && now >= next_scan))) {
-         int failed = ArgusRefreshInterfaces(&manager);
-         next_scan = (failed || monitor < 0) ? now + task->ArgusInterfaceScanInterval : 0;
+      if (transitions) {
+         for (unsigned int i = 0; i < manager.count; i++)
+            if (__atomic_exchange_n(&task->srcs[i]->ArgusCaptureChanged, 0, __ATOMIC_ACQ_REL) && !refresh) refresh = 1;
+      }
+      int periodic = report_interfaces && ArgusInterfaceMarDue();
+      if (transitions && refresh == 2) resync = 1;
+      if (refresh || periodic || (next_scan && now >= next_scan)) {
+         int failed = ArgusRefreshInterfaces(&manager, periodic, resync);
+         if (failed && transitions) resync = 1;
+         next_scan = (failed || (watch && monitor < 0)) ? now + task->ArgusInterfaceScanInterval : 0;
          inventory_valid = !failed;
          refresh = inventory_valid;
       }
       int removed = ArgusReapSources(&manager);
       if (task->status & ARGUS_SHUTDOWN) break;
+      unsigned int existing = manager.count;
       if (task->ArgusMonitorAll && inventory_valid && (refresh || removed))
          ArgusAddDiscoveredInterfaces(&manager);
+      if (report_interfaces && inventory_valid) {
+         for (unsigned int i = existing; i < manager.count; i++)
+            ArgusReportInterfaces(task->srcs[i], task->ArgusInventory.devices, periodic, resync);
+         resync = 0;
+      }
       refresh = 0;
       if (startup) {
          ArgusFinishCaptureStartup();
@@ -4983,12 +4896,14 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
       for (unsigned int i = 0; i < manager.count; i++) {
          struct ArgusSourceStruct *src = task->srcs[i];
          if (src->thread) continue;
-         if (!src->ArgusModel && src->ArgusManagedInterface && now >= src->ArgusNextOpen) {
+         if (!src->ArgusModel && (src->ArgusManagedInterface || report_interfaces) && now >= src->ArgusNextOpen) {
             dev = (void *)src->ArgusDeviceList->start;
-            if (!(dev->status & ARGUS_DONT_OPEN)) {
+            if (!dev->mode && !(dev->status & ARGUS_DONT_OPEN)) {
                pthread_mutex_lock(&task->lock);
                ArgusPrepareCapture(src);
                pthread_mutex_unlock(&task->lock);
+               if (transitions && src->ArgusModel && inventory_valid)
+                  ArgusReportInterfaces(src, task->ArgusInventory.devices, 0, 0);
             }
          }
          if (src->ArgusModel) {
@@ -5015,26 +4930,42 @@ ArgusSourceProcess(struct ArgusSourceStruct *task)
          if (i == manager.count && !ArgusShutDownFlag)
             pthread_cond_timedwait(&task->cond, &task->lock, &deadline);
          pthread_mutex_unlock(&task->lock);
+         if (transitions && (time(NULL) > now + 2 || time(NULL) < now)) refresh = 2;
          continue;
       }
       /* The timeout is for worker completion and shutdown only. */
       struct pollfd wait = { .fd = monitor, .events = POLLIN };
       int ready = poll(&wait, 1, 250);
+      /* The process may have slept or been suspended. Queued edges have no
+       * trustworthy observation time. Subscribe again before the new scan. */
+      time_t after = time(NULL);
+      if (transitions && (after > now + 2 || after < now)) {
+         close(monitor);
+         monitor = ArgusOpenInterfaceMonitor();
+         refresh = 2;
+         continue;
+      }
       if (ready < 0 && errno == EINTR) continue;
       if (ready < 0) ArgusLog(LOG_ERR, "%s: poll: %s", __func__, strerror(errno));
       if (ready > 0) {
-         refresh = ArgusReadInterfaceChanges(monitor, ArgusRetireInterface, &manager);
+         refresh = ArgusReadInterfaceChanges(monitor, ArgusInterfaceEdge, &manager);
+         if (refresh == 2) {
+            close(monitor);
+            monitor = ArgusOpenInterfaceMonitor();
+            continue;
+         }
          if (refresh < 0 || (wait.revents & (POLLHUP | POLLNVAL)) ||
              ((wait.revents & POLLERR) && !refresh)) {
             ArgusLog(LOG_WARNING, "interface notification socket failed; using interface scans");
             close(monitor);
             monitor = -1;
-            refresh = 1;
+            refresh = 2;
          }
       }
    }
    if (startup) ArgusFinishCaptureStartup(); /* allow the shutdown drain */
    if (monitor >= 0) close(monitor);
+   free(manager.events.edges);
    if (task->status & ARGUS_SHUTDOWN) ArgusShutDownFlag = 1;
 #else
    ArgusInitSource(task);
@@ -5060,6 +4991,55 @@ ArgusFollowPacket(u_char *user, const struct pcap_pkthdr *header, const u_char *
    follow->offset = ftell(follow->input);
    follow->delivered++;
    ArgusPcapPacket((u_char *)follow->src, header, packet);
+}
+
+#ifndef ARGUS_THREADS
+/* The inline sensor has no interface manager. Check its own deadlines at
+ * capture batch boundaries, including when the last packet already advanced
+ * the model's queue timer. Only a due scan needs the host inventory. */
+static void
+ArgusCheckInterfaceInventory(struct ArgusSourceStruct *src)
+{
+   int transitions = ArgusOutputTask->ArgusMarInfTransitions;
+   int periodic = ArgusInterfaceMarDue();
+   if (!periodic && !transitions && !src->ArgusGenerateLocality)
+      return;
+
+   time_t now = time(NULL);
+   int changed = transitions && src->ArgusCaptureChanged;
+   if (!periodic && !changed && now < src->ArgusNextLocalityScan)
+      return;
+
+   struct ArgusInterfaceList list;
+   char error[PCAP_ERRBUF_SIZE];
+   if (changed) src->ArgusCaptureChanged = 0;
+   if (argus_findalldevs(&list, error) == 0) {
+      if (src->ArgusGenerateLocality) ArgusRefreshLocalAddresses(src, list.devices);
+      if (transitions || periodic) {
+         int delayed = src->ArgusNextLocalityScan && now > src->ArgusNextLocalityScan + 2;
+         ArgusReportInterfaces(src, list.devices, periodic, transitions && delayed);
+      }
+      argus_freealldevs(&list);
+   } else
+      ArgusLog(LOG_WARNING, "%s: %s", __func__, error);
+   src->ArgusNextLocalityScan = time(NULL) + src->ArgusInterfaceScanInterval;
+}
+#endif
+
+void
+ArgusServiceLiveSource(struct ArgusSourceStruct *src)
+{
+#ifndef ARGUS_THREADS
+   if (!ArgusShutDownFlag)
+      ArgusCheckInterfaceInventory(src);
+#endif
+   if (ArgusUpdateTime(src->ArgusModel)) {
+      ArgusGetInterfaceStatus(src);
+      ArgusQueueManager(src->ArgusModel);
+#ifndef ARGUS_THREADS
+      ArgusOutputProcess(ArgusOutputTask);
+#endif
+   }
 }
 
 void *
@@ -5103,6 +5083,10 @@ ArgusGetPackets (void *arg)
 #define ARGUS_INTERFACE_TIMEOUT   500000
       wait.tv_sec = 0; wait.tv_usec = ARGUS_INTERFACE_TIMEOUT;
 
+#ifndef ARGUS_THREADS
+      if (!ArgusShutDownFlag && !src->ArgusReadingOffLine && !src->ArgusRfileList)
+         ArgusCheckInterfaceInventory(src);
+#endif
       ArgusGetInterfaceStatus(src);
 
       ArgusGetTimeOfDay(src, &src->ArgusStartTime);
@@ -5330,16 +5314,7 @@ ArgusGetPackets (void *arg)
 
                         wait.tv_sec = 0; wait.tv_usec = retry_pcap ? 0 : ARGUS_INTERFACE_TIMEOUT;
                      }
-/*
-#endif  
-*/
-                     if (ArgusUpdateTime (src->ArgusModel)) {
-                        ArgusGetInterfaceStatus(src);
-                        ArgusQueueManager(src->ArgusModel);
-#if !defined(ARGUS_THREADS)
-                        ArgusOutputProcess(ArgusOutputTask);
-#endif
-                     }
+                     ArgusServiceLiveSource(src);
 
                   } while (noerror && (src->eNflag != 0) && !ArgusShutDownFlag &&
                            !__atomic_load_n(&src->ArgusStopCapture, __ATOMIC_ACQUIRE));
@@ -5706,19 +5681,6 @@ ArgusGetInterfaceStatus (struct ArgusSourceStruct *src)
    if (ArgusShutDownFlag)
       return;
 
-#ifndef ARGUS_THREADS
-   if (src && src->ArgusGenerateLocality && !src->ArgusReadingOffLine &&
-       time(NULL) >= src->ArgusNextLocalityScan) {
-      struct ArgusInterfaceList list;
-      char error[PCAP_ERRBUF_SIZE];
-      if (argus_findalldevs(&list, error) == 0) {
-         ArgusRefreshLocalAddresses(src, list.devices);
-         argus_freealldevs(&list);
-      } else
-         ArgusLog(LOG_WARNING, "%s: %s", __func__, error);
-      src->ArgusNextLocalityScan = time(NULL) + src->ArgusInterfaceScanInterval;
-   }
-#endif
 #if defined(PCAP_IF_UP) && !defined(CYGWIN)
    if (src && src->ArgusManagedInterface) {
       struct ArgusInterfaceStruct *inf = &src->ArgusInterface[0];
@@ -5788,6 +5750,10 @@ ArgusGetInterfaceStatus (struct ArgusSourceStruct *src)
             if (src->ArgusInterface[i].ArgusPd) {
                pcap_close(src->ArgusInterface[i].ArgusPd);
                src->ArgusInterface[i].ArgusPd = NULL;
+               if (src->ArgusInterface[i].ArgusDevice) {
+                  __atomic_store_n(&src->ArgusInterface[i].ArgusDevice->capture_open, 0, __ATOMIC_RELEASE);
+                  __atomic_store_n(&src->ArgusCaptureChanged, 1, __ATOMIC_RELEASE);
+               }
                goto out;
             }
          }

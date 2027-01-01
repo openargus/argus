@@ -2005,6 +2005,131 @@ Big-endian coverage is limited to the two wire and fragment scripts above.
 No new long-duration soak, hosted CI run, artifact qualification or independent
 sign-off is claimed on this branch.
 
+## V045
+
+**2027-01-01 · OpenCode · Linux interface reporting and live capture**
+
+`interfaceStatus` at `bcec4c23335652161adb46d7184a4c27a5611d98` with the
+inline timer fix and busy-capture fixture subsequently committed as `6795855`
+and the corpus build changes as `c4bcd81`.
+`git hash-object` matched the host and guest copies of `argus/ArgusSource.c`
+(`012cb6a`), `argus/ArgusSource.h` (`68a1ddb`), `tests/interface-mar.c`
+(`c13680c`) and `security-review/fuzz/build.sh` (`24e643e`). The comparison
+builds restored both `ArgusSource` files from `bcec4c2`. These are local
+implementation checks on Ubuntu 24.04.5 LTS arm64 under Parallels, Linux
+6.8.0-163-generic, GCC 13.3, libpcap 1.10.4. Live traffic was confined to
+fresh network namespaces. The sensor used v5 framing throughout.
+
+**Builds.** Separate source copies, `CFLAGS='-O2 -g' ./configure` with
+each combination of `--without-threads` and `--without-nanoseconds`, then
+`make -j3`. Checked both macros and allocation tracking in `argus_config.h`.
+Run `sh security-review/regression-tests/run_all.sh` unprivileged. The
+default passed 38/38 including 20/20 eight-source stress iterations. The
+other three passed 37/37 each with `SKIP_STRESS_TEST=1`. Reran the skipped
+credential transition as root with `unshare --net sh security-review/regression-tests/test_service_startup.sh`
+in all four builds. Socket and output ownership, rotation, PID slots, final
+STOP and threaded event UID/group checks passed. A separate `--with-sasl`
+and `--with-wrappers` build using private dependency prefixes passed the
+SASL, TCP wrapper and interface MAR scripts.
+
+**Sanitizers.** Clang 18.1.3 ASan/UBSan, alignment checks excluded.
+`test_interface_mar.sh` passed on the default and inline microsecond builds.
+With TI-RPC installed, the corpus build initially stopped at `rpc/types.h`
+in `common/argus_util.c`. The harness now takes the configured include and
+link options from `config.status`, including `-I/usr/include/tirpc` and
+`-ltirpc` here. `sh security-review/fuzz/build.sh plain` and the
+[saved corpus replay](../../../security-review/fuzz/README.md#running-locally)
+passed 735/735 each on default Ubuntu, Ubuntu with SASL and wrappers, and
+default macOS 27.3 arm64.
+
+**Sustained capture.** In `unshare --net`, bring up `lo`. Set monitor ID
+`42`, `ARGUS_MONITOR_ID_INCLUDE_INF=yes` and the [ten-second example](../../../docs/configuration.md#output).
+Use `-F sensor.conf -i lo -S 5 -M 5 -w <fresh-file> -- <filter>` with a
+capture filter matching one UDP pair on 127.0.0.1. Start sending after
+450 ms. Receive each eight-byte datagram, delay 1 ms and repeat for 21 s.
+Wait 300 ms before SIGTERM. Compare v5 observation times with START and
+sum ordinary STATUS and STOP counters independently of the FARs.
+
+- All four builds reported INITIAL and two PERIODIC observations for
+  `42/lo` at 10.039–10.103 and 20.060–20.188 s. Each accounted for 17,008
+  packets and 850,400 bytes in five FARs and in management totals, zero
+  drops and one terminal STOP. With `ARGUS_SETUSER_ID=nobody` and
+  `ARGUS_SETGROUP_ID=nogroup`, all four also captured 3,236 packets in
+  four seconds with empty supplementary groups and no effective capabilities.
+  Output creation required a directory writable by the service account.
+- A second 21 s run sent 16,632 packets to both inline revisions. The
+  original nanosecond sensor emitted one periodic observation at 18.533 s;
+  the microsecond sensor emitted two at 10.525 and 21.553 s. Both also
+  emitted RESYNC without a pause. The corrected pair emitted only INITIAL
+  and two periodic observations near 10.11 and 20.20 s. With interval
+  `0.5`, `-S 1 -M 1`, six seconds and 4,819 packets, each original emitted
+  one periodic observation and each corrected build emitted 12.
+- With the same two reporting options and `ARGUS_GENERATE_LOCALITY=yes`,
+  `-X -F sensor.conf -e 42 -r security-review/regression-tests/fixtures/babel.pcap -w <fresh-file>`
+  produced 14 byte-identical FARs per before/after pair, 25 packets,
+  2,896 bytes, zero drops, no interface MARs and one terminal STOP.
+
+**Removal and restoration.** Use the [P3a driver](../../../security-review/regression-tests/fixtures/p3a-linux.py)
+with `ARGUS_MAR_INTERFACE_INTERVAL=10` and `ARGUS_MAR_INTERFACE_REPORTING=yes`
+added to its generated `sensor.conf`. Run in a fresh directory per build:
+
+```sh
+sudo unshare --net python3 -I /path/to/p3a-linux.py /path/to/bin/argus
+python3 -I /path/to/p3a-check.py run-*
+```
+
+| Threaded precision | Cycles | Control reports | FARs | Packets | Bytes | Flows | Drops | STOP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nanoseconds | 100 | 112 | 324 | 5,792 | 534,480 | 207 | 0 | 1 |
+| Microseconds | 100 | 117 | 329 | 5,974 | 550,860 | 207 | 0 | 1 |
+
+Both matched the UDP sender and echo counts by direction and retained one
+creation time per flow. All 180 short-flow reports per run kept locality
+`0/1` through retirement. Threads and descriptors returned to 4 and 7 after
+every deletion. Peak sampled RSS was 22,500 and 22,496 KiB, respectively.
+In addition to the P3a decoder, check [interface bodies](../../../docs/data-model.md#interface-observations)
+by run, name and index. Each run had 100 INITIAL and 100 empty REMOVE
+observations for `99/dyn0`, indices 3–102. The first cycle showed all three
+carrier down/up pairs, IPv4 `/24` → `/32` → `/24`, IPv6 `/64` → `/128` →
+`/64` and the link-local scope index. `ctl0` and `lo` each had 11 periodic
+observations. No missing interface sequences or records after STOP.
+
+**Ordering and multipart delivery.** With the P3a peer and a fixed `dyn0`,
+use monitor `99`, include the interface ID, retain the driver’s locality,
+creation time and scan settings, and set `-S 30 -M 5`. Send five IPv4 and
+five IPv6 echo requests per burst on ports 32300/32301 before a two-second
+peer outage, after recovery and after restoring the original addresses.
+Between the last two bursts, switch to the driver's `.11` and `::11` host
+prefixes, MTU 1400, and add `203.0.113.1` through `.17` as `/32` addresses
+with `dyn0:qa1` through `dyn0:qa17` labels. Send five requests per family
+on 32302/32303. Keep the assignments through the ten-second deadline,
+then restore MTU 1500 and the original assignments. Stop before 30 seconds.
+
+All four builds delivered the two original FARs before the carrier pair,
+15 packets each way per flow, then the new inventory before both new FARs.
+The 21-address observations arrived in consecutive 16+5 parts. The original
+flows retained `0/1` locality; the host-prefix flows had `0/2`. Totals were
+80 packets, 8,000 bytes, four flows, no drops and one terminal STOP.
+
+**Brief outages and resynchronization.** Compare `ip -ts monitor link dev dyn0`
+with byte 131 across successive observations. Set the peer down for 80 ms
+and up for 1.5 s six times. With both ends in one namespace, both threaded
+builds matched all six down/up pairs. Some carrier changes appeared in
+CHANGE instead of LINK_EVENT. With the peer in a separate namespace, the
+kernel monitor and both threaded builds showed only three down/up pairs.
+The inline builds with one-second scans saw one pair and zero pairs,
+respectively. These counts depend on scheduling and kernel notifications.
+
+Pause all four builds with SIGSTOP at about 2.2 s, change carrier and add
+`192.0.2.44/24` during the 5.4 s pause, then SIGCONT. With transitions enabled,
+RESYNC included the new address at 7.62–7.93 s; with transitions disabled
+only INITIAL and PERIODIC appeared. All retained the periodic deadline
+at 10.12–10.44 s. See the [reader checks](client-handoff.md#interface-mar-review).
+
+Scope follows [V040](#v040) for virtual links. No physical device, new
+24-hour soak, hosted CI, updated client/relay, final archive or independent
+release verification was exercised here.
+
 ## Planned checks
 
 Use a clean checkout of the chosen candidate. Run commands from its root.

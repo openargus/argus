@@ -10,6 +10,20 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 
 ### Highlights & New Features
 
+For live inputs, `ARGUS_MAR_INTERFACE_INTERVAL` sets the periodic interface
+snapshot interval (default `0`), and `ARGUS_MAR_INTERFACE_REPORTING=yes`
+independently enables transition records (default `no`). To retain both kinds
+from the earlier interval-only prototype, set both directives. Readers and
+relays must support MAR cause `0xa0`, interface body version `2` within v5
+framing. The observation time, sensor ID and four-byte capture interface ID
+occupy the v1 MAR slots. Leave both settings disabled until compatible
+readers and relays are in place. Older readers can interpret interface
+names as packet counters. Ordinary START, STATUS and STOP keep their
+existing layouts.
+Changes enter the capture model's status queue at observation time and
+are reported on the normal FAR interval without splitting active flows. See the
+[interface observation format](docs/data-model.md#interface-observations).
+
 #### 1. Parallel Redundancy Protocol (PRP) Telemetry (IEC 62439-3)
 - **Bidirectional PRP Redundancy Control Trailer (RCT) Accounting (`ARGUS_MAC_DSR_V2`)**:
   - Recognizes **PRP-1** 6-byte RCTs (`0x88fb` suffix, normal tail and RCT-before-FCS placements, Ethernet, VLAN-tagged, and Linux cooked `SLL` captures) and **PRP-0** 4-byte trailers on known payload boundaries (with optional heuristic tail matching on opaque EtherTypes via `ARGUS_PRP0_HEURISTIC=yes`).
@@ -30,6 +44,8 @@ For the complete commit history, see `git log` or <https://github.com/openargus/
 
 #### 4. Capture-source endpoint locality (`ARGUS_LOCAL_DSR`)
 - `ARGUS_GENERATE_LOCALITY=yes` emits the established client locality DSR (`0x6A`).
+  Packet-derived reports now use the assignments known on the first observed packet
+  of each reporting interval. Renumbering does not relabel a report awaiting export.
   For each IP endpoint, `0` means the interface itself, `1` its subnet and `2` elsewhere
   or no assignment. Default: off. See [configuration and fallback examples](docs/configuration.md#endpoint-locality).
 - The numeric ordering differs from legacy client locality scores and symbolic names.

@@ -69,6 +69,7 @@ struct ArgusQueueStruct {
 #endif
    struct ArgusQueueHeader *start, *end;
    struct ArgusFlowStruct **array;
+   const struct timeval *report_clock; /* live status queue with interface markers */
 };
 
 
